@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 160" fill="none" role="img" aria-labelledby="fsLogoDarkTitle">
+  <title id="fsLogoDarkTitle">FinRAG Saturn — for dark backgrounds</title>
+  <defs>
+    <radialGradient id="flPlanet" cx="0.36" cy="0.28" r="0.86">
+      <stop offset="0" stop-color="#FBEDC0"/>
+      <stop offset="0.42" stop-color="#EDCE79"/>
+      <stop offset="0.78" stop-color="#D2A348"/>
+      <stop offset="1" stop-color="#A87427"/>
+    </radialGradient>
+    <linearGradient id="flRing" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0" stop-color="#F4D68C" stop-opacity="0.05"/>
+      <stop offset="0.18" stop-color="#F4D68C" stop-opacity="0.55"/>
+      <stop offset="0.5" stop-color="#FBEDC0" stop-opacity="0.98"/>
+      <stop offset="0.82" stop-color="#F4D68C" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#F4D68C" stop-opacity="0.05"/>
+    </linearGradient>
+    <radialGradient id="flGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#E3B353" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#E3B353" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <g transform="translate(16 20) scale(0.28)">
+    <circle cx="256" cy="258" r="196" fill="url(#flGlow)"/>
+    <path d="M256 92v68M256 352v68" stroke="#F4D68C" stroke-opacity="0.22" stroke-width="2.5" stroke-linecap="round"/>
+    <g transform="translate(256 258) rotate(-16)">
+      <ellipse rx="188" ry="57" stroke="url(#flRing)" stroke-width="7" stroke-opacity="0.35"/>
+      <ellipse rx="152" ry="46" stroke="url(#flRing)" stroke-width="5.5" stroke-opacity="0.55"/>
+      <ellipse rx="118" ry="36" stroke="url(#flRing)" stroke-width="4.5" stroke-opacity="0.8"/>
+    </g>
+    <circle cx="256" cy="258" r="84" fill="url(#flPlanet)"/>
+    <circle cx="256" cy="258" r="84" stroke="#FBEDC0" stroke-opacity="0.3" stroke-width="1.5"/>
+    <g stroke="#3D2A07" stroke-opacity="0.24" stroke-linecap="round" stroke-width="3">
+      <path d="M222 236h66"/>
+      <path d="M222 258h50"/>
+      <path d="M222 280h60"/>
+    </g>
+    <g transform="translate(256 258) rotate(-16)">
+      <path d="M-188 0a188 57 0 0 0 376 0" stroke="url(#flRing)" stroke-width="7" stroke-opacity="0.75" stroke-linecap="round"/>
+      <path d="M-152 0a152 46 0 0 0 304 0" stroke="url(#flRing)" stroke-width="5.5" stroke-opacity="0.9" stroke-linecap="round"/>
+      <path d="M-118 0a118 36 0 0 0 236 0" stroke="url(#flRing)" stroke-width="4.5" stroke-opacity="1" stroke-linecap="round"/>
+    </g>
+  </g>
+
+  <text x="172" y="52" fill="#8EA0BA" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12" font-weight="600" letter-spacing="3.4">FINANCE · RETRIEVAL · ANSWERS</text>
+  <text x="172" y="100" fill="#E8EDF7" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="54" font-weight="600" letter-spacing="-1">FinRAG<tspan dx="14" fill="#E3B353">Saturn</tspan></text>
+  <text x="174" y="130" fill="#6E7F99" font-family="Inter, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5" font-weight="500" letter-spacing="2.2">LAYERED KNOWLEDGE · TRACEABLE ANSWERS</text>
+</svg>
