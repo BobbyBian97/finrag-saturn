@@ -27,3 +27,6 @@ Thumbs.db
 # Local data & models
 data/
 models/
+
+# Local-only docs (excluded from commits)
+docs/设计规格书-深空金环.md

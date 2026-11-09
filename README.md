@@ -52,7 +52,7 @@ DOCX/XLSX/CSV) ───► │  embeddings (optional)       │
 
 ## 技术选型
 
-各技术层（解析、切分、Embedding、向量存储、检索、重排、生成、评测、安全）的候选方案对比、评分矩阵与演进路线见 [`docs/rag-tech-selection.md`](docs/rag-tech-selection.md)。
+各技术层（解析、切分、Embedding、向量存储、检索、重排、生成、评测、安全）的候选方案对比、评分矩阵与演进路线见 [`docs/技术选型规格书-RAG.md`](docs/技术选型规格书-RAG.md)。
 
 ## 安装
 
@@ -202,8 +202,8 @@ ruff check .
 finrag-saturn/
 ├── .streamlit/config.toml    # 深空金环主题
 ├── assets/brand/             # Logo、应用图标与品牌素材
-├── docs/design-system.md     # 视觉设计规范
-├── docs/rag-tech-selection.md # RAG 分层选型对比
+├── docs/design-system.md # 视觉设计规范
+├── docs/技术选型规格书-RAG.md  # RAG 分层选型对比
 ├── src/finrag_saturn/
 │   ├── engine.py             # FinRAGSaturn 门面
 │   ├── storage.py            # SQLite 持久化
