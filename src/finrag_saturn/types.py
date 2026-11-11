@@ -1,0 +1,150 @@
+"""核心数据类型：零框架依赖的实体与值对象（FRS-RA-003 第 6 章数据模型）。"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+
+class DataLevel(str, Enum):
+    """数据分级（F-10/NF-06）：公开 / 内部 / 敏感。"""
+
+    PUBLIC = "public"
+    INTERNAL = "internal"
+    SENSITIVE = "sensitive"
+
+
+class ParseStatus(str, Enum):
+    """文档接入状态机（FRS-RA-003 5.3）。"""
+
+    PENDING = "pending"
+    PARSING = "parsing"
+    INDEXED = "indexed"
+    FAILED = "failed"
+
+
+@dataclass
+class ChunkPolicy:
+    """切片策略（F-02）：可配置。"""
+
+    size: int = 800
+    overlap: int = 120
+    keep_table_whole: bool = True
+    min_chunk_chars: int = 50
+
+
+@dataclass
+class Document:
+    """文档实体。effective/expiry 支撑法规时效判定（R-06）。"""
+
+    id: str
+    corpus_id: str
+    title: str
+    source_uri: str
+    format: str
+    data_level: DataLevel = DataLevel.INTERNAL
+    parse_status: ParseStatus = ParseStatus.PENDING
+    version: int = 1
+    meta: dict[str, Any] = field(default_factory=dict)
+    effective_date: str | None = None
+    expiry_date: str | None = None
+    created_by: str = ""
+    created_at: str | None = None
+
+
+@dataclass
+class Chunk:
+    """切片实体。anchor 保存原文定位信息（F-13 高亮）。"""
+
+    id: str
+    doc_id: str
+    seq: int
+    text: str
+    page: int | None = None
+    section: str | None = None
+    anchor: dict[str, Any] = field(default_factory=dict)
+    vector_ref: str | None = None
+    is_table: bool = False
+
+
+@dataclass
+class IndexStats:
+    """索引状态（F-03）。"""
+
+    corpus_id: str
+    doc_count: int = 0
+    chunk_count: int = 0
+    phase: str = "idle"
+    updated_at: str | None = None
+
+
+@dataclass
+class RetrievalHit:
+    """检索单元命中。route 标记来源：bm25 / vector / fusion。"""
+
+    chunk: Chunk
+    score: float
+    route: str = "fusion"
+
+
+@dataclass
+class Citation:
+    """引用溯源（F-06）：与答案标注 [n] 一一对应。"""
+
+    doc_id: str
+    title: str
+    page: int | None = None
+    section: str | None = None
+    snippet: str = ""
+
+
+@dataclass
+class Answer:
+    """生成结果：正常答案或拒答（F-08）。"""
+
+    content: str
+    citations: list[Citation] = field(default_factory=list)
+    refused: bool = False
+    refusal_reason: str | None = None
+    evidence: list[RetrievalHit] = field(default_factory=list)
+    latency_ms: float | None = None
+
+
+@dataclass
+class ChatMessage:
+    """对话消息（F-07）。"""
+
+    role: str
+    content: str
+
+
+@dataclass
+class User:
+    """用户（一期本地表，TQ-6 确认后接 SSO）。"""
+
+    id: str
+    username: str
+    dept: str = ""
+    role: str = ""
+    disabled: bool = False
+
+
+@dataclass
+class AccessFilter:
+    """权限可见范围（F-10）：检索前置过滤。"""
+
+    allowed_corpuses: frozenset[str] = frozenset()
+    allowed_levels: frozenset[DataLevel] = frozenset()
+
+
+@dataclass
+class AuditEvent:
+    """审计事件（F-11）：事件清单见设计书 10.3。"""
+
+    id: str
+    ts: str
+    user_id: str
+    action: str
+    resource: str = ""
+    detail: dict[str, Any] = field(default_factory=dict)
+    outcome: str = "ok"
