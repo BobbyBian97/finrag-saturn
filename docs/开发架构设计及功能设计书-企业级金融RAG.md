@@ -4,10 +4,11 @@
 | --- | --- |
 | 项目名称 | FinRAG-Saturn 企业级金融检索增强生成系统 |
 | 文档编号 | FRS-RA-003 |
-| 文档版本 | v0.1 |
+| 文档版本 | v0.2 |
 | 编写日期 | 2026-11-11 |
 | 上游文档 | 《需求调研书-企业级金融RAG》（FRS-RA-001）、《业务需求图-企业级金融RAG》（FRS-RA-002） |
 | 工程基线 | 本文第 12 章目录结构已在 `docs/requirements-analysis` 分支落地为代码骨架 |
+| 图形文件 | `docs/架构图-企业级金融RAG.drawio`（双页主源：总体架构 + 问答时序，脚本 `scripts/gen_architecture_map_drawio.py` 生成）；PNG 为同布局备用渲染（`scripts/gen_architecture_map.py`），drawio 桌面版导出 PNG（scale 1.5）后可替换同名产物 |
 | 密级 | 内部 |
 
 ## 修订记录
@@ -15,6 +16,7 @@
 | 版本 | 日期 | 修订人 | 修订说明 |
 | --- | --- | --- | --- |
 | v0.1 | 2026-11-11 | FinRAG-Saturn 团队 | 初稿：架构推导、五域设计、功能设计、数据模型、API 契约、非功能与安全策略、工程骨架 |
+| v0.2 | 2026-11-11 | FinRAG-Saturn 团队 | 补绘架构图：总体架构图 + 问答主链路时序图（drawio 双页主源 + PNG 备用渲染，见 3.1 与 5.2） |
 
 ---
 
@@ -126,7 +128,11 @@
 | 企业治理域 | F-09, F-10, F-11, F-15 | `core/security` + `services/corpus_service` | `/api/v1/documents`、`/api/v1/audit`、开放 API | 管理端·语料/审计页 |
 | 运营增值域 | F-12, F-16, F-17 | `services/eval_service`（骨架） | `/api/v1/eval` | 管理端·评测页 |
 
-> 架构图（分层框图 + 问答时序图）待本文档评审定稿后，按 FRS-RA-002 同款 drawio 工作流（脚本生成 .drawio，PNG 导出）补绘。
+> 架构图（分层框图 + 问答时序图）见下；图形主源为 `docs/架构图-企业级金融RAG.drawio`（双页），由 `scripts/gen_architecture_map_drawio.py` 生成；PNG 为 matplotlib 同布局备用渲染。
+
+![总体架构图](架构图-企业级金融RAG-总体架构.png)
+
+**阅读指引**：自上而下六层单向依赖——Streamlit 双前端（问答端/管理端）→ FastAPI API 层（REST `/api/v1`，pydantic 仅此层）→ services 用例层（QAService 金色描边 = 一期问答核心链路）→ 核心域 `core/`（框架无关，QAPipeline 主链路 + 四域 + protocols 契约层）→ adapters 适配层（Protocol 实现）→ 基础设施。层间箭头标注调用方式；M1/M2/M3 对应第 13 章里程碑。问答主链路的逐步时序见 5.2 节时序图。
 
 ### 3.2 分层依赖规则
 
@@ -210,6 +216,10 @@ QAService.ask(question, user, session)
  5 SessionStore.append_message(...)         → 含 citations/refused/latency
  6 AuditLogger.log(QUERY/ANSWER|REFUSAL)    → 拒答同样入审计
 ```
+
+![问答主链路时序图](架构图-企业级金融RAG-问答时序.png)
+
+**阅读指引**：实线金箭头 = 调用，虚线 = 返回，蓝色 = 审计留痕，亮金 = 最终答复；Generator 便笺列出拒答三条件（F-08）与引用对齐（F-06）。该链路在 M2 里程碑点亮（第 13 章）。
 
 ### 5.3 接入主链路状态机
 
