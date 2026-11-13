@@ -1,0 +1,200 @@
+"""混合索引（F-03/F-04）：SQLite 持久化 + BM25 倒排 + numpy 向量，按权限前置过滤。
+
+Indexer Protocol 的默认实现；BM25Retriever / VectorRetriever 作为双路召回适配器
+供 core.retrieval.hybrid.HybridRetriever 融合（RRF）。
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
+from finrag_saturn.adapters.stores.vector_numpy import NumpyVectorIndex
+from finrag_saturn.core.exceptions import ProviderError
+from finrag_saturn.core.protocols import EmbeddingProvider, Indexer, Retriever
+from finrag_saturn.core.retrieval.bm25 import Bm25Index
+from finrag_saturn.types import AccessFilter, Chunk, DataLevel, IndexStats, RetrievalHit
+
+
+class HybridIndex(Indexer):
+    """单一索引门面：chunks/vectors 落 SQLite，内存维护 BM25 与向量结构。"""
+
+    def __init__(
+        self, *, store: SqliteStore, embedder: EmbeddingProvider | None = None
+    ) -> None:
+        self.store = store
+        self.embedder = embedder
+        self._bm25 = Bm25Index()
+        self._vectors = NumpyVectorIndex()
+        self._chunks: dict[str, Chunk] = {}
+        self._meta: dict[str, tuple[str, DataLevel]] = {}
+        self._load()
+
+    # ---- 内存结构维护 ----
+
+    def _load(self) -> None:
+        for chunk, corpus_id, data_level in self.store.load_chunks():
+            self._add_memory(chunk, corpus_id, DataLevel(data_level))
+        for chunk_id, vector in self.store.load_vectors().items():
+            if chunk_id in self._chunks:
+                self._vectors.add(chunk_id, vector)
+                self._chunks[chunk_id].vector_ref = chunk_id
+
+    def _add_memory(
+        self, chunk: Chunk, corpus_id: str, data_level: DataLevel
+    ) -> None:
+        if chunk.id in self._chunks:
+            self._remove_memory(chunk.id, keep_chunk=False)
+        self._chunks[chunk.id] = chunk
+        self._meta[chunk.id] = (corpus_id, data_level)
+        self._bm25.add(chunk.id, chunk.text)
+
+    def _remove_memory(self, chunk_id: str, *, keep_chunk: bool = False) -> None:
+        self._meta.pop(chunk_id, None)
+        self._bm25.remove(chunk_id)
+        self._vectors.remove([chunk_id])
+        if not keep_chunk:
+            self._chunks.pop(chunk_id, None)
+
+    # ---- Indexer Protocol ----
+
+    def upsert(self, chunks: Sequence[Chunk]) -> IndexStats:
+        if not chunks:
+            return self._refresh_stats("")
+
+        docs = {}
+        for chunk in chunks:
+            if chunk.doc_id not in docs:
+                doc = self.store.get_document(chunk.doc_id)
+                if doc is None:
+                    raise ProviderError(f"切片所属文档未登记：{chunk.doc_id}")
+                docs[chunk.doc_id] = doc
+
+        vectors: list[list[float]] = []
+        if self.embedder is not None:
+            vectors = self.embedder.embed_documents([c.text for c in chunks])
+            if len(vectors) != len(chunks):
+                raise ProviderError(
+                    f"Embedding 返回数量不符：{len(vectors)} != {len(chunks)}"
+                )
+            for chunk, vector in zip(chunks, vectors):
+                chunk.vector_ref = chunk.id
+
+        for doc in docs.values():
+            doc_chunks = [c for c in chunks if c.doc_id == doc.id]
+            self.store.save_chunks(
+                doc_chunks, corpus_id=doc.corpus_id, data_level=doc.data_level.value
+            )
+
+        if vectors:
+            self.store.save_vectors({c.id: v for c, v in zip(chunks, vectors)})
+
+        for idx, chunk in enumerate(chunks):
+            doc = docs[chunk.doc_id]
+            self._add_memory(chunk, doc.corpus_id, doc.data_level)
+            if vectors:
+                self._vectors.add(chunk.id, vectors[idx])
+                chunk.vector_ref = chunk.id
+
+        corpus_ids = {doc.corpus_id for doc in docs.values()}
+        corpus_id = corpus_ids.pop() if len(corpus_ids) == 1 else ""
+        stats = self._refresh_stats(corpus_id)
+        self.store.save_index_stats(stats)
+        return stats
+
+    def delete_document(self, document_id: str) -> None:
+        doc = self.store.get_document(document_id)
+        removed = self.store.delete_chunks(document_id)
+        for chunk_id in removed:
+            self._remove_memory(chunk_id)
+        if doc is not None:
+            stats = self._refresh_stats(doc.corpus_id)
+            self.store.save_index_stats(stats)
+
+    def rebuild(self, corpus_id: str) -> IndexStats:
+        """全量重建内存索引（数据源为 SQLite 中的 chunks/vectors）。"""
+        self._bm25 = Bm25Index()
+        self._vectors = NumpyVectorIndex()
+        self._chunks = {}
+        self._meta = {}
+        self._load()
+        stats = self._refresh_stats(corpus_id if corpus_id not in {"", "*"} else "")
+        self.store.save_index_stats(stats)
+        return stats
+
+    def _refresh_stats(self, corpus_id: str) -> IndexStats:
+        return IndexStats(
+            corpus_id=corpus_id or "*",
+            doc_count=self.store.count_documents(corpus_id or None),
+            chunk_count=self.store.count_chunks(corpus_id or None),
+            phase="indexed",
+            updated_at=None,
+        )
+
+    # ---- 检索辅助（供 Retriever 适配器使用）----
+
+    def allowed_chunk_ids(self, access: AccessFilter) -> set[str]:
+        """权限前置过滤：先算可见 chunk 集合，再进入打分（F-10）。"""
+        if not access.allowed_corpuses or not access.allowed_levels:
+            return set()
+        wildcard = "*" in access.allowed_corpuses
+        allowed: set[str] = set()
+        for chunk_id, (corpus_id, level) in self._meta.items():
+            corpus_ok = wildcard or corpus_id in access.allowed_corpuses
+            if corpus_ok and level in access.allowed_levels:
+                allowed.add(chunk_id)
+        return allowed
+
+    def get_chunk(self, chunk_id: str) -> Chunk | None:
+        return self._chunks.get(chunk_id)
+
+    def search_bm25(
+        self, query: str, *, top_k: int, access: AccessFilter
+    ) -> list[RetrievalHit]:
+        allowed = self.allowed_chunk_ids(access)
+        if not allowed:
+            return []
+        return [
+            RetrievalHit(chunk=self._chunks[chunk_id], score=score, route="bm25")
+            for chunk_id, score in self._bm25.search(query, top_k=top_k, allowed=allowed)
+            if chunk_id in self._chunks
+        ]
+
+    def search_vector(
+        self, query_vector: Sequence[float], *, top_k: int, access: AccessFilter
+    ) -> list[RetrievalHit]:
+        allowed = self.allowed_chunk_ids(access)
+        if not allowed or len(self._vectors) == 0:
+            return []
+        return [
+            RetrievalHit(chunk=self._chunks[chunk_id], score=score, route="vector")
+            for chunk_id, score in self._vectors.search(
+                query_vector, top_k=top_k, allowed=allowed
+            )
+            if chunk_id in self._chunks
+        ]
+
+
+class Bm25Retriever(Retriever):
+    """BM25 一路召回（TQ-4 可用 ES 实现替换同一 Retriever 契约）。"""
+
+    def __init__(self, index: HybridIndex) -> None:
+        self.index = index
+
+    def retrieve(
+        self, query: str, *, top_k: int, access: AccessFilter
+    ) -> list[RetrievalHit]:
+        return self.index.search_bm25(query, top_k=top_k, access=access)
+
+
+class VectorRetriever(Retriever):
+    """向量一路召回；Embedding 关闭时不参与融合。"""
+
+    def __init__(self, index: HybridIndex, embedder: EmbeddingProvider) -> None:
+        self.index = index
+        self.embedder = embedder
+
+    def retrieve(
+        self, query: str, *, top_k: int, access: AccessFilter
+    ) -> list[RetrievalHit]:
+        query_vector = self.embedder.embed_query(query)
+        return self.index.search_vector(query_vector, top_k=top_k, access=access)

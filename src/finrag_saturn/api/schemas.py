@@ -1,10 +1,16 @@
 """API 请求/响应模型（pydantic 仅进 api 层，FRS-RA-003 3.2）。"""
 from __future__ import annotations
 
-from pydantic import BaseModel
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+
+from finrag_saturn.types import Answer
 
 
 class CitationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     doc_id: str
     title: str
     page: int | None = None
@@ -20,35 +26,101 @@ class AskRequest(BaseModel):
 class AskResponse(BaseModel):
     answer: str
     refused: bool = False
+    refusal_reason: str | None = None
     citations: list[CitationOut] = []
     disclaimer: str = ""
+    latency_ms: float | None = None
+    session_id: str | None = None
 
 
 class DocumentCreate(BaseModel):
     source_uri: str
     corpus_id: str
-    title: str
-    format: str
+    title: str | None = None
+    format: str | None = None
     data_level: str = "internal"
+    effective_date: str | None = None
+    expiry_date: str | None = None
 
 
 class DocumentOut(BaseModel):
     id: str
     corpus_id: str
     title: str
+    source_uri: str
     format: str
     data_level: str
     parse_status: str
+    version: int = 1
     created_at: str | None = None
+    effective_date: str | None = None
+    expiry_date: str | None = None
+    error: str | None = None
+    error_type: str | None = None
+
+
+class SessionCreate(BaseModel):
+    title: str = ""
 
 
 class SessionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
-    title: str
+    title: str = ""
     created_at: str | None = None
+
+
+class MessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    role: str
+    content: str
+    citations: list[CitationOut] = []
+    refused: bool = False
+    latency_ms: float | None = None
+
+
+class IndexRebuildRequest(BaseModel):
+    corpus_id: str = "*"
+
+
+class IndexStatsOut(BaseModel):
+    corpus_id: str
+    doc_count: int = 0
+    chunk_count: int = 0
+    phase: str = "idle"
+    updated_at: str | None = None
+
+
+class AuditEventOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    ts: str
+    user_id: str
+    action: str
+    resource: str = ""
+    detail: dict[str, Any] = {}
+    outcome: str = "ok"
 
 
 class ErrorResponse(BaseModel):
     code: str
     message: str
     detail: str = ""
+
+
+def to_ask_response(
+    answer: Answer, *, disclaimer: str, session_id: str | None
+) -> AskResponse:
+    """Answer（core 数据类型）→ API 响应（pydantic 仅存在于 api 层）。"""
+    return AskResponse(
+        answer=answer.content,
+        refused=answer.refused,
+        refusal_reason=answer.refusal_reason,
+        citations=[CitationOut.model_validate(c) for c in answer.citations],
+        disclaimer=disclaimer,
+        latency_ms=answer.latency_ms,
+        session_id=session_id,
+    )

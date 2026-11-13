@@ -1,4 +1,4 @@
-"""问答用例（一期核心：问答 + 文档回复）。M2 实现。"""
+"""问答用例（一期核心：问答 + 文档回复）。"""
 from __future__ import annotations
 
 from finrag_saturn.core.pipeline import QAPipeline
@@ -11,4 +11,4 @@ class QAService:
 
     def ask(self, question: str, user: User, *, session_id: str | None = None) -> Answer:
         """单轮/会话内问答（含引用与拒答）。"""
-        raise NotImplementedError("M2 问答纵切实现（FRS-RA-003 第 13 章）")
+        return self.pipeline.ask(question, user, session_id=session_id)
