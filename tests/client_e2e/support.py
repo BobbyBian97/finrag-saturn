@@ -23,7 +23,7 @@ import requests
 ROOT = Path(__file__).resolve().parents[2]          # finrag-saturn/
 DATA_DIR = ROOT / "data" / "e2e"
 FIXTURES = DATA_DIR / "fixtures"
-REPORTS = ROOT / "reports"
+REPORTS = ROOT.parent / "reports"
 DB_PATH = DATA_DIR / "finrag-e2e.db"
 SERVER_LOG = DATA_DIR / "api.out.log"
 
