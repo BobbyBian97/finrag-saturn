@@ -10,6 +10,7 @@ from finrag_saturn.core.ingest.chunkers import FixedWindowChunker
 from finrag_saturn.core.ingest.loaders import LoaderRegistry
 from finrag_saturn.core.protocols import AuditLogger, Indexer
 from finrag_saturn.core.security.audit import AuditAction, AuditService
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import ChunkPolicy, DataLevel, ParseStatus
 
 
@@ -55,7 +56,8 @@ class IngestService:
             if isinstance(data_level, DataLevel)
             else DataLevel(str(data_level).lower())
         )
-        doc = loader.load(source, meta=meta)
+        with monitor.span("ingest.load", format=fmt):
+            doc = loader.load(source, meta=meta)
         doc.corpus_id = corpus_id
         doc.data_level = level
         doc.created_by = created_by
@@ -75,17 +77,26 @@ class IngestService:
         chunks = []
         try:
             self.store.update_parse_status(doc.id, ParseStatus.PARSING)
-            chunks = self.chunker.chunk(doc, policy=self.policy)
+            with monitor.span("ingest.chunk", format=fmt) as span:
+                chunks = self.chunker.chunk(doc, policy=self.policy)
+                span.set_attribute("chunks", len(chunks))
             if not chunks:
                 raise IngestError("未提取到可索引文本（可能为扫描件或空文档）")
 
             self.store.update_parse_status(doc.id, ParseStatus.INDEXING)
-            if existing is not None:
-                self.indexer.delete_document(doc.id)
-            stats = self.indexer.upsert(chunks)
-            self.store.save_index_stats(stats)
+            with monitor.span("ingest.index", chunks=len(chunks)):
+                if existing is not None:
+                    self.indexer.delete_document(doc.id)
+                stats = self.indexer.upsert(chunks)
+                self.store.save_index_stats(stats)
             self.store.update_parse_status(doc.id, ParseStatus.INDEXED)
+            monitor.metrics.inc_counter(
+                "finrag_ingest_total", labels=(("format", fmt), ("status", "ok"))
+            )
         except Exception as exc:
+            monitor.metrics.inc_counter(
+                "finrag_ingest_total", labels=(("format", fmt), ("status", "failed"))
+            )
             self.store.update_parse_status(
                 doc.id,
                 ParseStatus.FAILED,

@@ -13,6 +13,7 @@ from finrag_saturn.core.generation.refusal import (
     build_refusal_message,
 )
 from finrag_saturn.core.protocols import ChatProvider, Generator
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import Answer, ChatMessage, RetrievalHit
 
 
@@ -39,21 +40,32 @@ class GroundedGenerator(Generator):
         history: Sequence[ChatMessage] | None = None,
     ) -> Answer:
         started = time.perf_counter()
-        refused, reason = self.refusal.should_refuse(question, hits)
+        with monitor.span("generation.refusal_check", hits=len(hits)) as span:
+            refused, reason = self.refusal.should_refuse(question, hits)
+            span.set_attribute("refused", refused)
         if refused:
             return self._refuse(hits, reason, started)
 
         messages = build_qa_prompt(
             question, hits, history, disclaimer=self.disclaimer
         )
-        output = self.chat.chat(messages, stream=False)
-        content = output if isinstance(output, str) else "".join(output)
+        with monitor.span(
+            "generation.llm", messages=len(messages), hits=len(hits)
+        ) as span:
+            output = self.chat.chat(messages, stream=False)
+            content = output if isinstance(output, str) else "".join(output)
+            span.set_attribute("chars", len(content))
 
-        if self.refusal.should_refuse_answer(content):
+        with monitor.span("generation.refusal_check_answer") as span:
+            should_refuse = self.refusal.should_refuse_answer(content)
+            span.set_attribute("refused", should_refuse)
+        if should_refuse:
             return self._refuse(hits, REASON_NO_BASIS, started)
 
         content = content.replace(NO_EVIDENCE_MARKER, "")
-        content, citations = self.citations.align(content, hits)
+        with monitor.span("generation.citations", hits=len(hits)) as span:
+            content, citations = self.citations.align(content, hits)
+            span.set_attribute("citations", len(citations))
         return Answer(
             content=content.strip(),
             citations=citations,

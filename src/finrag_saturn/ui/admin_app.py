@@ -155,6 +155,75 @@ def _audit_page(settings: Settings, user: str) -> None:
             st.error(api_error_message(payload))
 
 
+def _monitor_page(settings: Settings, user: str) -> None:
+    st.subheader("链路监控（全链路追踪 / 指标）")
+    status, payload = api_request(
+        settings, "GET", "/api/v1/monitor/status", user=user
+    )
+    if status != 200:
+        st.error(api_error_message(payload))
+        return
+    if not payload.get("enabled"):
+        st.info("链路监控未启用（FINRAG_MONITORING_ENABLE=false）。")
+        return
+    st.caption(
+        f"环境 {payload.get('env')} · 采样率 {payload.get('sample_rate')} · "
+        f"最近链路 {payload.get('trace_count')} · "
+        f"Prometheus {payload.get('prometheus_path')}"
+    )
+
+    limit = st.slider(
+        "最近链路条数", min_value=10, max_value=200, value=50, step=10
+    )
+    status, payload = api_request(
+        settings,
+        "GET",
+        "/api/v1/monitor/traces",
+        user=user,
+        params={"limit": int(limit)},
+    )
+    if status != 200:
+        st.error(api_error_message(payload))
+        return
+    traces = payload.get("traces", [])
+    if not traces:
+        st.info("暂无链路数据，先在问答端发起一次提问。")
+    else:
+        st.dataframe(traces, use_container_width=True)
+        trace_id = st.selectbox(
+            "查看链路详情", [item["trace_id"] for item in traces]
+        )
+        status, detail = api_request(
+            settings,
+            "GET",
+            f"/api/v1/monitor/traces/{trace_id}",
+            user=user,
+        )
+        if status == 200:
+            st.markdown("**阶段瀑布**")
+            st.dataframe(detail.get("spans", []), use_container_width=True)
+        else:
+            st.error(api_error_message(detail))
+
+    status, snapshot = api_request(
+        settings, "GET", "/api/v1/monitor/metrics", user=user
+    )
+    if status != 200:
+        st.error(api_error_message(snapshot))
+        return
+    st.markdown("**指标快照**")
+    metrics = snapshot.get("metrics", {})
+    for title, key in (
+        ("延迟分位（毫秒）", "histograms"),
+        ("计数器", "counters"),
+        ("仪表盘", "gauges"),
+    ):
+        rows = metrics.get(key, [])
+        if rows:
+            st.caption(title)
+            st.dataframe(rows, use_container_width=True)
+
+
 def main() -> None:
     st.set_page_config(page_title="FinRAG-Saturn 管理端", page_icon="🪐", layout="wide")
     settings = Settings.from_env()
@@ -162,7 +231,8 @@ def main() -> None:
     st.title("FinRAG-Saturn · 管理端")
     user = st.sidebar.text_input("操作人", value="admin")
     page = st.sidebar.selectbox(
-        "功能", ["文档接入", "语料管理", "索引状态", "审计检索", "评测看板"]
+        "功能",
+        ["文档接入", "语料管理", "索引状态", "审计检索", "链路监控", "评测看板"],
     )
     st.sidebar.caption(f"API：{settings.api_base_url}")
 
@@ -174,6 +244,8 @@ def main() -> None:
         _index_page(settings, user)
     elif page == "审计检索":
         _audit_page(settings, user)
+    elif page == "链路监控":
+        _monitor_page(settings, user)
     else:
         st.subheader("评测看板（F-12）")
         st.info("评测工作台为二期功能（FRS-RA-003 第 13 章）。")

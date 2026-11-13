@@ -19,9 +19,14 @@ _INT_FIELDS = frozenset({
     "audit_retention_days",
     "server_port",
     "max_retries",
+    "monitoring_slow_ms",
+    "monitoring_max_traces",
+    "monitoring_max_samples",
 })
-_FLOAT_FIELDS = frozenset({"refusal_min_score", "timeout"})
-_BOOL_FIELDS = frozenset({"embedding_enable", "rerank_enable"})
+_FLOAT_FIELDS = frozenset(
+    {"refusal_min_score", "timeout", "monitoring_sample_rate"}
+)
+_BOOL_FIELDS = frozenset({"embedding_enable", "rerank_enable", "monitoring_enable"})
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,16 @@ class Settings:
     api_base_url: str = "http://127.0.0.1:8000"
     timeout: float = 60.0
     max_retries: int = 3
+
+    # --- 链路监控（全链路追踪 / 指标 / 结构化日志）---
+    monitoring_enable: bool = True  # 总开关：关闭后零埋点开销
+    monitoring_log_level: str = "INFO"
+    monitoring_log_format: str = "auto"  # auto | text | json（auto：dev 文本 / prod JSON）
+    monitoring_log_file: str = ""  # 可选：额外落文件（生产建议）
+    monitoring_sample_rate: float = -1.0  # 负数=按环境自动（dev 1.0 / prod 0.2）
+    monitoring_slow_ms: int = 3000  # 慢请求/慢阶段告警阈值（毫秒）
+    monitoring_max_traces: int = 500  # 内存保留的最近链路数
+    monitoring_max_samples: int = 2000  # 每个指标保留的样本数（分位数）
 
     @classmethod
     def from_env(cls) -> Settings:

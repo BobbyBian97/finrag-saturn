@@ -9,6 +9,7 @@ import httpx
 
 from finrag_saturn.core.exceptions import ProviderError
 from finrag_saturn.core.protocols import ChatProvider
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import ChatMessage
 
 
@@ -52,49 +53,66 @@ class OpenAICompatChatProvider(ChatProvider):
         return self._complete(payload)
 
     def _complete(self, payload: dict) -> str:
-        last_error: Exception | None = None
-        for attempt in range(self.max_retries):
+        with monitor.span(
+            "provider.chat",
+            provider="openai_compat",
+            model=self.model,
+            stream=False,
+        ) as span:
+            last_error: Exception | None = None
+            for attempt in range(self.max_retries):
+                span.set_attribute("attempts", attempt + 1)
+                try:
+                    response = httpx.post(
+                        self._url(),
+                        json=payload,
+                        headers=self._headers(),
+                        timeout=self.timeout,
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+                    return str(data["choices"][0]["message"]["content"] or "")
+                except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
+                    last_error = exc
+                    if attempt + 1 < self.max_retries:
+                        time.sleep(min(0.5 * (attempt + 1), 2.0))
+            raise ProviderError(f"Chat 调用失败：{last_error}")
+
+    def _stream(self, payload: dict) -> Iterator[str]:
+        with monitor.span(
+            "provider.chat",
+            provider="openai_compat",
+            model=self.model,
+            stream=True,
+        ):
             try:
-                response = httpx.post(
+                with httpx.stream(
+                    "POST",
                     self._url(),
                     json=payload,
                     headers=self._headers(),
                     timeout=self.timeout,
-                )
-                response.raise_for_status()
-                data = response.json()
-                return str(data["choices"][0]["message"]["content"] or "")
-            except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
-                last_error = exc
-                if attempt + 1 < self.max_retries:
-                    time.sleep(min(0.5 * (attempt + 1), 2.0))
-        raise ProviderError(f"Chat 调用失败：{last_error}")
-
-    def _stream(self, payload: dict) -> Iterator[str]:
-        try:
-            with httpx.stream(
-                "POST",
-                self._url(),
-                json=payload,
-                headers=self._headers(),
-                timeout=self.timeout,
-            ) as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    if not line:
-                        continue
-                    data = line[5:].strip() if line.startswith("data:") else line.strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    piece = (choices[0].get("delta") or {}).get("content")
-                    if piece:
-                        yield piece
-        except httpx.HTTPError as exc:
-            raise ProviderError(f"Chat 流式调用失败：{exc}") from exc
+                ) as response:
+                    response.raise_for_status()
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        data = (
+                            line[5:].strip()
+                            if line.startswith("data:")
+                            else line.strip()
+                        )
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        piece = (choices[0].get("delta") or {}).get("content")
+                        if piece:
+                            yield piece
+            except httpx.HTTPError as exc:
+                raise ProviderError(f"Chat 流式调用失败：{exc}") from exc

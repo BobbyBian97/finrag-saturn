@@ -32,6 +32,7 @@ from finrag_saturn.core.protocols import ChatProvider, EmbeddingProvider
 from finrag_saturn.core.retrieval.hybrid import HybridRetriever
 from finrag_saturn.core.retrieval.rerank import RerankStage
 from finrag_saturn.core.security.authz import RoleBasedAuthorizer
+from finrag_saturn.observability import monitor
 from finrag_saturn.services.corpus_service import CorpusService
 from finrag_saturn.services.ingest_service import IngestService
 from finrag_saturn.services.qa_service import QAService
@@ -82,6 +83,7 @@ def build_container(
 ) -> Container:
     """构建完整依赖图；chat/embedder 可注入（测试或本地替身）。"""
     settings = settings or Settings.from_env()
+    monitor.configure(settings)  # 链路监控总开关在此生效（关闭时零埋点开销）
     store = SqliteStore(settings.db_path)
 
     if embedder is None and settings.embedding_enable:

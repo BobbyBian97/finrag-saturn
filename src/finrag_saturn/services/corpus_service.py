@@ -8,6 +8,7 @@ from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.core.exceptions import NotFoundError
 from finrag_saturn.core.protocols import AuditLogger, Indexer
 from finrag_saturn.core.security.audit import AuditAction, AuditService
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import Document, IndexStats, ParseStatus
 
 
@@ -93,7 +94,11 @@ class CorpusService:
         }
 
     def rebuild_index(self, corpus_id: str = "*", *, user_id: str = "system") -> IndexStats:
-        stats = self.indexer.rebuild(corpus_id or "*")
+        with monitor.span("index.rebuild", corpus_id=corpus_id or "*") as span:
+            stats = self.indexer.rebuild(corpus_id or "*")
+            span.set_attributes(
+                {"doc_count": stats.doc_count, "chunk_count": stats.chunk_count}
+            )
         if self._audit is not None:
             self._audit.record(
                 user_id=user_id,

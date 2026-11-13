@@ -5,7 +5,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from finrag_saturn import __version__
+from finrag_saturn.api.monitoring import MonitoringMiddleware
 from finrag_saturn.api.routers import audit, documents, eval, health, qa, sessions
+from finrag_saturn.api.routers import monitor as monitor_routes
+from finrag_saturn.config import Settings
 from finrag_saturn.core.exceptions import (
     FinragError,
     IngestError,
@@ -26,13 +29,19 @@ _ERROR_STATUS: tuple[tuple[type[FinragError], int], ...] = (
 
 def create_app() -> FastAPI:
     """构建 FastAPI 应用；业务端点已按期次点亮（评测二期仍 501）。"""
+    from finrag_saturn.observability import monitor
+
+    monitor.configure(Settings.from_env())  # 工厂路径先行生效；容器装配时再校准
     app = FastAPI(
         title="FinRAG-Saturn",
         version=__version__,
         description="企业级金融 RAG 系统服务层（FRS-RA-003）",
     )
+    app.add_middleware(MonitoringMiddleware)
     for module in (health, qa, sessions, documents, audit, eval):
         app.include_router(module.router)
+    app.include_router(monitor_routes.router)
+    app.include_router(monitor_routes.metrics_router)
 
     @app.exception_handler(FinragError)
     async def _finrag_error_handler(request: Request, exc: FinragError) -> JSONResponse:

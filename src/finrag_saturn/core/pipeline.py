@@ -17,6 +17,7 @@ from finrag_saturn.core.protocols import (
     SessionStore,
 )
 from finrag_saturn.core.security.audit import AuditAction, AuditService
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import Answer, ChatMessage, User
 
 
@@ -61,36 +62,53 @@ class QAPipeline:
 
         history: list[ChatMessage] = []
         if session_id is not None:
-            if self.session_store is None:
-                raise NotFoundError("会话功能未启用")
-            if self.session_store.get_session(session_id) is None:
-                raise NotFoundError(f"会话不存在：{session_id}")
-            history = self.session_store.history(session_id)[-self.max_history_messages :]
+            with monitor.span("qa.history", session_id=session_id):
+                if self.session_store is None:
+                    raise NotFoundError("会话功能未启用")
+                if self.session_store.get_session(session_id) is None:
+                    raise NotFoundError(f"会话不存在：{session_id}")
+                history = self.session_store.history(session_id)[
+                    -self.max_history_messages :
+                ]
 
-        access = self.authorizer.access_filter(user)
-        hits = self.retriever.retrieve(question, top_k=self.candidate_k, access=access)
-        if self.reranker is not None:
-            hits = self.reranker.rerank(question, hits, top_k=self.top_k)
-        else:
-            hits = list(hits)[: self.top_k]
+        with monitor.span("qa.authorize", role=user.role):
+            access = self.authorizer.access_filter(user)
+        with monitor.span("qa.retrieve", candidate_k=self.candidate_k):
+            hits = self.retriever.retrieve(
+                question, top_k=self.candidate_k, access=access
+            )
+        with monitor.span("qa.rerank", hits=len(hits), top_k=self.top_k):
+            if self.reranker is not None:
+                hits = self.reranker.rerank(question, hits, top_k=self.top_k)
+            else:
+                hits = list(hits)[: self.top_k]
 
-        answer = self.generator.generate(question, hits, history)
+        with monitor.span("qa.generate", hits=len(hits), history=len(history)) as span:
+            answer = self.generator.generate(question, hits, history)
+            span.set_attributes(
+                {
+                    "refused": answer.refused,
+                    "citations": len(answer.citations),
+                    "refusal_reason": answer.refusal_reason or "",
+                }
+            )
         answer.latency_ms = (time.perf_counter() - started) * 1000
 
         if session_id is not None and self.session_store is not None:
-            self.session_store.append_message(
-                session_id, ChatMessage(role="user", content=question)
-            )
-            self.session_store.append_message(
-                session_id,
-                ChatMessage(
-                    role="assistant",
-                    content=answer.content,
-                    citations=answer.citations,
-                    refused=answer.refused,
-                    latency_ms=answer.latency_ms,
-                ),
-            )
+            with monitor.span("qa.persist_session", session_id=session_id):
+                self.session_store.append_message(
+                    session_id, ChatMessage(role="user", content=question)
+                )
+                self.session_store.append_message(
+                    session_id,
+                    ChatMessage(
+                        role="assistant",
+                        content=answer.content,
+                        citations=answer.citations,
+                        refused=answer.refused,
+                        latency_ms=answer.latency_ms,
+                    ),
+                )
 
         if audit is not None:
             audit.record(
@@ -104,4 +122,8 @@ class QAPipeline:
                     "latency_ms": answer.latency_ms,
                 },
             )
+        monitor.metrics.inc_counter(
+            "finrag_qa_outcomes_total",
+            labels=(("outcome", "refused" if answer.refused else "answered"),),
+        )
         return answer
