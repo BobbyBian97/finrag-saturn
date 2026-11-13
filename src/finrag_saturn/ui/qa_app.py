@@ -1,19 +1,196 @@
-"""问答端入口（Streamlit）：会话管理 + 引用溯源 + 拒答提示，全部经 REST API。
+"""问答端入口（Streamlit）：访问验证 + 会话管理 + 引用溯源 + 拒答提示。
 
+所有数据仍经 REST API 获取；本文件只负责呈现层。
 启动：
     python -m streamlit run src/finrag_saturn/ui/qa_app.py
 """
 from __future__ import annotations
 
 import hmac
+import html
 import os
 
 import streamlit as st
 
 from finrag_saturn.config import Settings
 from finrag_saturn.types import Citation
+from finrag_saturn.ui import theme
 from finrag_saturn.ui.api_client import api_error_message, api_request
+from finrag_saturn.ui.components import brand
 from finrag_saturn.ui.components.citations import render_citations
+
+_TEMP_SESSION_LABEL = "（临时对话 · 不保存）"
+_ASSISTANT_AVATAR = brand.app_icon_data_uri() or brand.mark_data_uri() or "🪐"
+
+_REASON_LABELS = {
+    "no_evidence": "未检索到可用依据",
+    "low_score": "检索相关度低于阈值",
+    "generator_no_basis": "生成端未找到可引用依据",
+}
+
+_SUGGESTIONS = (
+    "比较近三年营业收入与毛利率的变化",
+    "该公司的主要风险因素有哪些？",
+    "监管对关联交易披露有哪些要求？",
+    "总结最新研报的核心结论",
+)
+
+# 加载反馈统一放在交互框上，不使用 Streamlit 右上角的运行状态。
+_QA_CSS = """
+[data-testid="stStatusWidget"] { display: none !important; }
+"""
+
+_BUSY_CSS = """
+/* 生成中：进度贴到交互框上 */
+[data-testid="stBottomBlockContainer"] { position: relative; }
+
+[data-testid="stBottomBlockContainer"]::before {
+  content: "正在检索证据 → 生成回答";
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 2px);
+  transform: translateX(-50%);
+  z-index: 3;
+  padding: 3px 11px;
+  border: 1px solid rgba(227, 179, 83, 0.3);
+  border-radius: var(--fs-radius-pill);
+  background: rgba(11, 18, 32, 0.92);
+  color: var(--fs-gold-bright);
+  font-size: 0.7rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  box-shadow: 0 10px 28px -18px rgba(227, 179, 83, 0.85);
+  animation: fs-busy-breathe 1.6s ease-in-out infinite;
+  pointer-events: none;
+}
+
+[data-testid="stChatInput"] {
+  position: relative;
+  border-color: rgba(227, 179, 83, 0.5) !important;
+  box-shadow: 0 0 0 1px rgba(227, 179, 83, 0.16),
+    0 18px 44px -30px rgba(227, 179, 83, 0.75);
+}
+
+[data-testid="stChatInput"]::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  bottom: 1px;
+  height: 2px;
+  border-radius: 0 0 var(--fs-radius-card) var(--fs-radius-card);
+  background: linear-gradient(
+    90deg,
+    rgba(227, 179, 83, 0) 0%,
+    rgba(227, 179, 83, 0.85) 35%,
+    rgba(244, 214, 140, 0.95) 50%,
+    rgba(227, 179, 83, 0.85) 65%,
+    rgba(227, 179, 83, 0) 100%
+  );
+  background-size: 45% 100%;
+  background-repeat: no-repeat;
+  animation: fs-busy-scan 1.35s linear infinite;
+  pointer-events: none;
+}
+
+[data-testid="stChatInput"],
+[data-testid="stChatInput"] * { cursor: progress; }
+
+[data-testid="stChatInput"] textarea {
+  color: var(--fs-gold-bright);
+  -webkit-text-fill-color: var(--fs-gold-bright);
+  opacity: 1;
+}
+
+[data-testid="stChatInput"] textarea::placeholder {
+  color: rgba(244, 214, 140, 0.72);
+  -webkit-text-fill-color: rgba(244, 214, 140, 0.72);
+}
+
+@keyframes fs-busy-scan {
+  0% { background-position: -60% 0; }
+  100% { background-position: 160% 0; }
+}
+
+@keyframes fs-busy-breathe {
+  0%, 100% { border-color: rgba(227, 179, 83, 0.22); }
+  50% { border-color: rgba(227, 179, 83, 0.55); }
+}
+
+@media (max-width: 900px) {
+  [data-testid="stBottomBlockContainer"]::before {
+    font-size: 0.64rem;
+    padding: 2px 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-testid="stBottomBlockContainer"]::before,
+  [data-testid="stChatInput"]::after { animation: none; }
+}
+"""
+
+
+def _inject_qa_css() -> None:
+    st.markdown(f"<style>{_QA_CSS}</style>", unsafe_allow_html=True)
+
+
+def _inject_busy_css() -> None:
+    st.markdown(f"<style>{_BUSY_CSS}</style>", unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# 访问验证
+# ---------------------------------------------------------------------------
+def _render_access_gate(expected: str) -> None:
+    """品牌化访问验证页：符号、说明与克制的表单，不呈现系统弹窗感。"""
+    _left, center, _right = st.columns([1, 1.15, 1])
+    with center:
+        with st.container(key="fs-gate"):
+            st.markdown(
+                '<div class="fs-gate">'
+                f'{brand.mark_img(css_class="fs-gate__mark", alt="FinRAG Saturn 品牌符号")}'
+                '<div class="fs-gate__eyebrow">PRIVATE FINANCIAL KNOWLEDGE ENGINE</div>'
+                '<h1 class="fs-gate__title">FinRAG '
+                '<span class="fs-gate__accent">Saturn</span></h1>'
+                '<p class="fs-gate__text">金融级可信问答 · 引用可溯源 · 私有化部署。'
+                "<br/>请输入管理员分配的访问令牌。</p>"
+                "</div>",
+                unsafe_allow_html=True,
+                anchors=False,
+            )
+            error: str | None = None
+            with st.form("fs_access_form", border=False):
+                token = st.text_input(
+                    "访问令牌",
+                    type="password",
+                    placeholder="访问令牌",
+                    label_visibility="collapsed",
+                )
+                submitted = st.form_submit_button(
+                    "进入问答", type="primary", width="stretch"
+                )
+            if submitted:
+                value = token.strip()
+                if not value:
+                    error = "请输入访问令牌。"
+                elif hmac.compare_digest(value, expected):
+                    st.session_state["_token_ok"] = True
+                    st.rerun()
+                else:
+                    error = "令牌无效，请核对后重试。"
+            if error:
+                st.markdown(
+                    f'<div class="fs-gate__error" role="alert">'
+                    f"{html.escape(error)}</div>",
+                    unsafe_allow_html=True,
+                )
+            st.markdown(
+                '<div class="fs-gate__hint">本系统面向内部授权用户 · '
+                "请在可信网络中访问</div>",
+                unsafe_allow_html=True,
+            )
 
 
 def _check_access_token() -> bool:
@@ -25,18 +202,13 @@ def _check_access_token() -> bool:
     if provided and hmac.compare_digest(provided, expected):
         st.session_state["_token_ok"] = True
         return True
-    st.title("FinRAG-Saturn · 访问验证")
-    st.caption("请输入访问令牌后进入问答系统")
-    token = st.text_input("访问令牌", type="password")
-    if st.button("进入", type="primary") and token:
-        if hmac.compare_digest(token.strip(), expected):
-            st.session_state["_token_ok"] = True
-            st.rerun()
-        else:
-            st.error("令牌无效")
+    _render_access_gate(expected)
     return False
 
 
+# ---------------------------------------------------------------------------
+# 数据与会话状态
+# ---------------------------------------------------------------------------
 def _to_citations(items: list[dict]) -> list[Citation]:
     return [
         Citation(
@@ -50,99 +222,322 @@ def _to_citations(items: list[dict]) -> list[Citation]:
     ]
 
 
-def _render_message(message: dict) -> None:
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
-        if message.get("refused"):
-            st.warning(f"已拒答（原因：{message.get('refusal_reason') or '证据不足'}）")
-        render_citations(_to_citations(message.get("citations", [])))
-        if message.get("latency_ms"):
-            st.caption(f"耗时 {message['latency_ms']:.0f} ms")
-
-
-def main() -> None:
-    st.set_page_config(page_title="FinRAG-Saturn 问答", page_icon="🪐", layout="centered")
-    if not _check_access_token():
-        return
-    settings = Settings.from_env()
-
-    st.title("FinRAG-Saturn · 金融知识问答")
-    st.caption("深空金环 · 金融级可信问答（引用溯源 · 拒答机制 · 私有化合规）")
-    st.info(settings.disclaimer_text)
-
+def _init_state() -> None:
     st.session_state.setdefault("user", "admin")
     st.session_state.setdefault("sessions", [])
     st.session_state.setdefault("session_id", None)
     st.session_state.setdefault("messages", [])
 
-    with st.sidebar:
-        st.session_state.user = st.text_input("用户名", value=st.session_state.user)
-        user = str(st.session_state.user).strip() or "anonymous"
 
-        if st.button("刷新会话列表", use_container_width=True):
-            status, payload = api_request(settings, "GET", "/api/v1/qa/sessions", user=user)
-            if status == 200:
-                st.session_state.sessions = payload
-            else:
-                st.error(api_error_message(payload))
+def _session_title(session: dict) -> str:
+    return str(session.get("title") or "未命名会话")
 
-        if st.button("新建会话", use_container_width=True):
+
+def _session_label(session: dict) -> str:
+    session_id = str(session.get("id", ""))
+    return f"{_session_title(session)} · {session_id[:8]}"
+
+
+def _refresh_sessions(settings: Settings, user: str) -> None:
+    status, payload = api_request(settings, "GET", "/api/v1/qa/sessions", user=user)
+    if status == 200 and isinstance(payload, list):
+        st.session_state.sessions = payload
+        current_id = st.session_state.session_id
+        if current_id and not any(
+            str(item.get("id")) == str(current_id) for item in payload
+        ):
+            st.session_state.session_id = None
+    else:
+        st.error(api_error_message(payload))
+
+
+def _create_session(settings: Settings, user: str) -> None:
+    status, payload = api_request(
+        settings,
+        "POST",
+        "/api/v1/qa/sessions",
+        user=user,
+        json={"title": "新建会话"},
+    )
+    if status == 200 and isinstance(payload, dict) and payload.get("id"):
+        sessions = list(st.session_state.sessions)
+        if not any(
+            str(item.get("id")) == str(payload["id"]) for item in sessions
+        ):
+            sessions.insert(0, payload)
+        st.session_state.sessions = sessions
+        st.session_state.session_id = payload["id"]
+        st.session_state.messages = []
+    else:
+        st.error(api_error_message(payload))
+
+
+def _session_picker(settings: Settings, user: str) -> None:
+    sessions = list(st.session_state.sessions)
+    labels = [_TEMP_SESSION_LABEL] + [_session_label(item) for item in sessions]
+    current_id = st.session_state.session_id
+    index = 0
+    if current_id:
+        for position, item in enumerate(sessions, start=1):
+            if str(item.get("id")) == str(current_id):
+                index = position
+                break
+    choice = st.selectbox(
+        "会话",
+        labels,
+        index=min(index, len(labels) - 1),
+        label_visibility="collapsed",
+    )
+    if choice == _TEMP_SESSION_LABEL:
+        st.session_state.session_id = None
+        return
+    selected = sessions[labels.index(choice) - 1]
+    selected_id = str(selected.get("id"))
+    if selected_id == str(st.session_state.session_id or ""):
+        return
+    st.session_state.session_id = selected_id
+    status, payload = api_request(
+        settings,
+        "GET",
+        f"/api/v1/qa/sessions/{selected_id}/messages",
+        user=user,
+    )
+    if status == 200 and isinstance(payload, list):
+        st.session_state.messages = payload
+    else:
+        st.session_state.messages = []
+        st.error(api_error_message(payload))
+
+
+def _render_current_session() -> None:
+    session_id = st.session_state.session_id
+    sessions = list(st.session_state.sessions)
+    current = next(
+        (item for item in sessions if str(item.get("id")) == str(session_id)),
+        None,
+    )
+    if session_id:
+        title = _session_title(current) if current else "当前会话"
+        st.markdown(
+            '<div class="fs-session-current">'
+            '<span class="fs-session-current__dot" aria-hidden="true"></span>'
+            "<div>"
+            f'<div class="fs-session-current__title">{html.escape(title)}</div>'
+            f'<div class="fs-session-current__meta">当前会话 · '
+            f"{html.escape(str(session_id)[:8])}</div>"
+            "</div></div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<div class="fs-session-current fs-session-current--temp">'
+            '<span class="fs-session-current__dot" aria-hidden="true"></span>'
+            "<div>"
+            '<div class="fs-session-current__title">临时对话</div>'
+            '<div class="fs-session-current__meta">不保存历史 · 单次问答</div>'
+            "</div></div>",
+            unsafe_allow_html=True,
+        )
+
+
+def _delete_session_zone(settings: Settings, user: str) -> None:
+    session_id = st.session_state.session_id
+    with st.popover(
+        "删除当前会话",
+        icon=":material/delete:",
+        type="tertiary",
+        width="stretch",
+        disabled=not session_id,
+        key="fs-delete-popover",
+        help="删除后不可恢复" if session_id else "请先选择或新建会话",
+    ):
+        st.markdown(
+            '<div class="fs-danger__title">危险操作</div>', unsafe_allow_html=True
+        )
+        st.caption("删除后该会话及其历史消息不可恢复，仅影响你自己的会话。")
+        confirm = st.checkbox(
+            "我确认删除当前会话",
+            key=f"fs-delete-confirm-{session_id or 'none'}",
+        )
+        if st.button(
+            "确认删除",
+            key="fs-delete-confirm-button",
+            width="stretch",
+            disabled=not confirm,
+        ):
             status, payload = api_request(
                 settings,
-                "POST",
-                "/api/v1/qa/sessions",
+                "DELETE",
+                f"/api/v1/qa/sessions/{session_id}",
                 user=user,
-                json={"title": "新建会话"},
             )
             if status == 200:
-                st.session_state.session_id = payload["id"]
+                st.session_state.sessions = [
+                    item
+                    for item in st.session_state.sessions
+                    if str(item.get("id")) != str(session_id)
+                ]
+                st.session_state.session_id = None
                 st.session_state.messages = []
+                st.rerun()
             else:
                 st.error(api_error_message(payload))
 
-        session_options = ["（不保存会话）"] + [
-            f"{item['title'] or item['id'][:8]} · {item['id'][:8]}"
-            for item in st.session_state.sessions
-        ]
-        choice = st.selectbox("会话", session_options)
-        if choice != "（不保存会话）":
-            index = session_options.index(choice) - 1
-            selected_id = st.session_state.sessions[index]["id"]
-            if selected_id != st.session_state.session_id:
-                st.session_state.session_id = selected_id
-                status, payload = api_request(
-                    settings,
-                    "GET",
-                    f"/api/v1/qa/sessions/{selected_id}/messages",
-                    user=user,
-                )
-                st.session_state.messages = payload if status == 200 else []
+
+def _render_sidebar(settings: Settings) -> str:
+    with st.sidebar:
+        brand.render_compact_brand(subtitle="金融知识问答")
+        st.session_state.user = st.text_input(
+            "用户名",
+            value=st.session_state.user,
+            help="用于会话归属与审计记录",
+        )
+        user = str(st.session_state.user).strip() or "anonymous"
+
+        st.markdown(
+            '<div class="fs-side-label">会话</div>', unsafe_allow_html=True
+        )
+        col_new, col_refresh = st.columns(2)
+        with col_new:
+            if st.button(
+                "新建",
+                icon=":material/add:",
+                width="stretch",
+                help="创建一个可保留历史的会话",
+            ):
+                _create_session(settings, user)
+        with col_refresh:
+            if st.button(
+                "刷新",
+                icon=":material/refresh:",
+                type="tertiary",
+                width="stretch",
+                help="重新拉取会话列表",
+            ):
+                _refresh_sessions(settings, user)
+
+        if st.session_state.sessions:
+            _session_picker(settings, user)
         else:
-            st.session_state.session_id = None
+            st.caption("暂无历史会话 · 点击「刷新」加载，或「新建」开始")
+        _render_current_session()
+        _delete_session_zone(settings, user)
 
-        if st.session_state.session_id and st.button("删除当前会话", use_container_width=True):
-            api_request(
-                settings,
-                "DELETE",
-                f"/api/v1/qa/sessions/{st.session_state.session_id}",
-                user=user,
-            )
-            st.session_state.session_id = None
-            st.session_state.messages = []
-            st.rerun()
+        st.divider()
+        st.markdown(
+            f'<div class="fs-side-foot">API · '
+            f"{html.escape(settings.api_base_url)}</div>",
+            unsafe_allow_html=True,
+        )
+    return user
 
-    for message in st.session_state.messages:
-        _render_message(message)
 
-    prompt = st.chat_input("请输入您的问题")
-    if not prompt:
+# ---------------------------------------------------------------------------
+# 对话渲染
+# ---------------------------------------------------------------------------
+def _format_latency(latency_ms: object) -> str:
+    try:
+        value = float(latency_ms)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return ""
+    if value >= 1000:
+        return f"耗时 {value / 1000:.1f} s"
+    return f"耗时 {value:.0f} ms"
+
+
+def _render_refusal(message: dict) -> None:
+    """拒答是产品能力：中性说明原因，并给下一步建议，不使用红色报错。"""
+    reason_code = str(message.get("refusal_reason") or "")
+    reason = _REASON_LABELS.get(reason_code, "证据不足")
+    content = str(message.get("content") or "").strip()
+    body = (
+        html.escape(content)
+        if content
+        else "当前语料中没有足够依据支撑该问题。"
+    )
+    st.markdown(
+        '<div class="fs-refusal" role="status">'
+        '<div class="fs-refusal__head">'
+        '<span class="fs-refusal__mark" aria-hidden="true">–</span>'
+        "<span>未生成回答</span>"
+        '<span class="fs-refusal__tag">已拒答</span>'
+        "</div>"
+        f'<p class="fs-refusal__reason">{body}</p>'
+        f'<div class="fs-refusal__reason-meta">原因 · {html.escape(reason)}</div>'
+        '<div class="fs-refusal__next"><b>下一步建议</b><ul>'
+        "<li>换一种问法：补充标的名称、报告期或指标口径。</li>"
+        "<li>如确信语料中已有答案，请联系管理员补充语料或检查访问权限。</li>"
+        "</ul></div></div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _render_assistant(message: dict, *, key_prefix: str) -> None:
+    if message.get("error"):
+        st.error(str(message.get("content") or "回答生成失败，请稍后重试。"))
         return
+    if message.get("refused"):
+        _render_refusal(message)
+    else:
+        citations = _to_citations(message.get("citations") or [])
+        count = len(citations)
+        status_text = (
+            f"已核验 <b>{count}</b> 条引用" if count else "未附引用来源"
+        )
+        st.markdown(
+            '<div class="fs-answer-head">'
+            '<span class="fs-dot" aria-hidden="true"></span>'
+            '<span class="fs-answer-head__brand">SATURN</span>'
+            f"<span>{status_text}</span></div>",
+            unsafe_allow_html=True,
+        )
+        content = str(message.get("content") or "")
+        if content:
+            st.markdown(content)
+        render_citations(citations, key_prefix=key_prefix)
+    latency = _format_latency(message.get("latency_ms"))
+    if latency:
+        st.caption(latency)
 
-    user_message = {"role": "user", "content": prompt}
-    st.session_state.messages.append(user_message)
-    _render_message(user_message)
 
-    session_id = st.session_state.session_id
+def _render_message(message: dict, *, key_prefix: str) -> None:
+    role = str(message.get("role") or "assistant")
+    if role == "user":
+        with st.chat_message("user"):
+            st.markdown(str(message.get("content") or ""))
+        return
+    with st.chat_message("assistant", avatar=_ASSISTANT_AVATAR):
+        _render_assistant(message, key_prefix=key_prefix)
+
+
+def _queue_prompt(prompt: str) -> None:
+    """提交问题：先落用户消息并锁定交互框，下一轮再执行阻塞检索。"""
+    text = prompt.strip()
+    if not text:
+        return
+    st.session_state.messages.append({"role": "user", "content": text})
+    st.session_state["_qa_pending"] = {
+        "prompt": text,
+        "session_id": st.session_state.session_id,
+    }
+    st.rerun()
+
+
+def _resolve_pending(settings: Settings, user: str) -> None:
+    """忙碌轮：调用问答 API，结束后清除待办并重绘完整对话。"""
+    pending = st.session_state.get("_qa_pending")
+    if isinstance(pending, dict):
+        prompt = str(pending.get("prompt") or "").strip()
+        session_id = pending.get("session_id") or st.session_state.session_id
+    else:
+        prompt = str(pending or "").strip()
+        session_id = st.session_state.session_id
+    if not prompt:
+        st.session_state.pop("_qa_pending", None)
+        st.rerun()
+
     if session_id:
         status, payload = api_request(
             settings,
@@ -153,23 +548,109 @@ def main() -> None:
         )
     else:
         status, payload = api_request(
-            settings, "POST", "/api/v1/qa/ask", user=user, json={"question": prompt}
+            settings,
+            "POST",
+            "/api/v1/qa/ask",
+            user=user,
+            json={"question": prompt},
         )
+    if status != 200 or not isinstance(payload, dict):
+        assistant_message = {
+            "role": "assistant",
+            "content": f"回答生成失败：{api_error_message(payload)}",
+            "error": True,
+        }
+    else:
+        assistant_message = {
+            "role": "assistant",
+            "content": payload.get("answer", ""),
+            "citations": payload.get("citations", []),
+            "refused": payload.get("refused", False),
+            "refusal_reason": payload.get("refusal_reason"),
+            "latency_ms": payload.get("latency_ms"),
+        }
+    st.session_state.messages.append(assistant_message)
+    st.session_state.pop("_qa_pending", None)
+    st.rerun()
 
-    if status != 200:
-        st.error(api_error_message(payload))
+
+def _render_empty_state() -> None:
+    st.markdown(
+        '<div class="fs-empty">'
+        '<div class="fs-empty__eyebrow">开始提问</div>'
+        '<p class="fs-empty__text">可以询问财报指标、研报观点、公告要点或监管条款；'
+        "回答会附带可核验的原文引用。</p>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    with st.container(key="fs-suggestions"):
+        columns = st.columns(2)
+        for index, question in enumerate(_SUGGESTIONS):
+            with columns[index % 2]:
+                if st.button(
+                    question,
+                    key=f"fs-suggestion-{index}",
+                    width="stretch",
+                    wrap=True,
+                ):
+                    _queue_prompt(question)
+
+
+# ---------------------------------------------------------------------------
+# 页面入口
+# ---------------------------------------------------------------------------
+def main() -> None:
+    st.set_page_config(
+        page_title="FinRAG-Saturn · 金融知识问答",
+        page_icon=brand.app_icon(),
+        layout="wide",
+        initial_sidebar_state="auto",
+    )
+    theme.inject_theme()
+
+    if not _check_access_token():
         return
 
-    assistant_message = {
-        "role": "assistant",
-        "content": payload.get("answer", ""),
-        "citations": payload.get("citations", []),
-        "refused": payload.get("refused", False),
-        "refusal_reason": payload.get("refusal_reason"),
-        "latency_ms": payload.get("latency_ms"),
-    }
-    st.session_state.messages.append(assistant_message)
-    _render_message(assistant_message)
+    settings = Settings.from_env()
+    _init_state()
+    busy = bool(st.session_state.get("_qa_pending"))
+    if busy:
+        _inject_busy_css()
+    user = _render_sidebar(settings)
+
+    brand.render_brand_header(
+        eyebrow="FINANCE · RETRIEVAL · ANSWERS",
+        title_prefix="FinRAG",
+        title_accent="Saturn",
+        tagline="分层知识 · 多级检索 · 可溯源问答",
+        chips=("引用溯源", "拒答机制", "私有化合规"),
+    )
+    st.markdown(
+        '<div class="fs-disclaimer">'
+        '<span class="fs-disclaimer__label">免责声明</span>'
+        f"<span>{html.escape(settings.disclaimer_text)}</span></div>",
+        unsafe_allow_html=True,
+    )
+
+    for index, message in enumerate(st.session_state.messages):
+        _render_message(message, key_prefix=f"fs-cite-msg-{index}")
+
+    if not st.session_state.messages and not busy:
+        _render_empty_state()
+
+    prompt = st.chat_input(
+        "正在检索证据并核验引用…"
+        if busy
+        else "输入金融问题，支持财报、研报、公告与监管文件…",
+        disabled=busy,
+    )
+
+    if busy:
+        _resolve_pending(settings, user)
+        return
+
+    if prompt:
+        _queue_prompt(prompt)
 
 
 main()

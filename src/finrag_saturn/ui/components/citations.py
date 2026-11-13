@@ -1,6 +1,14 @@
-"""引用卡片组件（F-06）：答案 [n] 标注 ↔ 来源列表，一键核验（NF-09）。"""
+"""引用卡片组件（F-06）：答案 [n] 标注 ↔ 来源列表，一键核验（NF-09）。
+
+设计要点：
+- 编号从 1 开始，与答案中的 ``[n]`` 严格一一对应；
+- 左侧 2px 金色竖线 + 低对比渐变卡片，编号为金色等宽徽章；
+- 页码/章节为次级信息，原文等宽完整展示（保留换行、可复制），不截断；
+- 无引用时不渲染任何空壳。
+"""
 from __future__ import annotations
 
+import html
 from collections.abc import Sequence
 
 import streamlit as st
@@ -8,17 +16,61 @@ import streamlit as st
 from finrag_saturn.types import Citation
 
 
-def render_citations(citations: Sequence[Citation]) -> None:
-    """渲染引用卡片列表（编号与答案 [n] 严格一致）。"""
-    if not citations:
+def _position_html(citation: Citation) -> str:
+    parts: list[str] = []
+    if citation.page:
+        parts.append(f'<span class="fs-cite__pos">第 <b>{citation.page}</b> 页</span>')
+    if citation.section:
+        parts.append(
+            f'<span class="fs-cite__pos">{html.escape(str(citation.section))}</span>'
+        )
+    return "".join(parts)
+
+
+def _render_citation(index: int, citation: Citation, key_prefix: str) -> None:
+    title = html.escape(str(citation.title or "未命名来源"))
+    with st.container(key=f"{key_prefix}-{index}"):
+        st.markdown(
+            '<div class="fs-cite__meta">'
+            f'<span class="fs-cite__badge">[{index}]</span>'
+            f'<span class="fs-cite__title">{title}</span>'
+            f"{_position_html(citation)}"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        with st.expander("原文片段", expanded=False):
+            if citation.doc_id:
+                st.markdown(
+                    f'<div class="fs-cite__doc">文档 ID · '
+                    f"{html.escape(str(citation.doc_id))}</div>",
+                    unsafe_allow_html=True,
+                )
+            if citation.snippet:
+                st.code(citation.snippet, language=None, wrap_lines=True)
+            else:
+                st.caption("该来源未提供原文片段。")
+
+
+def render_citations(
+    citations: Sequence[Citation],
+    *,
+    key_prefix: str = "fs-cite",
+) -> None:
+    """渲染引用卡片列表（编号与答案 ``[n]`` 严格一致）。
+
+    ``key_prefix`` 需在同一页面内唯一（问答端按消息序号传入），
+    以满足 Streamlit 对容器 key 的唯一性要求。
+    """
+    items = list(citations)
+    if not items:
         return
-    st.markdown("**引用来源**")
-    for index, citation in enumerate(citations, start=1):
-        parts = [f"[{index}] {citation.title}"]
-        if citation.page:
-            parts.append(f"第 {citation.page} 页")
-        if citation.section:
-            parts.append(citation.section)
-        with st.expander(" · ".join(parts)):
-            st.caption(f"文档 ID：{citation.doc_id}")
-            st.write(citation.snippet or "（无摘要）")
+    st.markdown(
+        '<div class="fs-cite-section">'
+        '<span class="fs-cite-section__label">引用来源</span>'
+        f'<span class="fs-cite-section__hint">{len(items)} 条 · '
+        "与答案中的 [n] 一一对应</span>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    for index, citation in enumerate(items, start=1):
+        _render_citation(index, citation, key_prefix)
