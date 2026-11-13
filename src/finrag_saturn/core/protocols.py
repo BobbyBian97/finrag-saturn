@@ -19,6 +19,7 @@ from finrag_saturn.types import (
     Document,
     IndexStats,
     RetrievalHit,
+    Session,
     User,
 )
 
@@ -89,11 +90,14 @@ class EmbeddingProvider(Protocol):
 
 @runtime_checkable
 class ChatProvider(Protocol):
-    """对话生成 Provider（NF-01 支持流式）。"""
+    """对话生成 Provider（NF-01 支持流式）。
+
+    stream=False 返回完整文本 str；stream=True 返回增量文本迭代器。
+    """
 
     def chat(
         self, messages: Sequence[ChatMessage], *, stream: bool = False
-    ) -> object | Iterator[str]:
+    ) -> str | Iterator[str]:
         ...
 
 
@@ -155,6 +159,15 @@ class SessionStore(Protocol):
     """会话持久化（F-07）。"""
 
     def create(self, user_id: str, *, title: str = "") -> str:
+        ...
+
+    def get_session(self, session_id: str) -> Session | None:
+        ...
+
+    def list_sessions(self, user_id: str) -> list[Session]:
+        ...
+
+    def delete(self, session_id: str) -> None:
         ...
 
     def append_message(self, session_id: str, message: ChatMessage) -> None:

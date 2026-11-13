@@ -15,6 +15,7 @@ _INT_FIELDS = frozenset({
     "candidate_k",
     "rrf_k",
     "max_context_chars",
+    "max_history_messages",
     "audit_retention_days",
     "server_port",
     "max_retries",
@@ -51,6 +52,7 @@ class Settings:
     candidate_k: int = 30
     rrf_k: int = 60
     max_context_chars: int = 8000
+    max_history_messages: int = 10
     refusal_min_score: float = 0.0
 
     auth_mode: str = "local"  # local | sso（TQ-6）
@@ -59,6 +61,7 @@ class Settings:
 
     server_host: str = "127.0.0.1"
     server_port: int = 8000
+    api_base_url: str = "http://127.0.0.1:8000"
     timeout: float = 60.0
     max_retries: int = 3
 

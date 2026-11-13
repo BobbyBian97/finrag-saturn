@@ -1,8 +1,12 @@
-"""EmbeddingProvider 实现：OpenAI 兼容 /embeddings，批量分批。M2 实现。"""
+"""EmbeddingProvider 实现：OpenAI 兼容 /embeddings，批量分批。"""
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 
+import httpx
+
+from finrag_saturn.core.exceptions import ProviderError
 from finrag_saturn.core.protocols import EmbeddingProvider
 
 
@@ -20,12 +24,48 @@ class OpenAICompatEmbeddingProvider(EmbeddingProvider):
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
-        self.batch_size = batch_size
+        self.batch_size = max(1, batch_size)
         self.timeout = timeout
-        self.max_retries = max_retries
+        self.max_retries = max(1, max_retries)
+
+    def _url(self) -> str:
+        return f"{self.base_url.rstrip('/')}/embeddings"
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
-        raise NotImplementedError("M2 问答纵切实现（FRS-RA-003 第 13 章）")
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), self.batch_size):
+            vectors.extend(self._embed(list(texts[start : start + self.batch_size])))
+        return vectors
 
     def embed_query(self, text: str) -> list[float]:
-        raise NotImplementedError("M2 问答纵切实现（FRS-RA-003 第 13 章）")
+        return self._embed([text])[0]
+
+    def _embed(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        payload = {"model": self.model, "input": list(texts)}
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                response = httpx.post(
+                    self._url(),
+                    json=payload,
+                    headers=self._headers(),
+                    timeout=self.timeout,
+                )
+                response.raise_for_status()
+                items = sorted(
+                    response.json()["data"], key=lambda item: item.get("index", 0)
+                )
+                return [list(item["embedding"]) for item in items]
+            except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+                last_error = exc
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(0.5 * (attempt + 1), 2.0))
+        raise ProviderError(f"Embedding 调用失败：{last_error}")

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from finrag_saturn.core.protocols import RerankProvider
+from finrag_saturn.core.exceptions import ProviderError
+from finrag_saturn.core.protocols import Reranker, RerankProvider
 from finrag_saturn.types import RetrievalHit
 
 
-class RerankStage:
-    """精排阶段：包装 RerankProvider；未启用时直通。M2 实现。"""
+class RerankStage(Reranker):
+    """精排阶段：包装 RerankProvider；未启用时直通（按融合序截断）。"""
 
     def __init__(self, provider: RerankProvider | None = None) -> None:
         self.provider = provider
@@ -16,4 +17,18 @@ class RerankStage:
     def rerank(
         self, query: str, hits: Sequence[RetrievalHit], *, top_k: int
     ) -> list[RetrievalHit]:
-        raise NotImplementedError("M2 问答纵切实现（FRS-RA-003 第 13 章）")
+        if not hits:
+            return []
+        if self.provider is None:
+            return list(hits)[:top_k]
+
+        scores = self.provider.rerank(
+            query, [hit.chunk.text for hit in hits], top_k=len(hits)
+        )
+        if len(scores) != len(hits):
+            raise ProviderError(f"Rerank 返回数量不符：{len(scores)} != {len(hits)}")
+        ordered = sorted(zip(hits, scores), key=lambda item: -item[1])[:top_k]
+        return [
+            RetrievalHit(chunk=hit.chunk, score=float(score), route="rerank")
+            for hit, score in ordered
+        ]

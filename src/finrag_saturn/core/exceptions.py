@@ -19,3 +19,11 @@ class PermissionDeniedError(FinragError):
 
 class ProviderError(FinragError):
     """外部 Provider（LLM/Embedding/存储等）调用失败。"""
+
+
+class IngestError(FinragError):
+    """文档接入失败（加载/解析/索引阶段，状态已记 failed）。"""
+
+
+class NotFoundError(FinragError):
+    """资源不存在（文档/会话等）。"""

@@ -19,6 +19,7 @@ class ParseStatus(str, Enum):
 
     PENDING = "pending"
     PARSING = "parsing"
+    INDEXING = "indexing"
     INDEXED = "indexed"
     FAILED = "failed"
 
@@ -112,10 +113,13 @@ class Answer:
 
 @dataclass
 class ChatMessage:
-    """对话消息（F-07）。"""
+    """对话消息（F-07）；助手消息携带引用/拒答/耗时留痕。"""
 
     role: str
     content: str
+    citations: list[Citation] = field(default_factory=list)
+    refused: bool = False
+    latency_ms: float | None = None
 
 
 @dataclass
@@ -131,10 +135,33 @@ class User:
 
 @dataclass
 class AccessFilter:
-    """权限可见范围（F-10）：检索前置过滤。"""
+    """权限可见范围（F-10）：检索前置过滤。
+
+    语义：任一集合为空 = 无任何可见范围（默认拒绝）；语料集合含 "*" = 全部语料。
+    """
 
     allowed_corpuses: frozenset[str] = frozenset()
     allowed_levels: frozenset[DataLevel] = frozenset()
+
+
+@dataclass(frozen=True)
+class PermissionGrant:
+    """授权矩阵条目（10.2）：角色/部门 × 语料 × 分级。"""
+
+    subject: str
+    corpus_id: str
+    data_level: DataLevel = DataLevel.INTERNAL
+    subject_type: str = "role"  # role | dept
+
+
+@dataclass
+class Session:
+    """会话实体（F-07）。"""
+
+    id: str
+    user_id: str
+    title: str = ""
+    created_at: str | None = None
 
 
 @dataclass

@@ -4,10 +4,10 @@
 | --- | --- |
 | 项目名称 | FinRAG-Saturn 企业级金融检索增强生成系统 |
 | 文档编号 | FRS-RA-003 |
-| 文档版本 | v0.2 |
-| 编写日期 | 2026-11-11 |
+| 文档版本 | v0.3 |
+| 编写日期 | 2026-11-12 |
 | 上游文档 | 《需求调研书-企业级金融RAG》（FRS-RA-001）、《业务需求图-企业级金融RAG》（FRS-RA-002） |
-| 工程基线 | 本文第 12 章目录结构已在 `docs/requirements-analysis` 分支落地为代码骨架 |
+| 工程基线 | 本文第 12 章目录结构已在 `feature/develop-01` 分支落地：一期 F-01~F-11（M1~M3）功能点亮 |
 | 图形文件 | `docs/架构图-企业级金融RAG.drawio`（双页主源：总体架构 + 问答时序，脚本 `scripts/gen_architecture_map_drawio.py` 生成）；PNG 为同布局备用渲染（`scripts/gen_architecture_map.py`），drawio 桌面版导出 PNG（scale 1.5）后可替换同名产物 |
 | 密级 | 内部 |
 
@@ -17,6 +17,7 @@
 | --- | --- | --- | --- |
 | v0.1 | 2026-11-11 | FinRAG-Saturn 团队 | 初稿：架构推导、五域设计、功能设计、数据模型、API 契约、非功能与安全策略、工程骨架 |
 | v0.2 | 2026-11-11 | FinRAG-Saturn 团队 | 补绘架构图：总体架构图 + 问答主链路时序图（drawio 双页主源 + PNG 备用渲染，见 3.1 与 5.2） |
+| v0.3 | 2026-11-12 | FinRAG-Saturn 团队 | 一期编码落地：文档接入/索引/混合检索/引用拒答/会话/语料管理/权限审计全链路点亮；API 契约同步（会话历史、质量报告、AUDIT_VIEW） |
 
 ---
 
@@ -237,7 +238,7 @@ QAService.ask(question, user, session)
 
 | 实体 | 关键字段 | 说明 |
 | --- | --- | --- |
-| `Document` | id, corpus_id, title, source_uri, format, **data_level**(public/internal/sensitive), **parse_status**(pending/parsing/indexed/failed), version, meta(json), **effective_date / expiry_date**, created_by, created_at | 法规时效字段支撑 R-06（现行/废止判定）；分级联动 F-10 |
+| `Document` | id, corpus_id, title, source_uri, format, **data_level**(public/internal/sensitive), **parse_status**(pending/parsing/indexing/indexed/failed), version, meta(json), **effective_date / expiry_date**, created_by, created_at | 法规时效字段支撑 R-06（现行/废止判定）；分级联动 F-10 |
 | `Chunk` | id, doc_id, seq, text, page, section, **anchor(json)**, vector_ref | anchor 保存原文定位信息（F-13 高亮）；表格切片标记整体性 |
 | `IndexState` | corpus_id, phase, doc_counts, chunk_counts, updated_at | F-03 索引状态查询 |
 | `Session` / `Message` | session(id,user_id,title,created_at)；message(id,session_id,role,content,**citations_json**,**refused**,latency_ms) | F-07 会话历史；拒答留痕 |
@@ -284,9 +285,11 @@ QAService.ask(question, user, session)
 | --- | --- | --- |
 | `POST /api/v1/qa/ask` | 单轮问答（含引用/拒答结果） | F-04~06, F-08 |
 | `GET /api/v1/qa/sessions` / `DELETE /api/v1/qa/sessions/{id}` | 会话列表/删除 | F-07 |
+| `GET /api/v1/qa/sessions/{id}/messages` | 会话历史（含引用/拒答留痕） | F-07 |
 | `POST /api/v1/qa/sessions/{id}/messages` | 会话内追问 | F-07 |
 | `POST /api/v1/documents` | 上传/登记文档 | F-01 |
-| `GET /api/v1/documents` / `DELETE /api/v1/documents/{id}` | 文档列表/删除 | F-09 |
+| `GET /api/v1/documents` / `DELETE /api/v1/documents/{id}` | 文档列表（按权限过滤）/删除 | F-09/F-10 |
+| `GET /api/v1/documents/quality?corpus_id=` | 解析质量报告（状态分布/失败原因） | F-09 |
 | `GET /api/v1/documents/{id}/status` | 解析与索引状态 | F-03/F-09 |
 | `POST /api/v1/index/rebuild` | 全量重建索引 | F-03 |
 | `GET /api/v1/index/stats` | 索引统计 | F-03 |
@@ -294,7 +297,8 @@ QAService.ask(question, user, session)
 | `POST /api/v1/eval/runs` | 发起评测运行（二期） | F-12 |
 | `GET /healthz` | 健康检查 | NF-07 |
 
-骨架阶段：除 `/healthz` 外全部返回 501（业务逻辑按里程碑逐步点亮）。
+一期（当前）：除 `POST /api/v1/eval/runs`（F-12，二期）返回 501 外，其余端点均已点亮；
+错误统一返回 `{code, message, detail}`（403/404/400/502/500 映射见 `api/app.py`）。
 
 ---
 
@@ -332,7 +336,7 @@ QAService.ask(question, user, session)
 
 ### 10.3 审计事件清单（F-11）
 
-`QUERY`（提问）、`ANSWER`（作答，含引用清单摘要）、`REFUSAL`（拒答，含原因）、`DOC_UPLOAD`、`DOC_DELETE`、`INDEX_REBUILD`、`AUTH_DENY`。字段：时间、用户、动作、资源、详情（json）、结果。
+`QUERY`（提问）、`ANSWER`（作答，含引用清单摘要）、`REFUSAL`（拒答，含原因）、`DOC_UPLOAD`、`DOC_DELETE`、`INDEX_REBUILD`、`AUTH_DENY`、`AUDIT_VIEW`（审计查看本身留痕）。字段：时间、用户、动作、资源、详情（json）、结果；按 `audit_retention_days` 定期清理。
 
 ### 10.4 内容安全
 
@@ -393,12 +397,12 @@ finrag-saturn/
 
 ## 13. 分期实施规划
 
-| 里程碑 | 范围 | 验收口径 |
-| --- | --- | --- |
-| M0 工程骨架（本次） | 目录/接口/配置/测试骨架，/healthz 可用 | pytest 全绿、分层断言通过、双端可启动 |
-| M1 接入纵切 | F-01~F-03 | 样例语料入库可查状态 |
-| **M2 问答纵切（一期核心）** | F-04~F-08：检索→精排→引用→拒答→多轮 | 问答+文档回复端到端可用；拒答与引用可演示；NF-01 埋点就位 |
-| M3 治理补全 | F-09~F-11 | 管理端全生命周期 + 权限隔离 + 审计检索 |
+| 里程碑 | 范围 | 验收口径 | 状态 |
+| --- | --- | --- | --- |
+| M0 工程骨架 | 目录/接口/配置/测试骨架，/healthz 可用 | pytest 全绿、分层断言通过、双端可启动 | 已完成 |
+| M1 接入纵切 | F-01~F-03 | 样例语料入库可查状态 | 已完成 |
+| **M2 问答纵切（一期核心）** | F-04~F-08：检索→精排→引用→拒答→多轮 | 问答+文档回复端到端可用；拒答与引用可演示；NF-01 埋点就位 | 已完成 |
+| M3 治理补全 | F-09~F-11 | 管理端全生命周期 + 权限隔离 + 审计检索 | 已完成 |
 | 二期 | F-12~F-15 | 评测门禁 + 高亮 + 结构化输出 + 开放 API |
 | 三期/远期 | F-16 / F-17 | 另行立项 |
 

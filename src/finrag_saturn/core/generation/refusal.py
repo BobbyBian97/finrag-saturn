@@ -5,9 +5,31 @@ from collections.abc import Sequence
 
 from finrag_saturn.types import RetrievalHit
 
+REASON_EMPTY = "no_evidence"
+REASON_LOW_SCORE = "low_score"
+REASON_NO_BASIS = "generator_no_basis"
+
+# 生成端无依据标记：提示词强制模型在资料不足时只输出该标记
+NO_EVIDENCE_MARKER = "[[NO_EVIDENCE]]"
+
+
+def build_refusal_message(hits: Sequence[RetrievalHit]) -> str:
+    """固定拒答话术 + 最近似来源提示（不生成无依据内容）。"""
+    base = "未在语料中找到足够依据回答该问题，已拒答。"
+    if not hits:
+        return base + "建议调整关键词或补充相关语料后再试。"
+    titles: list[str] = []
+    for hit in hits[:3]:
+        title = str(hit.chunk.anchor.get("title") or hit.chunk.doc_id)
+        if title not in titles:
+            titles.append(title)
+    if titles:
+        return base + "以下为可能相关的来源，请人工核实：" + "；".join(titles)
+    return base
+
 
 class RefusalPolicy:
-    """拒答判定。返回 (是否拒答, 原因码)。M2 实现。"""
+    """拒答判定。返回 (是否拒答, 原因码)。"""
 
     def __init__(self, min_score: float = 0.0) -> None:
         self.min_score = min_score
@@ -15,4 +37,20 @@ class RefusalPolicy:
     def should_refuse(
         self, question: str, hits: Sequence[RetrievalHit]
     ) -> tuple[bool, str]:
-        raise NotImplementedError("M2 问答纵切实现（FRS-RA-003 第 13 章）")
+        if not hits:
+            return True, REASON_EMPTY
+        if self.min_score > 0 and max(hit.score for hit in hits) < self.min_score:
+            return True, REASON_LOW_SCORE
+        return False, ""
+
+    def should_refuse_answer(self, content: str) -> bool:
+        """生成端判定：仅当无依据标记外没有实质内容时拒答。
+
+        小模型可能在给出正确答案后误附带标记；此时应保留答案、剥除标记，
+        而不是把正确回答丢弃为拒答。
+        """
+        if NO_EVIDENCE_MARKER not in content:
+            return False
+        remainder = content.replace(NO_EVIDENCE_MARKER, "")
+        remainder = "".join(ch for ch in remainder if ch.isalnum())
+        return not remainder
