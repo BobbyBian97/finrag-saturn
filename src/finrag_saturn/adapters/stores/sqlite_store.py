@@ -4,6 +4,7 @@ WAL 模式 + 单连接互斥锁；NF-02 并发或写入争用超限时，按同 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -12,10 +13,12 @@ from array import array
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from finrag_saturn.core.exceptions import NotFoundError, ProviderError
 from finrag_saturn.types import (
     AuditEvent,
+    AuthSession,
     ChatMessage,
     Chunk,
     Citation,
@@ -101,8 +104,32 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE,
     dept TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL DEFAULT '',
-    disabled INTEGER NOT NULL DEFAULT 0
+    disabled INTEGER NOT NULL DEFAULT 0,
+    password_hash TEXT NOT NULL DEFAULT '',
+    password_changed_at TEXT,
+    must_change_password INTEGER NOT NULL DEFAULT 0,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TEXT,
+    last_login_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS password_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    changed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_password_history_user ON password_history(user_id, id);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    scope TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
 
 CREATE TABLE IF NOT EXISTS grants (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -119,10 +146,18 @@ CREATE TABLE IF NOT EXISTS audit_events (
     action TEXT NOT NULL,
     resource TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '{}',
-    outcome TEXT NOT NULL DEFAULT 'ok'
+    outcome TEXT NOT NULL DEFAULT 'ok',
+    prev_hash TEXT NOT NULL DEFAULT '',
+    hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_events(ts);
 CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_events(user_id);
+
+CREATE TABLE IF NOT EXISTS audit_chain_head (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_rowid INTEGER NOT NULL DEFAULT 0,
+    last_hash TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -132,6 +167,59 @@ def _now_iso() -> str:
 
 def _dumps(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _canonical_audit_payload(
+    *,
+    event_id: str,
+    ts: str,
+    user_id: str,
+    action: str,
+    resource: str,
+    detail: Any,
+    outcome: str,
+    prev_hash: str,
+) -> str:
+    """审计哈希链的规范化 JSON（sort_keys，保证跨进程可复算）。"""
+    return json.dumps(
+        {
+            "id": event_id,
+            "ts": ts,
+            "user_id": user_id,
+            "action": action,
+            "resource": resource,
+            "detail": detail,
+            "outcome": outcome,
+            "prev_hash": prev_hash,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _audit_hash(
+    *,
+    event_id: str,
+    ts: str,
+    user_id: str,
+    action: str,
+    resource: str,
+    detail: Any,
+    outcome: str,
+    prev_hash: str,
+) -> str:
+    payload = _canonical_audit_payload(
+        event_id=event_id,
+        ts=ts,
+        user_id=user_id,
+        action=action,
+        resource=resource,
+        detail=detail,
+        outcome=outcome,
+        prev_hash=prev_hash,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class SqliteStore:
@@ -149,6 +237,7 @@ class SqliteStore:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._drop_empty_legacy_schema()
             self._conn.executescript(_SCHEMA)
+            self._migrate_schema()
             self._conn.commit()
 
     def _drop_empty_legacy_schema(self) -> None:
@@ -179,6 +268,85 @@ class SqliteStore:
         for name in legacy_tables & tables:
             self._conn.execute(f"DROP TABLE {name}")
         self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        """幂等增量迁移：认证列、会话/口令历史表、角色迁移与审计哈希链回填。"""
+        user_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(users)")
+        }
+        for name, decl in (
+            ("password_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("password_changed_at", "TEXT"),
+            ("must_change_password", "INTEGER NOT NULL DEFAULT 0"),
+            ("failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("locked_until", "TEXT"),
+            ("last_login_at", "TEXT"),
+        ):
+            if name not in user_columns:
+                self._conn.execute(f"ALTER TABLE users ADD COLUMN {name} {decl}")
+
+        audit_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(audit_events)")
+        }
+        for name, decl in (
+            ("prev_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("hash", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in audit_columns:
+                self._conn.execute(f"ALTER TABLE audit_events ADD COLUMN {name} {decl}")
+
+        # 一期 admin 角色迁移为 sysadmin（幂等）。
+        self._conn.execute("UPDATE users SET role = 'sysadmin' WHERE role = 'admin'")
+        self._backfill_audit_chain()
+
+    def _backfill_audit_chain(self) -> None:
+        """仅回填尚未计算哈希的历史记录，保持既有链不变（防启动自动“修复”篡改）。
+
+        同时维护 ``audit_chain_head`` 链头锚点：仅在锚点缺失时按当前末条记录
+        建立；已存在的锚点绝不在启动时覆盖，否则尾部删除将无法被发现。
+        """
+        rows = self._conn.execute(
+            "SELECT rowid, id, ts, user_id, action, resource, detail, outcome, hash "
+            "FROM audit_events ORDER BY rowid"
+        ).fetchall()
+        prev = ""
+        updates: list[tuple[str, str, int]] = []
+        for row in rows:
+            if row["hash"]:
+                prev = row["hash"]
+                continue
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except json.JSONDecodeError:
+                detail = row["detail"]
+            digest = _audit_hash(
+                event_id=row["id"],
+                ts=row["ts"],
+                user_id=row["user_id"],
+                action=row["action"],
+                resource=row["resource"],
+                detail=detail,
+                outcome=row["outcome"],
+                prev_hash=prev,
+            )
+            updates.append((prev, digest, row["rowid"]))
+            prev = digest
+        if updates:
+            self._conn.executemany(
+                "UPDATE audit_events SET prev_hash = ?, hash = ? WHERE rowid = ?",
+                updates,
+            )
+        head_exists = self._conn.execute(
+            "SELECT 1 FROM audit_chain_head WHERE id = 1"
+        ).fetchone()
+        if head_exists is None:
+            last_rowid = rows[-1]["rowid"] if rows else 0
+            last_hash = prev if rows else ""
+            self._conn.execute(
+                "INSERT INTO audit_chain_head (id, last_rowid, last_hash) "
+                "VALUES (1, ?, ?)",
+                (last_rowid, last_hash),
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -559,8 +727,220 @@ class SqliteStore:
         rows = self._query("SELECT * FROM users WHERE username = ?", (username,))
         return self._row_to_user(rows[0]) if rows else None
 
+    def get_user_by_id(self, user_id: str) -> User | None:
+        rows = self._query("SELECT * FROM users WHERE id = ?", (user_id,))
+        return self._row_to_user(rows[0]) if rows else None
+
     def list_users(self) -> list[User]:
         return [self._row_to_user(r) for r in self._query("SELECT * FROM users")]
+
+    # ---- 账号安全字段（等保三级）----
+
+    def get_user_security(self, user_id: str) -> dict[str, Any] | None:
+        rows = self._query(
+            "SELECT password_hash, password_changed_at, must_change_password, "
+            "failed_attempts, locked_until, last_login_at FROM users WHERE id = ?",
+            (user_id,),
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "password_hash": row["password_hash"],
+            "password_changed_at": row["password_changed_at"],
+            "must_change_password": bool(row["must_change_password"]),
+            "failed_attempts": int(row["failed_attempts"]),
+            "locked_until": row["locked_until"],
+            "last_login_at": row["last_login_at"],
+        }
+
+    def set_password(
+        self,
+        user_id: str,
+        password_hash: str,
+        *,
+        must_change_password: bool = False,
+        changed_at: str | None = None,
+    ) -> None:
+        cur = self._execute(
+            "UPDATE users SET password_hash = ?, password_changed_at = ?, "
+            "must_change_password = ?, failed_attempts = 0, locked_until = NULL "
+            "WHERE id = ?",
+            (
+                password_hash,
+                changed_at or _now_iso(),
+                1 if must_change_password else 0,
+                user_id,
+            ),
+        )
+        if cur.rowcount == 0:
+            raise NotFoundError(f"用户不存在：{user_id}")
+
+    _UNSET = object()
+
+    def update_user_security(
+        self,
+        user_id: str,
+        *,
+        password_changed_at: object = _UNSET,
+        must_change_password: object = _UNSET,
+        failed_attempts: object = _UNSET,
+        locked_until: object = _UNSET,
+        last_login_at: object = _UNSET,
+    ) -> None:
+        assignments: list[str] = []
+        params: list[object] = []
+        for column, value in (
+            ("password_changed_at", password_changed_at),
+            ("must_change_password", must_change_password),
+            ("failed_attempts", failed_attempts),
+            ("locked_until", locked_until),
+            ("last_login_at", last_login_at),
+        ):
+            if value is self._UNSET:
+                continue
+            if column == "must_change_password":
+                value = 1 if value else 0
+            assignments.append(f"{column} = ?")
+            params.append(value)
+        if not assignments:
+            return
+        params.append(user_id)
+        cur = self._execute(
+            f"UPDATE users SET {', '.join(assignments)} WHERE id = ?", params
+        )
+        if cur.rowcount == 0:
+            raise NotFoundError(f"用户不存在：{user_id}")
+
+    def record_login_failure(
+        self, user_id: str, *, max_failures: int, lock_minutes: int
+    ) -> dict[str, Any]:
+        """累计失败次数；达到阈值即锁定，返回最新状态供服务层审计。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT failed_attempts FROM users WHERE id = ?", (user_id,)
+            ).fetchall()
+            if not rows:
+                raise NotFoundError(f"用户不存在：{user_id}")
+            attempts = int(rows[0]["failed_attempts"]) + 1
+            locked_until: str | None = None
+            if attempts >= max(1, max_failures):
+                locked_until = (
+                    datetime.now(timezone.utc) + timedelta(minutes=max(lock_minutes, 0))
+                ).isoformat()
+            self._conn.execute(
+                "UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?",
+                (attempts, locked_until, user_id),
+            )
+            self._conn.commit()
+        return {"failed_attempts": attempts, "locked_until": locked_until}
+
+    def reset_login_failure(
+        self, user_id: str, *, last_login_at: str | None = None
+    ) -> None:
+        self._execute(
+            "UPDATE users SET failed_attempts = 0, locked_until = NULL, "
+            "last_login_at = COALESCE(?, last_login_at) WHERE id = ?",
+            (last_login_at, user_id),
+        )
+
+    def add_password_history(
+        self,
+        user_id: str,
+        password_hash: str,
+        *,
+        changed_at: str | None = None,
+        keep: int = 5,
+    ) -> None:
+        self._execute(
+            "INSERT INTO password_history (user_id, password_hash, changed_at) "
+            "VALUES (?,?,?)",
+            (user_id, password_hash, changed_at or _now_iso()),
+        )
+        # 历史仅保留最近 keep 条，避免无限增长（复用检查固定回看 5 次）。
+        self._execute(
+            "DELETE FROM password_history WHERE user_id = ? AND id NOT IN "
+            "(SELECT id FROM password_history WHERE user_id = ? "
+            "ORDER BY id DESC LIMIT ?)",
+            (user_id, user_id, max(keep, 0)),
+        )
+
+    def list_password_history(self, user_id: str, *, limit: int = 5) -> list[str]:
+        rows = self._query(
+            "SELECT password_hash FROM password_history WHERE user_id = ? "
+            "ORDER BY id DESC LIMIT ?",
+            (user_id, max(limit, 1)),
+        )
+        return [row["password_hash"] for row in rows]
+
+    # ---- 登录会话（等保三级）----
+
+    def save_auth_session(self, session: AuthSession) -> None:
+        self._execute(
+            "INSERT OR REPLACE INTO auth_sessions "
+            "(token_hash, user_id, created_at, expires_at, last_seen_at, scope) "
+            "VALUES (?,?,?,?,?,?)",
+            (
+                session.token_hash,
+                session.user_id,
+                session.created_at,
+                session.expires_at,
+                session.last_seen_at,
+                session.scope,
+            ),
+        )
+
+    @staticmethod
+    def _row_to_auth_session(row: sqlite3.Row) -> AuthSession:
+        return AuthSession(
+            token_hash=row["token_hash"],
+            user_id=row["user_id"],
+            created_at=row["created_at"],
+            expires_at=row["expires_at"],
+            last_seen_at=row["last_seen_at"],
+            scope=row["scope"],
+        )
+
+    def get_auth_session(self, token_hash: str) -> AuthSession | None:
+        rows = self._query(
+            "SELECT * FROM auth_sessions WHERE token_hash = ?", (token_hash,)
+        )
+        return self._row_to_auth_session(rows[0]) if rows else None
+
+    def touch_auth_session(
+        self, token_hash: str, *, last_seen_at: str | None = None
+    ) -> None:
+        self._execute(
+            "UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ?",
+            (last_seen_at or _now_iso(), token_hash),
+        )
+
+    def delete_auth_session(self, token_hash: str) -> None:
+        self._execute(
+            "DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,)
+        )
+
+    def prune_user_auth_sessions(self, user_id: str, *, keep: int = 3) -> int:
+        cur = self._execute(
+            "DELETE FROM auth_sessions WHERE user_id = ? AND token_hash NOT IN "
+            "(SELECT token_hash FROM auth_sessions WHERE user_id = ? "
+            "ORDER BY rowid DESC LIMIT ?)",
+            (user_id, user_id, max(keep, 0)),
+        )
+        return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+    def prune_auth_sessions(
+        self, *, idle_minutes: int = 30, now: str | None = None
+    ) -> int:
+        moment = datetime.fromisoformat(now) if now else datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        idle_cutoff = (moment - timedelta(minutes=max(idle_minutes, 0))).isoformat()
+        cur = self._execute(
+            "DELETE FROM auth_sessions WHERE expires_at <= ? OR last_seen_at <= ?",
+            (moment.isoformat(), idle_cutoff),
+        )
+        return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 
     def add_grant(self, grant: PermissionGrant) -> None:
         self._execute(
@@ -582,19 +962,108 @@ class SqliteStore:
     # ---- 审计（F-11）----
 
     def log(self, event: AuditEvent) -> None:
-        self._execute(
-            """INSERT INTO audit_events (id, ts, user_id, action, resource, detail, outcome)
-               VALUES (?,?,?,?,?,?,?)""",
-            (
-                event.id,
-                event.ts,
-                event.user_id,
-                event.action,
-                event.resource,
-                _dumps(event.detail),
-                event.outcome,
-            ),
+        """写入审计事件并延伸 SHA-256 哈希链（按 rowid 顺序）。
+
+        使用 ``BEGIN IMMEDIATE`` 先取得写锁再读取链尾，确保多进程/多连接下
+        “读链尾 + 插入 + 更新链头”在同一事务内完成，避免并发分叉。
+        """
+        with self._lock:
+            try:
+                if self._conn.in_transaction:
+                    self._conn.commit()
+                self._conn.execute("BEGIN IMMEDIATE")
+                rows = self._conn.execute(
+                    "SELECT hash FROM audit_events ORDER BY rowid DESC LIMIT 1"
+                ).fetchall()
+                prev_hash = rows[0]["hash"] if rows else ""
+                digest = _audit_hash(
+                    event_id=event.id,
+                    ts=event.ts,
+                    user_id=event.user_id,
+                    action=event.action,
+                    resource=event.resource,
+                    detail=event.detail,
+                    outcome=event.outcome,
+                    prev_hash=prev_hash,
+                )
+                cursor = self._conn.execute(
+                    """INSERT INTO audit_events
+                       (id, ts, user_id, action, resource, detail, outcome, prev_hash, hash)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        event.id,
+                        event.ts,
+                        event.user_id,
+                        event.action,
+                        event.resource,
+                        _dumps(event.detail),
+                        event.outcome,
+                        prev_hash,
+                        digest,
+                    ),
+                )
+                self._conn.execute(
+                    "INSERT INTO audit_chain_head (id, last_rowid, last_hash) "
+                    "VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                    "last_rowid = excluded.last_rowid, last_hash = excluded.last_hash",
+                    (cursor.lastrowid, digest),
+                )
+                self._conn.commit()
+            except sqlite3.Error as exc:  # pragma: no cover - 防御性包装
+                self._conn.rollback()
+                raise ProviderError(f"审计写入失败：{exc}") from exc
+
+    def verify_audit_chain(self) -> bool:
+        """按 rowid 重算哈希链，返回是否完整（篡改/断裂为 False）。"""
+        return self.audit_chain_status()[0]
+
+    def audit_chain_status(self) -> tuple[bool, str]:
+        """校验审计哈希链并返回 (是否完整, 说明)。
+
+        首条记录的 prev_hash 允许指向已被保留期清理的历史（无法锚定），
+        但仍会校验其自身哈希；其后每条必须与前一条哈希衔接。最后再用
+        ``audit_chain_head`` 锚点核对末条 rowid/哈希，检测尾部截断。
+        """
+        rows = self._query(
+            "SELECT rowid, id, ts, user_id, action, resource, detail, outcome, "
+            "prev_hash, hash FROM audit_events ORDER BY rowid"
         )
+        prev_hash = ""
+        for index, row in enumerate(rows):
+            if index > 0 and row["prev_hash"] != prev_hash:
+                return False, f"审计链断裂：事件 {row['id']} 的 prev_hash 不匹配"
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except json.JSONDecodeError:
+                detail = row["detail"]
+            expected = _audit_hash(
+                event_id=row["id"],
+                ts=row["ts"],
+                user_id=row["user_id"],
+                action=row["action"],
+                resource=row["resource"],
+                detail=detail,
+                outcome=row["outcome"],
+                prev_hash=row["prev_hash"],
+            )
+            if row["hash"] != expected:
+                return False, f"审计链被篡改：事件 {row['id']} 的哈希不匹配"
+            prev_hash = row["hash"]
+
+        head_rows = self._query(
+            "SELECT last_rowid, last_hash FROM audit_chain_head WHERE id = 1"
+        )
+        if not head_rows:
+            return False, "缺少审计链头锚点，无法确认完整性"
+        head = head_rows[0]
+        if not rows:
+            if head["last_rowid"]:
+                return False, "审计事件为空但链头非空，疑似被清空"
+            return True, "审计链完整（0 条）"
+        last = rows[-1]
+        if last["rowid"] != head["last_rowid"] or last["hash"] != head["last_hash"]:
+            return False, "审计链尾部与链头锚点不一致（疑似截断或未入链追加）"
+        return True, f"审计链完整（{len(rows)} 条）"
 
     def query(
         self,

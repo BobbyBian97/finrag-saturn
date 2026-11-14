@@ -13,16 +13,27 @@ def api_request(
     method: str,
     path: str,
     *,
-    user: str,
+    user: str | None = None,
+    token: str | None = None,
     **kwargs: Any,
 ) -> tuple[int, Any]:
-    """返回 (status_code, json|text)；网络异常返回 (0, 错误信息)。"""
+    """返回 (status_code, json|text)；网络异常返回 (0, 错误信息)。
+
+    ``user`` 发送 X-FinRAG-User（问答端旧协议）；``token`` 发送
+    ``Authorization: Bearer``（管理端登录会话）。两者可同时提供，
+    服务端优先 Bearer。
+    """
     url = f"{settings.api_base_url.rstrip('/')}{path}"
+    headers: dict[str, str] = {}
+    if user:
+        headers["X-FinRAG-User"] = user
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     try:
         response = httpx.request(
             method,
             url,
-            headers={"X-FinRAG-User": user},
+            headers=headers,
             timeout=settings.timeout,
             **kwargs,
         )

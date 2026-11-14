@@ -134,6 +134,18 @@ class User:
 
 
 @dataclass
+class AuthSession:
+    """登录会话（等保三级）：服务端仅保存令牌 SHA-256 哈希。"""
+
+    token_hash: str
+    user_id: str
+    created_at: str
+    expires_at: str
+    last_seen_at: str
+    scope: str = "full"
+
+
+@dataclass
 class AccessFilter:
     """权限可见范围（F-10）：检索前置过滤。
 

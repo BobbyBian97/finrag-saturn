@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 from finrag_saturn.adapters.openai_compat.chat import OpenAICompatChatProvider
@@ -32,11 +33,17 @@ from finrag_saturn.core.protocols import ChatProvider, EmbeddingProvider
 from finrag_saturn.core.retrieval.hybrid import HybridRetriever
 from finrag_saturn.core.retrieval.rerank import RerankStage
 from finrag_saturn.core.security.authz import RoleBasedAuthorizer
+from finrag_saturn.core.security.password_policy import validate_password
+from finrag_saturn.core.security.passwords import hash_password
+from finrag_saturn.services.auth_service import AuthService
 from finrag_saturn.services.corpus_service import CorpusService
 from finrag_saturn.services.ingest_service import IngestService
 from finrag_saturn.services.qa_service import QAService
 from finrag_saturn.services.session_service import SessionService
+from finrag_saturn.services.user_admin_service import UserAdminService
 from finrag_saturn.types import ChunkPolicy, User
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -51,6 +58,8 @@ class Container:
     corpus: CorpusService
     sessions: SessionService
     qa: QAService
+    auth: AuthService
+    users: UserAdminService
 
 
 def _build_loaders() -> LoaderRegistry:
@@ -69,9 +78,32 @@ def _build_loaders() -> LoaderRegistry:
 
 
 def _seed_dev_admin(store: SqliteStore) -> None:
-    """开发环境空库引导：预置 admin 账号（TQ-6 前的本地身份占位）。"""
+    """开发环境空库引导：预置 admin 账号（角色 sysadmin）。"""
     if not store.list_users():
-        store.save_user(User(id="admin", username="admin", role="admin"))
+        store.save_user(User(id="admin", username="admin", role="sysadmin"))
+
+
+def _ensure_admin_password(store: SqliteStore, settings: Settings) -> None:
+    """FINRAG_ADMIN_PASSWORD 仅用于 admin 账号首次设密：已有哈希绝不覆盖。"""
+    if not settings.admin_password:
+        return
+    user = store.get_user_by_username("admin")
+    if user is None:
+        return
+    security = store.get_user_security(user.id) or {}
+    if security.get("password_hash"):
+        return
+    errors = validate_password(settings.admin_password, user.username)
+    if errors:
+        logger.warning(
+            "FINRAG_ADMIN_PASSWORD 不满足口令策略（%s），已忽略；"
+            "admin 账号保持无口令、无法登录，请用 CLI set-password 设置强口令。",
+            "；".join(errors),
+        )
+        return
+    store.set_password(
+        user.id, hash_password(settings.admin_password), must_change_password=True
+    )
 
 
 def build_container(
@@ -140,6 +172,11 @@ def build_container(
         max_history_messages=settings.max_history_messages,
     )
 
+    if settings.env == "dev":
+        _seed_dev_admin(store)
+    _ensure_admin_password(store, settings)
+
+    auth = AuthService(store, settings=settings, audit_logger=store)
     container = Container(
         settings=settings,
         store=store,
@@ -156,9 +193,10 @@ def build_container(
         corpus=CorpusService(store=store, indexer=index, audit_logger=store),
         sessions=SessionService(store),
         qa=QAService(pipeline),
+        auth=auth,
+        users=UserAdminService(store, auth=auth, audit_logger=store),
     )
 
-    if settings.env == "dev":
-        _seed_dev_admin(store)
+    store.prune_auth_sessions(idle_minutes=settings.auth_idle_minutes)
     store.prune_audit(settings.audit_retention_days)
     return container

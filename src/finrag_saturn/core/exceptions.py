@@ -27,3 +27,15 @@ class IngestError(FinragError):
 
 class NotFoundError(FinragError):
     """资源不存在（文档/会话等）。"""
+
+
+class AuthenticationError(FinragError):
+    """认证失败（口令错误/会话无效/已过期），对外统一 401。"""
+
+
+class ValidationError(FinragError):
+    """业务参数校验失败（口令策略/角色取值等），对外 400。"""
+
+
+class ConflictError(FinragError):
+    """唯一性冲突（用户名重复等），对外 409。"""

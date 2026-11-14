@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 _PREFIX = "FINRAG_"
+
+# 等保三级/网络安全法最低审计留存：180 天；配置层强制，禁止调低。
+AUDIT_RETENTION_MIN_DAYS = 180
 
 _INT_FIELDS = frozenset({
     "embedding_dim",
@@ -19,9 +22,14 @@ _INT_FIELDS = frozenset({
     "audit_retention_days",
     "server_port",
     "max_retries",
+    "auth_session_hours",
+    "auth_idle_minutes",
+    "auth_max_failures",
+    "auth_lock_minutes",
+    "password_rotation_days",
 })
 _FLOAT_FIELDS = frozenset({"refusal_min_score", "timeout"})
-_BOOL_FIELDS = frozenset({"embedding_enable", "rerank_enable"})
+_BOOL_FIELDS = frozenset({"embedding_enable", "rerank_enable", "trust_proxy"})
 
 
 @dataclass(frozen=True)
@@ -59,11 +67,27 @@ class Settings:
     audit_retention_days: int = 180
     disclaimer_text: str = "由 AI 生成，仅供参考，以原文为准"
 
+    # 认证与会话（等保三级；.env.example 注明的下限不得调低）
+    auth_session_hours: int = 8
+    auth_idle_minutes: int = 30
+    auth_max_failures: int = 5
+    auth_lock_minutes: int = 30
+    password_rotation_days: int = 90
+    trust_proxy: bool = False  # 仅反向代理可信时开启，用于解析 X-Forwarded-For
+    admin_password: str = field(default="", repr=False)  # 仅首次引导 admin 账号
+
     server_host: str = "127.0.0.1"
     server_port: int = 8000
     api_base_url: str = "http://127.0.0.1:8000"
     timeout: float = 60.0
     max_retries: int = 3
+
+    def __post_init__(self) -> None:
+        if self.audit_retention_days < AUDIT_RETENTION_MIN_DAYS:
+            raise ValueError(
+                "FINRAG_AUDIT_RETENTION_DAYS 不得低于 "
+                f"{AUDIT_RETENTION_MIN_DAYS} 天（等保三级审计留存要求）"
+            )
 
     @classmethod
     def from_env(cls) -> Settings:

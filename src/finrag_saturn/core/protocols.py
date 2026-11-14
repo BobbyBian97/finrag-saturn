@@ -7,12 +7,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 from finrag_saturn.types import (
     AccessFilter,
     Answer,
     AuditEvent,
+    AuthSession,
     ChatMessage,
     Chunk,
     ChunkPolicy,
@@ -151,6 +152,71 @@ class AuditLogger(Protocol):
         since: str | None = None,
         limit: int = 100,
     ) -> list[AuditEvent]:
+        ...
+
+
+@runtime_checkable
+class AuthStore(Protocol):
+    """认证与账号安全字段持久化（等保三级：会话、口令历史、锁定状态）。"""
+
+    def get_user_by_id(self, user_id: str) -> User | None:
+        ...
+
+    def get_user_security(self, user_id: str) -> dict[str, Any] | None:
+        """返回 password_hash/password_changed_at/must_change_password/
+        failed_attempts/locked_until/last_login_at；用户不存在返回 None。"""
+        ...
+
+    def set_password(
+        self,
+        user_id: str,
+        password_hash: str,
+        *,
+        must_change_password: bool = False,
+        changed_at: str | None = None,
+    ) -> None:
+        ...
+
+    def update_user_security(self, user_id: str, **fields: object) -> None:
+        ...
+
+    def record_login_failure(
+        self, user_id: str, *, max_failures: int, lock_minutes: int
+    ) -> dict[str, Any]:
+        ...
+
+    def reset_login_failure(
+        self, user_id: str, *, last_login_at: str | None = None
+    ) -> None:
+        ...
+
+    def add_password_history(
+        self, user_id: str, password_hash: str, *, changed_at: str | None = None
+    ) -> None:
+        ...
+
+    def list_password_history(self, user_id: str, *, limit: int = 5) -> list[str]:
+        ...
+
+    def save_auth_session(self, session: AuthSession) -> None:
+        ...
+
+    def get_auth_session(self, token_hash: str) -> AuthSession | None:
+        ...
+
+    def touch_auth_session(self, token_hash: str, *, last_seen_at: str | None = None) -> None:
+        ...
+
+    def delete_auth_session(self, token_hash: str) -> None:
+        ...
+
+    def prune_user_auth_sessions(self, user_id: str, *, keep: int = 3) -> int:
+        ...
+
+    def prune_auth_sessions(self, *, idle_minutes: int = 30, now: str | None = None) -> int:
+        ...
+
+    def verify_audit_chain(self) -> bool:
         ...
 
 

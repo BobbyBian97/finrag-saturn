@@ -1,7 +1,9 @@
-"""管理端入口（Streamlit）：文档接入 / 语料管理 / 索引状态 / 评测看板 / 审计检索。
+"""管理端入口（Streamlit）：登录门禁 + 文档接入 / 语料管理 / 索引状态 /
+评测看板 / 审计检索 / 用户与安全。
 
 管理端是问答端的支撑轨道：每个页面都说明「对问答端的影响」，
-关键操作给出下一步与问答端结果。全部数据仍经 REST API 获取。
+关键操作给出下一步与问答端结果。全部数据仍经 REST API 获取；
+三员账号通过 Bearer 会话访问 API，页面按角色双重限制。
 
 启动：
     python -m streamlit run src/finrag_saturn/ui/admin_app.py
@@ -15,12 +17,14 @@ from typing import Any
 import streamlit as st
 
 from finrag_saturn.config import Settings
-from finrag_saturn.ui import theme
+from finrag_saturn.ui import browser_state, theme
 from finrag_saturn.ui.api_client import api_error_message, api_request
 from finrag_saturn.ui.components import admin_ui, brand
 
 _SUPPORTED = ["pdf", "docx", "html", "htm", "xlsx", "csv", "txt", "md"]
 _DATA_LEVELS = ("internal", "public", "sensitive")
+_MANAGED_ROLES = ("sysadmin", "secadmin", "auditor")
+_ADMIN_COOKIE = "finrag_admin_token"
 _ACTION_OPTIONS = [
     "",
     "QUERY",
@@ -28,8 +32,20 @@ _ACTION_OPTIONS = [
     "REFUSAL",
     "DOC_UPLOAD",
     "DOC_DELETE",
+    "DOC_READ",
     "INDEX_REBUILD",
+    "INDEX_READ",
+    "AUDIT_VIEW",
     "AUTH_DENY",
+    "AUTH_LOGIN",
+    "AUTH_LOGOUT",
+    "LOGIN_FAILED",
+    "ACCOUNT_LOCKED",
+    "PASSWORD_CHANGE",
+    "PASSWORD_RESET",
+    "USER_CREATE",
+    "USER_UPDATE",
+    "ACCOUNT_UNLOCK",
 ]
 
 _NAV_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...]], ...] = (
@@ -44,9 +60,38 @@ _NAV_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...]], ...] = (
     ("就绪", "让知识可被检索", (("index", "索引状态", ":material/layers:"),)),
     ("质量", "证明问答可信", (("eval", "评测看板", ":material/query_stats:"),)),
     ("反馈", "回看真实问答", (("audit", "审计检索", ":material/manage_search:"),)),
+    (
+        "安全",
+        "三员分立 · 账号治理",
+        (("users", "用户与安全", ":material/manage_accounts:"),),
+    ),
 )
-_PAGE_KEYS = {item[0] for _, _, items in _NAV_GROUPS for item in items}
-_DEFAULT_PAGE = "ingest"
+
+# 双层限制的前端一半：服务端按角色鉴权，UI 同时过滤导航并校验 dispatch。
+_ROLE_PAGES: dict[str, frozenset[str]] = {
+    "sysadmin": frozenset({"ingest", "documents", "index", "eval"}),
+    "secadmin": frozenset({"users"}),
+    "auditor": frozenset({"audit"}),
+}
+_ROLE_DEFAULT_PAGE = {
+    "sysadmin": "ingest",
+    "secadmin": "users",
+    "auditor": "audit",
+}
+_ROLE_HEADER = {
+    "sysadmin": {
+        "tagline": "维护语料与索引，让问答端持续可信",
+        "chips": ("语料供给", "索引就绪", "质量评测"),
+    },
+    "secadmin": {
+        "tagline": "守护账号与权限边界，让三员各司其职",
+        "chips": ("三员分立", "账号治理", "口令策略"),
+    },
+    "auditor": {
+        "tagline": "回看真实问答与操作留痕，验证合规",
+        "chips": ("审计回看", "防篡改", "留存合规"),
+    },
+}
 
 _LEVEL_OPTION_LABELS = {
     "internal": "内部 · internal",
@@ -59,16 +104,48 @@ _LEVEL_OPTION_LABELS = {
 # 状态与通用工具
 # ---------------------------------------------------------------------------
 def _init_state() -> None:
-    st.session_state.setdefault("admin_page", _DEFAULT_PAGE)
-    st.session_state.setdefault("admin_user", "admin")
+    st.session_state.setdefault("admin_page", None)
+    st.session_state.setdefault("admin_token", None)
+    st.session_state.setdefault("admin_identity", None)
+    st.session_state.setdefault("admin_expires", None)
+    st.session_state.setdefault("admin_must_change", False)
     st.session_state.setdefault("admin_ingest_result", None)
     st.session_state.setdefault("admin_rebuild_result", None)
     st.session_state.setdefault("admin_doc_status", None)
     st.session_state.setdefault("admin_audit_result", None)
+    if not st.session_state.get("admin_token") and not st.session_state.get(
+        "_admin_cookie_discarded"
+    ):
+        restored = browser_state.read_cookie(_ADMIN_COOKIE)
+        if restored:
+            st.session_state.admin_token = restored
+
+
+def _queue_admin_cookie_op(action: str, token: str = "") -> None:
+    st.session_state["_admin_cookie_op"] = (action, token)
+
+
+def _flush_admin_cookie_op() -> None:
+    """渲染 Cookie 写入/清除脚本；脚本随本次页面下发后由浏览器执行。"""
+    op = st.session_state.pop("_admin_cookie_op", None)
+    if not op:
+        return
+    action, token = op
+    if action == "set" and token:
+        browser_state.set_cookie(_ADMIN_COOKIE, token)
+    else:
+        browser_state.delete_cookie(_ADMIN_COOKIE)
 
 
 def _set_page(page: str) -> None:
     st.session_state.admin_page = page
+    _sync_page_param(page)
+
+
+def _sync_page_param(page: str) -> None:
+    """把当前管理页写入 URL，刷新后回到同一页（仍按角色二次校验）。"""
+    if str(st.query_params.get("page") or "") != page:
+        st.query_params["page"] = page
 
 
 def _set_flash(title: str, body: str, *, tag: str = "已完成") -> None:
@@ -85,8 +162,67 @@ def _render_flash() -> None:
         )
 
 
+def _identity() -> dict[str, Any]:
+    identity = st.session_state.get("admin_identity")
+    return identity if isinstance(identity, dict) else {}
+
+
+def _identity_username() -> str:
+    return str(_identity().get("username") or "anonymous")
+
+
+def _identity_role() -> str:
+    return str(_identity().get("role") or "")
+
+
+def _set_gate_notice(text: str) -> None:
+    st.session_state["admin_gate_notice"] = text
+
+
+def _render_gate_notice() -> None:
+    notice = st.session_state.pop("admin_gate_notice", None)
+    if notice:
+        st.markdown(
+            f'<div class="fs-gate__notice" role="status">{html.escape(str(notice))}</div>',
+            unsafe_allow_html=True,
+        )
+
+
+def _clear_all_admin_state() -> None:
+    for key in [item for item in st.session_state if str(item).startswith("admin_")]:
+        del st.session_state[key]
+
+
 def _clear_health_cache() -> None:
     _fetch_health_snapshot.clear()
+
+
+def _api(
+    settings: Settings,
+    method: str,
+    path: str,
+    *,
+    user: str | None = None,
+    **kwargs: Any,
+) -> tuple[int, Any]:
+    """管理端统一 API 调用：自动注入 Bearer 会话；401 时回登录页。"""
+    token = st.session_state.get("admin_token")
+    status, payload = api_request(
+        settings,
+        method,
+        path,
+        user=user or _identity_username(),
+        token=token,
+        **kwargs,
+    )
+    if status == 401:
+        st.session_state["_admin_cookie_discarded"] = True
+        _queue_admin_cookie_op("clear")
+        _clear_all_admin_state()
+        _clear_health_cache()
+        _set_gate_notice("会话已失效，请重新登录。")
+        st.rerun()
+    return status, payload
 
 
 def _count(value: Any) -> int:
@@ -147,19 +283,286 @@ def _doc_option_label(documents: list[dict[str, Any]]) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# 登录门禁：登录 / 强制改密 / 会话校验 / 退出
+# ---------------------------------------------------------------------------
+def _login_error(payload: Any) -> str:
+    """登录失败统一提示，不区分「账号不存在 / 口令错误 / 无管理端权限」。"""
+    message = api_error_message(payload).strip()
+    if not message or message in {"{}", "None"}:
+        return "登录失败：用户名或密码错误，或该账号无管理端权限。"
+    return message
+
+
+def _handle_logout(settings: Settings) -> None:
+    """退出登录：best-effort 吊销服务端会话，清空管理端状态与健康缓存。"""
+    token = st.session_state.get("admin_token")
+    if token:
+        api_request(settings, "POST", "/api/v1/auth/logout", token=token)
+    st.session_state["_admin_cookie_discarded"] = True
+    _queue_admin_cookie_op("clear")
+    _clear_all_admin_state()
+    _clear_health_cache()
+    if "page" in st.query_params:
+        del st.query_params["page"]
+    st.session_state["_gate_form_nonce"] = (
+        int(st.session_state.get("_gate_form_nonce") or 0) + 1
+    )
+    _set_gate_notice("已退出登录。")
+    st.rerun()
+
+
+def _render_login_page(settings: Settings) -> None:
+    _left, center, _right = st.columns([1, 1.15, 1])
+    with center:
+        with st.container(key="fs-gate"):
+            st.markdown(
+                '<div class="fs-gate">'
+                f'{brand.mark_img(css_class="fs-gate__mark", alt="FinRAG Saturn 品牌符号")}'
+                '<div class="fs-gate__eyebrow">ADMIN CONSOLE · ACCESS CONTROL</div>'
+                '<h1 class="fs-gate__title">FinRAG '
+                '<span class="fs-gate__accent">Saturn</span></h1>'
+                '<p class="fs-gate__text">管理端仅面向授权人员。'
+                "<br/>请使用三员账号登录，登录与账号操作均记入安全审计。</p>"
+                "</div>",
+                unsafe_allow_html=True,
+                anchors=False,
+            )
+            _render_gate_notice()
+            nonce = int(st.session_state.get("_gate_form_nonce") or 0)
+            error: str | None = None
+            with st.form(f"fs_admin_login_form_{nonce}", border=False):
+                username = st.text_input(
+                    "用户名",
+                    placeholder="用户名",
+                    key=f"fs-login-username-{nonce}",
+                    label_visibility="collapsed",
+                )
+                password = st.text_input(
+                    "密码",
+                    type="password",
+                    placeholder="密码",
+                    key=f"fs-login-password-{nonce}",
+                    label_visibility="collapsed",
+                )
+                submitted = st.form_submit_button(
+                    "登录管理端", type="primary", width="stretch"
+                )
+            if submitted:
+                name = username.strip()
+                if not name or not password:
+                    error = "请输入用户名和密码。"
+                else:
+                    status, payload = api_request(
+                        settings,
+                        "POST",
+                        "/api/v1/auth/login",
+                        json={"username": name, "password": password},
+                    )
+                    if (
+                        status == 200
+                        and isinstance(payload, dict)
+                        and payload.get("token")
+                    ):
+                        identity = payload.get("user")
+                        st.session_state.admin_token = str(payload["token"])
+                        st.session_state.admin_identity = (
+                            identity if isinstance(identity, dict) else {}
+                        )
+                        st.session_state.admin_expires = payload.get("expires_at")
+                        st.session_state.admin_must_change = bool(
+                            payload.get("must_change_password")
+                            or (
+                                isinstance(identity, dict)
+                                and identity.get("must_change_password")
+                            )
+                        )
+                        if st.session_state.admin_must_change:
+                            st.session_state["_admin_cookie_discarded"] = True
+                            _queue_admin_cookie_op("clear")
+                        else:
+                            st.session_state.pop("_admin_cookie_discarded", None)
+                            _queue_admin_cookie_op(
+                                "set", str(payload["token"])
+                            )
+                        st.session_state["_gate_form_nonce"] = nonce + 1
+                        _clear_health_cache()
+                        st.rerun()
+                    else:
+                        error = _login_error(payload)
+            if error:
+                st.markdown(
+                    f'<div class="fs-gate__error" role="alert">{html.escape(error)}</div>',
+                    unsafe_allow_html=True,
+                )
+            session_hours = getattr(settings, "auth_session_hours", 8)
+            idle_minutes = getattr(settings, "auth_idle_minutes", 30)
+            st.markdown(
+                f'<div class="fs-gate__hint">会话最长 {session_hours} 小时 · '
+                f"空闲 {idle_minutes} 分钟自动退出 · 连续登录失败将临时锁定账号</div>",
+                unsafe_allow_html=True,
+            )
+
+
+def _render_change_password_page(settings: Settings) -> None:
+    token = st.session_state.get("admin_token")
+    if not token:
+        _render_login_page(settings)
+        return
+    username = str(_identity().get("username") or "—")
+    _left, center, _right = st.columns([1, 1.15, 1])
+    with center:
+        with st.container(key="fs-gate"):
+            st.markdown(
+                '<div class="fs-gate">'
+                f'{brand.mark_img(css_class="fs-gate__mark", alt="FinRAG Saturn 品牌符号")}'
+                '<div class="fs-gate__eyebrow">SECURITY · PASSWORD ROTATION</div>'
+                '<h1 class="fs-gate__title">请设置<span class="fs-gate__accent">新密码</span></h1>'
+                f'<p class="fs-gate__text">账号 {html.escape(username)} 首次登录、口令过期或'
+                "已被重置，必须先修改密码才能进入管理端。</p>"
+                "</div>",
+                unsafe_allow_html=True,
+                anchors=False,
+            )
+            st.markdown(
+                '<p class="fs-gate__form-hint">新口令至少 12 位，包含大写、小写、数字、'
+                "特殊字符中的至少 3 类；不得包含用户名，且不能与最近 5 次口令相同。"
+                "修改成功后所有会话将失效，需要重新登录。</p>",
+                unsafe_allow_html=True,
+            )
+            nonce = int(st.session_state.get("_change_form_nonce") or 0)
+            error: str | None = None
+            with st.form(f"fs_admin_change_form_{nonce}", border=False):
+                old_password = st.text_input(
+                    "当前密码",
+                    type="password",
+                    placeholder="当前密码",
+                    key=f"fs-change-old-{nonce}",
+                    label_visibility="collapsed",
+                )
+                new_password = st.text_input(
+                    "新密码",
+                    type="password",
+                    placeholder="新密码",
+                    key=f"fs-change-new-{nonce}",
+                    label_visibility="collapsed",
+                )
+                confirm_password = st.text_input(
+                    "确认新密码",
+                    type="password",
+                    placeholder="再次输入新密码",
+                    key=f"fs-change-confirm-{nonce}",
+                    label_visibility="collapsed",
+                )
+                submitted = st.form_submit_button(
+                    "修改密码并重新登录", type="primary", width="stretch"
+                )
+            if submitted:
+                if not old_password or not new_password or not confirm_password:
+                    error = "请完整填写当前密码、新密码与确认新密码。"
+                elif new_password != confirm_password:
+                    error = "两次输入的新密码不一致。"
+                elif new_password == old_password:
+                    error = "新密码不能与当前密码相同。"
+                else:
+                    status, payload = api_request(
+                        settings,
+                        "POST",
+                        "/api/v1/auth/change-password",
+                        token=token,
+                        json={
+                            "old_password": old_password,
+                            "new_password": new_password,
+                        },
+                    )
+                    if (
+                        status == 200
+                        and isinstance(payload, dict)
+                        and payload.get("ok")
+                    ):
+                        st.session_state["_admin_cookie_discarded"] = True
+                        _queue_admin_cookie_op("clear")
+                        _clear_all_admin_state()
+                        _clear_health_cache()
+                        st.session_state["_change_form_nonce"] = nonce + 1
+                        st.session_state["_gate_form_nonce"] = (
+                            int(st.session_state.get("_gate_form_nonce") or 0) + 1
+                        )
+                        _set_gate_notice("密码已更新，请使用新密码重新登录。")
+                        st.rerun()
+                    elif status == 401:
+                        _clear_all_admin_state()
+                        _set_gate_notice("会话已失效，请重新登录。")
+                        st.rerun()
+                    else:
+                        error = (
+                            api_error_message(payload).strip()
+                            or "修改密码失败，请稍后重试。"
+                        )
+            if error:
+                st.markdown(
+                    f'<div class="fs-gate__error" role="alert">{html.escape(error)}</div>',
+                    unsafe_allow_html=True,
+                )
+            if st.button(
+                "取消并退出登录",
+                type="tertiary",
+                width="stretch",
+                key="fs-change-cancel",
+            ):
+                _handle_logout(settings)
+            st.markdown(
+                '<div class="fs-gate__hint">修改密码与登录失败均写入安全审计</div>',
+                unsafe_allow_html=True,
+            )
+
+
+def _verify_identity(settings: Settings) -> bool:
+    """校验缓存会话；401/403 清状态回登录，网络失败沿用缓存身份。"""
+    token = st.session_state.get("admin_token")
+    if not token:
+        return False
+    status, payload = api_request(settings, "GET", "/api/v1/auth/me", token=token)
+    if status in (401, 403):
+        st.session_state["_admin_cookie_discarded"] = True
+        _queue_admin_cookie_op("clear")
+        _clear_all_admin_state()
+        _clear_health_cache()
+        _set_gate_notice("会话已失效，请重新登录。")
+        st.rerun()
+        return False
+    if status == 200 and isinstance(payload, dict):
+        st.session_state.admin_identity = payload
+        st.session_state.admin_must_change = bool(payload.get("must_change_password"))
+    return True
+
+
+def _require_login(settings: Settings) -> bool:
+    """门禁：无 token 不发任何网络请求；强制改密优先于业务页面。"""
+    if not st.session_state.get("admin_token"):
+        _render_login_page(settings)
+        return False
+    if not st.session_state.get("admin_must_change"):
+        _verify_identity(settings)
+    if st.session_state.get("admin_must_change"):
+        _render_change_password_page(settings)
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
 # 侧栏：紧凑品牌 + 分组导航 + 问答端健康
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=120, show_spinner=False)
 def _fetch_health_snapshot(
-    api_base_url: str, timeout: float, user: str
+    api_base_url: str, timeout: float, token: str
 ) -> dict[str, Any]:
     """问答端健康摘要：只取现有 API，失败时保留状态码供界面标注占位。"""
     settings = Settings(api_base_url=api_base_url, timeout=timeout)
     doc_status, documents = api_request(
-        settings, "GET", "/api/v1/documents", user=user
+        settings, "GET", "/api/v1/documents", token=token
     )
     index_status, stats = api_request(
-        settings, "GET", "/api/v1/index/stats", user=user
+        settings, "GET", "/api/v1/index/stats", token=token
     )
     return {
         "documents": {
@@ -173,8 +576,8 @@ def _fetch_health_snapshot(
     }
 
 
-def _render_health(settings: Settings, user: str) -> None:
-    snapshot = _fetch_health_snapshot(settings.api_base_url, settings.timeout, user)
+def _render_health(settings: Settings, token: str) -> None:
+    snapshot = _fetch_health_snapshot(settings.api_base_url, settings.timeout, token)
     doc_info = snapshot.get("documents") or {}
     index_info = snapshot.get("index") or {}
 
@@ -256,7 +659,7 @@ def _render_health(settings: Settings, user: str) -> None:
             "label": "近期拒答率",
             "value": "—",
             "tone": "",
-            "hint": "到「审计检索」显式查询真实事件",
+            "hint": "由安全审计员在审计检索中查看",
         }
     )
 
@@ -274,25 +677,45 @@ def _render_health(settings: Settings, user: str) -> None:
         st.rerun()
 
 
-def _render_sidebar(settings: Settings) -> str:
+def _render_sidebar(settings: Settings, role: str, token: str) -> None:
     with st.sidebar:
         brand.render_compact_brand(subtitle="管理端 · 支撑轨道")
-        st.text_input(
-            "操作人",
-            key="admin_user",
-            help="作为 X-FinRAG-User 调用 API，并写入审计记录",
+        identity = _identity()
+        username = str(identity.get("username") or "—")
+        role_text, _ = admin_ui.role_label(role)
+        dept = str(identity.get("dept") or "").strip()
+        meta = role_text + (f" · {dept}" if dept else "")
+        st.markdown(
+            '<div class="fs-session-current">'
+            '<span class="fs-session-current__dot"></span>'
+            "<div>"
+            f'<div class="fs-session-current__title">{html.escape(username)}</div>'
+            f'<div class="fs-session-current__meta">{html.escape(meta)}</div>'
+            "</div></div>",
+            unsafe_allow_html=True,
         )
-        user = str(st.session_state.admin_user).strip() or "anonymous"
+        if st.button(
+            "退出登录",
+            icon=":material/logout:",
+            type="tertiary",
+            width="stretch",
+            key="fs-admin-logout",
+        ):
+            _handle_logout(settings)
 
-        current = st.session_state.admin_page
+        allowed = _ROLE_PAGES.get(role, frozenset())
+        current = st.session_state.get("admin_page")
         active_styles: list[str] = []
         for group, hint, items in _NAV_GROUPS:
+            visible = [item for item in items if item[0] in allowed]
+            if not visible:
+                continue
             st.markdown(
                 f'<div class="fs-nav-group">{html.escape(group)}'
                 f'<span class="fs-nav-group__hint">{html.escape(hint)}</span></div>',
                 unsafe_allow_html=True,
             )
-            for page_key, label, icon in items:
+            for page_key, label, icon in visible:
                 with st.container(key=f"fs-nav-{page_key}"):
                     st.button(
                         label,
@@ -316,14 +739,14 @@ def _render_sidebar(settings: Settings) -> str:
                 f"<style>{''.join(active_styles)}</style>", unsafe_allow_html=True
             )
 
-        st.divider()
-        _render_health(settings, user)
+        if role == "sysadmin":
+            st.divider()
+            _render_health(settings, token)
         st.markdown(
             f'<div class="fs-side-foot">API · '
             f"<b>{html.escape(settings.api_base_url)}</b></div>",
             unsafe_allow_html=True,
         )
-    return user
 
 
 # ---------------------------------------------------------------------------
@@ -361,7 +784,7 @@ def _render_ingest_result() -> None:
             width="stretch",
             key="fs-ingest-goto-index",
         ):
-            st.session_state.admin_page = "index"
+            _set_page("index")
             st.rerun()
     with col_close:
         if st.button(
@@ -465,7 +888,7 @@ def _ingest_page(settings: Settings, user: str) -> None:
             if not source:
                 st.warning("请上传文件或填写服务器路径")
             else:
-                status, payload = api_request(
+                status, payload = _api(
                     settings,
                     "POST",
                     "/api/v1/documents",
@@ -517,7 +940,7 @@ def _documents_page(settings: Settings, user: str) -> None:
             )
 
     params = {"corpus_id": corpus_filter} if corpus_filter else None
-    status, payload = api_request(
+    status, payload = _api(
         settings, "GET", "/api/v1/documents", user=user, params=params
     )
     if status != 200:
@@ -603,7 +1026,7 @@ def _documents_page(settings: Settings, user: str) -> None:
             width="stretch",
             key="fs-doc-status-btn",
         ):
-            status_code, result = api_request(
+            status_code, result = _api(
                 settings,
                 "GET",
                 f"/api/v1/documents/{selected_id}/status",
@@ -650,7 +1073,7 @@ def _documents_page(settings: Settings, user: str) -> None:
                 width="stretch",
                 disabled=not confirmed,
             ):
-                status_code, result = api_request(
+                status_code, result = _api(
                     settings,
                     "DELETE",
                     f"/api/v1/documents/{selected_id}",
@@ -701,19 +1124,19 @@ def _render_rebuild_result() -> None:
         (
             ("重建完成", "索引结构与块统计已刷新。"),
             ("下一步：问答端验证", "用真实问题验证引用是否命中新语料。"),
-            ("持续观察", "到「审计检索」查看拒答与引用情况。"),
+            ("持续观察", "拒答与引用情况由安全审计员在审计检索中复核。"),
         )
     )
     col_goto, col_close = st.columns(2)
     with col_goto:
         if st.button(
-            "前往审计检索",
+            "前往语料管理",
             icon=":material/east:",
             type="secondary",
             width="stretch",
-            key="fs-rebuild-goto-audit",
+            key="fs-rebuild-goto-documents",
         ):
-            st.session_state.admin_page = "audit"
+            _set_page("documents")
             st.rerun()
     with col_close:
         if st.button(
@@ -740,10 +1163,10 @@ def _index_page(settings: Settings, user: str) -> None:
     )
     _render_rebuild_result()
 
-    doc_status, doc_payload = api_request(
+    doc_status, doc_payload = _api(
         settings, "GET", "/api/v1/documents", user=user
     )
-    stats_status, stats_payload = api_request(
+    stats_status, stats_payload = _api(
         settings, "GET", "/api/v1/index/stats", user=user
     )
     documents = (
@@ -838,7 +1261,7 @@ def _index_page(settings: Settings, user: str) -> None:
             type="secondary",
             key="fs-index-goto-documents",
         ):
-            st.session_state.admin_page = "documents"
+            _set_page("documents")
             st.rerun()
 
     if stats:
@@ -897,7 +1320,7 @@ def _index_page(settings: Settings, user: str) -> None:
                 width="stretch",
                 disabled=not confirmed,
             ):
-                status_code, result = api_request(
+                status_code, result = _api(
                     settings,
                     "POST",
                     "/api/v1/index/rebuild",
@@ -964,14 +1387,7 @@ def _eval_page(settings: Settings, user: str) -> None:
             "发现性能退化：P95 时延变化对应问答端响应体验。",
         ),
     )
-    if st.button(
-        "查看现有问答事件",
-        icon=":material/manage_search:",
-        type="secondary",
-        key="fs-eval-goto-audit",
-    ):
-        st.session_state.admin_page = "audit"
-        st.rerun()
+    st.caption("审计与问答事件回看由安全审计员执行；系统管理员无审计查看权限。")
 
 
 # ---------------------------------------------------------------------------
@@ -1046,7 +1462,7 @@ def _audit_page(settings: Settings, user: str) -> None:
                 params["action"] = action
             if since:
                 params["since"] = since
-            status_code, result = api_request(
+            status_code, result = _api(
                 settings,
                 "GET",
                 "/api/v1/audit/events",
@@ -1133,6 +1549,405 @@ def _audit_page(settings: Settings, user: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 用户与安全（安全管理员）
+# ---------------------------------------------------------------------------
+def _render_temp_password_notice() -> None:
+    temp = st.session_state.get("admin_temp_password")
+    if not isinstance(temp, dict) or not temp.get("password"):
+        return
+    admin_ui.render_temp_password(
+        username=str(temp.get("username") or "—"),
+        password=str(temp.get("password") or ""),
+        action=str(temp.get("action") or "创建用户"),
+    )
+    if st.button(
+        "已保存，关闭提示",
+        icon=":material/check:",
+        type="tertiary",
+        key="fs-temp-pass-dismiss",
+    ):
+        st.session_state.pop("admin_temp_password", None)
+        st.rerun()
+
+
+def _render_create_user_form(settings: Settings, user: str) -> None:
+    with st.container(key="fs-panel-user-create"):
+        nonce = st.session_state.setdefault("admin_user_form_nonce", 0)
+        with st.form(f"fs_user_create_form_{nonce}", border=False):
+            st.markdown(
+                '<div class="fs-form-section"><b>01</b>创建账号</div>',
+                unsafe_allow_html=True,
+            )
+            col_name, col_dept = st.columns(2)
+            with col_name:
+                username = st.text_input(
+                    "用户名",
+                    key=f"fs-user-name-{nonce}",
+                    placeholder="例如：zhangsan",
+                )
+            with col_dept:
+                dept = st.text_input(
+                    "部门（可选）",
+                    key=f"fs-user-dept-{nonce}",
+                    placeholder="例如：信息科技部",
+                )
+            role = st.selectbox(
+                "角色",
+                _MANAGED_ROLES,
+                index=len(_MANAGED_ROLES) - 1,
+                format_func=lambda value: admin_ui.role_label(value)[0],
+                key=f"fs-user-role-new-{nonce}",
+                help="系统管理员：语料与索引；安全管理员：用户管理；安全审计员：审计检索。",
+            )
+            st.markdown(
+                '<p class="fs-form-hint">创建成功后生成一次性临时密码；账号首次登录必须'
+                "修改密码。创建、改角色、禁用、重置与解锁均写入安全审计。</p>",
+                unsafe_allow_html=True,
+            )
+            submitted = st.form_submit_button(
+                "创建用户", type="primary", width="stretch"
+            )
+        if submitted:
+            name = username.strip()
+            if not name:
+                st.warning("请填写用户名。")
+                return
+            body: dict[str, Any] = {"username": name, "role": role}
+            if dept.strip():
+                body["dept"] = dept.strip()
+            status, payload = _api(
+                settings,
+                "POST",
+                "/api/v1/users",
+                user=user,
+                json=body,
+            )
+            if status == 200 and isinstance(payload, dict):
+                created = payload.get("user")
+                created = created if isinstance(created, dict) else {}
+                role_text, _ = admin_ui.role_label(role)
+                st.session_state.admin_temp_password = {
+                    "username": str(created.get("username") or name),
+                    "password": str(payload.get("temporary_password") or ""),
+                    "action": "创建用户",
+                }
+                st.session_state.admin_user_form_nonce = nonce + 1
+                _set_flash(
+                    f"已创建账号：{created.get('username') or name}",
+                    f"角色 {role_text} · 部门 {dept.strip() or '—'}。"
+                    "请将一次性临时密码通过安全渠道交付本人；"
+                    "该账号首次登录必须修改密码。",
+                    tag="待改密",
+                )
+                st.rerun()
+            else:
+                st.error(api_error_message(payload))
+
+
+def _user_option_label(users: list[dict[str, Any]]) -> Any:
+    lookup = {str(item.get("id")): item for item in users}
+
+    def _format(user_id: str) -> str:
+        item = lookup.get(str(user_id), {})
+        role_text, _ = admin_ui.role_label(item.get("role"))
+        status_text, _ = admin_ui.user_status(item)
+        return f"{item.get('username') or '—'} · {role_text} · {status_text}"
+
+    return _format
+
+
+def _render_user_actions(
+    settings: Settings, user: str, users: list[dict[str, Any]]
+) -> None:
+    if not users:
+        return
+    selected_id = st.selectbox(
+        "选择账号进行管理",
+        [str(item.get("id")) for item in users],
+        format_func=_user_option_label(users),
+        key="fs-user-selected",
+    )
+    target = next(
+        (item for item in users if str(item.get("id")) == str(selected_id)), {}
+    )
+    if not target:
+        return
+    identity = _identity()
+    is_self = str(target.get("id")) == str(identity.get("id") or "")
+    target_name = str(target.get("username") or "—")
+    role_text, _ = admin_ui.role_label(target.get("role"))
+    status_text, _ = admin_ui.user_status(target)
+
+    with st.container(key="fs-panel-user-actions"):
+        st.markdown(
+            '<div class="fs-form-section"><b>02</b>账号操作</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="fs-detail__meta">'
+            f"目标 · {html.escape(target_name)} · {html.escape(role_text)}"
+            f" · 状态 {html.escape(status_text)}</div>",
+            unsafe_allow_html=True,
+        )
+        if is_self:
+            st.caption("当前登录账号不可在此修改角色、禁用或重置口令。")
+
+        col_role, col_state = st.columns(2)
+        with col_role:
+            current_role = str(target.get("role") or "sysadmin")
+            options = list(_MANAGED_ROLES)
+            index = options.index(current_role) if current_role in options else 0
+            new_role = st.selectbox(
+                "角色",
+                options,
+                index=index,
+                format_func=lambda value: admin_ui.role_label(value)[0],
+                key=f"fs-user-role-{selected_id}",
+                disabled=is_self,
+            )
+            if st.button(
+                "更新角色",
+                icon=":material/manage_accounts:",
+                type="secondary",
+                width="stretch",
+                key=f"fs-user-role-btn-{selected_id}",
+                disabled=is_self or new_role == current_role,
+            ):
+                status_code, result = _api(
+                    settings,
+                    "PATCH",
+                    f"/api/v1/users/{selected_id}",
+                    user=user,
+                    json={"role": new_role},
+                )
+                if status_code == 200:
+                    new_role_text, _ = admin_ui.role_label(new_role)
+                    _set_flash(
+                        f"已更新角色：{target_name}",
+                        f"角色已调整为 {new_role_text}。该账号下一次请求起按新角色鉴权。",
+                        tag="已生效",
+                    )
+                    st.rerun()
+                else:
+                    st.error(api_error_message(result))
+        with col_state:
+            if target.get("disabled"):
+                if st.button(
+                    "启用账号",
+                    icon=":material/lock_open:",
+                    type="secondary",
+                    width="stretch",
+                    key=f"fs-user-enable-{selected_id}",
+                    disabled=is_self,
+                ):
+                    status_code, result = _api(
+                        settings,
+                        "PATCH",
+                        f"/api/v1/users/{selected_id}",
+                        user=user,
+                        json={"disabled": False},
+                    )
+                    if status_code == 200:
+                        _set_flash(
+                            f"已启用账号：{target_name}",
+                            "账号可重新登录；此前会话不会恢复，登录后按口令策略执行。",
+                            tag="已生效",
+                        )
+                        st.rerun()
+                    else:
+                        st.error(api_error_message(result))
+            else:
+                with st.popover(
+                    "禁用账号",
+                    icon=":material/block:",
+                    width="stretch",
+                    key=f"fs-user-disable-popover-{selected_id}",
+                    disabled=is_self,
+                ):
+                    st.markdown(
+                        '<div class="fs-danger-note"><b>禁用影响</b> · '
+                        f"账号 {html.escape(target_name)} 将立即无法登录，"
+                        "现有全部会话同时失效；该操作写入安全审计。</div>",
+                        unsafe_allow_html=True,
+                    )
+                    confirmed = st.checkbox(
+                        "我确认禁用该账号",
+                        key=f"fs-user-disable-check-{selected_id}",
+                    )
+                    if st.button(
+                        "确认禁用",
+                        key=f"fs-user-disable-confirm-{selected_id}",
+                        width="stretch",
+                        disabled=not confirmed,
+                    ):
+                        status_code, result = _api(
+                            settings,
+                            "PATCH",
+                            f"/api/v1/users/{selected_id}",
+                            user=user,
+                            json={"disabled": True},
+                        )
+                        if status_code == 200:
+                            _set_flash(
+                                f"已禁用账号：{target_name}",
+                                "该账号已无法登录，全部会话已失效。如需恢复，请启用账号。",
+                                tag="已吊销会话",
+                            )
+                            st.rerun()
+                        else:
+                            st.error(api_error_message(result))
+
+        col_reset, col_unlock = st.columns(2)
+        with col_reset:
+            with st.popover(
+                "重置密码",
+                icon=":material/key:",
+                width="stretch",
+                key=f"fs-user-reset-popover-{selected_id}",
+                disabled=is_self,
+            ):
+                st.markdown(
+                    '<div class="fs-confirm-note"><b>重置影响</b> · '
+                    f"为账号 {html.escape(target_name)} 生成一次性临时密码，"
+                    "其全部会话立即失效，下次登录必须修改密码。</div>",
+                    unsafe_allow_html=True,
+                )
+                confirmed = st.checkbox(
+                    "我确认重置该账号密码",
+                    key=f"fs-user-reset-check-{selected_id}",
+                )
+                if st.button(
+                    "确认重置",
+                    key=f"fs-user-reset-confirm-{selected_id}",
+                    width="stretch",
+                    disabled=not confirmed,
+                ):
+                    status_code, result = _api(
+                        settings,
+                        "POST",
+                        f"/api/v1/users/{selected_id}/reset-password",
+                        user=user,
+                    )
+                    if status_code == 200 and isinstance(result, dict):
+                        reset_user = result.get("user")
+                        reset_user = (
+                            reset_user if isinstance(reset_user, dict) else target
+                        )
+                        st.session_state.admin_temp_password = {
+                            "username": str(
+                                reset_user.get("username") or target_name
+                            ),
+                            "password": str(
+                                result.get("temporary_password") or ""
+                            ),
+                            "action": "重置密码",
+                        }
+                        _set_flash(
+                            f"已重置密码：{target_name}",
+                            "该账号全部会话已失效。请通过安全渠道交付一次性临时密码，"
+                            "并要求下次登录立即修改。",
+                            tag="待改密",
+                        )
+                        st.rerun()
+                    else:
+                        st.error(api_error_message(result))
+        with col_unlock:
+            if st.button(
+                "解锁账号",
+                icon=":material/lock_open:",
+                type="secondary",
+                width="stretch",
+                key=f"fs-user-unlock-{selected_id}",
+                disabled=is_self or status_text != "锁定",
+            ):
+                status_code, result = _api(
+                    settings,
+                    "POST",
+                    f"/api/v1/users/{selected_id}/unlock",
+                    user=user,
+                )
+                if status_code == 200:
+                    _set_flash(
+                        f"已解锁账号：{target_name}",
+                        "登录失败计数已清零，账号可使用正确口令重新登录。",
+                        tag="已解锁",
+                    )
+                    st.rerun()
+                else:
+                    st.error(api_error_message(result))
+            if status_text != "锁定":
+                st.caption("仅锁定状态账号可执行解锁。")
+
+
+def _users_page(settings: Settings, user: str) -> None:
+    admin_ui.render_page_header(
+        "安全 · SECURITY / 06",
+        "用户与安全",
+        "三员分立：维护管理端账号、角色与口令生命周期。",
+    )
+    admin_ui.render_impact(
+        "账号与角色决定问答端可见语料范围；禁用、重置口令与解锁会立即改变该账号的"
+        "访问能力，全部操作写入安全审计。",
+        label="对权限与审计的影响",
+    )
+    _render_temp_password_notice()
+
+    status, payload = _api(settings, "GET", "/api/v1/users", user=user)
+    if status != 200:
+        st.error(api_error_message(payload))
+        return
+    users = payload if isinstance(payload, list) else []
+    if not users:
+        admin_ui.render_empty_card(
+            "暂无管理端账号",
+            "当前没有可管理的账号。请先通过 API 或 CLI 创建首名安全管理员，"
+            "再由安全管理员维护三员账号。",
+        )
+        _render_create_user_form(settings, user)
+        return
+
+    disabled = sum(1 for item in users if item.get("disabled"))
+    locked = sum(
+        1 for item in users if admin_ui.user_status(item)[0] == "锁定"
+    )
+    pending = sum(
+        1 for item in users if admin_ui.user_status(item)[0] == "待改密"
+    )
+    secadmins = sum(1 for item in users if item.get("role") == "secadmin")
+    admin_ui.render_stat_cards(
+        (
+            {
+                "label": "账号总数",
+                "value": str(len(users)),
+                "hint": "管理端可治理账号",
+                "tone": "ice",
+            },
+            {
+                "label": "安全管理员",
+                "value": str(secadmins),
+                "hint": "用户管理职责；至少保留一名可用账号",
+                "tone": "muted" if not secadmins else "",
+            },
+            {
+                "label": "禁用 / 锁定",
+                "value": f"{disabled} / {locked}",
+                "hint": "禁用账号 / 锁定期账号",
+                "tone": "danger" if disabled or locked else "muted",
+            },
+            {
+                "label": "待改密",
+                "value": str(pending),
+                "hint": "首次登录或口令重置后",
+                "tone": "ice" if pending else "muted",
+            },
+        )
+    )
+    admin_ui.render_users_table(users)
+    _render_create_user_form(settings, user)
+    _render_user_actions(settings, user, users)
+
+
+# ---------------------------------------------------------------------------
 # 页面入口
 # ---------------------------------------------------------------------------
 def main() -> None:
@@ -1146,21 +1961,68 @@ def main() -> None:
     admin_ui.inject_admin_css()
     settings = Settings.from_env()
     _init_state()
-    user = _render_sidebar(settings)
+    _flush_admin_cookie_op()
+    if not _require_login(settings):
+        return
 
+    role = _identity_role()
+    token = str(st.session_state.get("admin_token") or "")
+    allowed = _ROLE_PAGES.get(role, frozenset())
+    if not allowed:
+        with st.sidebar:
+            brand.render_compact_brand(subtitle="管理端 · 支撑轨道")
+            if st.button(
+                "退出登录",
+                icon=":material/logout:",
+                type="tertiary",
+                width="stretch",
+                key="fs-admin-logout-no-role",
+            ):
+                _handle_logout(settings)
+        brand.render_brand_header(
+            eyebrow="ADMIN CONSOLE",
+            title_prefix="FinRAG",
+            title_accent="Saturn",
+            tagline="当前账号无管理端角色",
+            chips=("访问受限",),
+        )
+        admin_ui.render_warn_card(
+            "当前账号无管理端权限",
+            "该账号角色不在系统管理员、安全管理员、安全审计员范围内，"
+            "无法进入管理端页面。请联系安全管理员核对账号角色。",
+        )
+        return
+
+    requested = str(st.query_params.get("page") or "")
+    page = requested if requested in allowed else st.session_state.get("admin_page")
+    if page not in allowed:
+        page = _ROLE_DEFAULT_PAGE[role]
+    st.session_state.admin_page = page
+    _sync_page_param(page)
+
+    _render_sidebar(settings, role, token)
+    header = _ROLE_HEADER.get(
+        role,
+        {
+            "tagline": "维护语料与索引，让问答端持续可信",
+            "chips": ("语料供给", "索引就绪", "质量评测"),
+        },
+    )
     brand.render_brand_header(
         eyebrow="ADMIN CONSOLE",
         title_prefix="FinRAG",
         title_accent="Saturn",
-        tagline="维护语料与索引，让问答端持续可信",
-        chips=("语料供给", "索引就绪", "质量评测", "审计回看"),
+        tagline=str(header["tagline"]),
+        chips=header["chips"],
     )
     _render_flash()
 
-    page = st.session_state.get("admin_page", _DEFAULT_PAGE)
-    if page not in _PAGE_KEYS:
-        page = _DEFAULT_PAGE
-        st.session_state.admin_page = page
+    # dispatch 二次校验：非法页面回落到该角色默认页。
+    page = st.session_state.get("admin_page")
+    if page not in allowed:
+        page = _ROLE_DEFAULT_PAGE[role]
+        _set_page(page)
+    user = _identity_username()
 
     if page == "ingest":
         _ingest_page(settings, user)
@@ -1170,6 +2032,8 @@ def main() -> None:
         _index_page(settings, user)
     elif page == "eval":
         _eval_page(settings, user)
+    elif page == "users":
+        _users_page(settings, user)
     else:
         _audit_page(settings, user)
 

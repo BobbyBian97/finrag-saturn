@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
+from finrag_saturn.services.auth_service import LoginResult, UserProfile
 from finrag_saturn.types import Answer
 
 
@@ -109,6 +110,90 @@ class ErrorResponse(BaseModel):
     code: str
     message: str
     detail: str = ""
+
+
+# ---- 认证与用户管理（等保三级）----
+
+
+class UserOut(BaseModel):
+    id: str
+    username: str
+    dept: str = ""
+    role: str = ""
+    disabled: bool = False
+    must_change_password: bool = False
+    locked: bool = False
+    locked_until: str | None = None
+    last_login_at: str | None = None
+    password_changed_at: str | None = None
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class LoginResponse(BaseModel):
+    token: str
+    expires_at: str
+    must_change_password: bool
+    user: UserOut
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
+class OkResponse(BaseModel):
+    ok: bool = True
+
+
+class UserCreateRequest(BaseModel):
+    username: str
+    dept: str = ""
+    role: str
+
+
+class UserUpdateRequest(BaseModel):
+    dept: str | None = None
+    role: str | None = None
+    disabled: bool | None = None
+
+
+class UserCreateResponse(BaseModel):
+    user: UserOut
+    temporary_password: str
+
+
+class UserResetResponse(BaseModel):
+    user: UserOut
+    temporary_password: str
+
+
+def to_user_out(profile: UserProfile) -> UserOut:
+    user = profile.user
+    return UserOut(
+        id=user.id,
+        username=user.username,
+        dept=user.dept,
+        role=user.role,
+        disabled=user.disabled,
+        must_change_password=profile.must_change_password,
+        locked=profile.locked,
+        locked_until=profile.locked_until,
+        last_login_at=profile.last_login_at,
+        password_changed_at=profile.password_changed_at,
+    )
+
+
+def to_login_response(result: LoginResult) -> LoginResponse:
+    return LoginResponse(
+        token=result.token,
+        expires_at=result.expires_at,
+        must_change_password=result.must_change_password,
+        user=to_user_out(result.profile),
+    )
 
 
 def to_ask_response(

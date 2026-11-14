@@ -1668,7 +1668,7 @@ def run_sessions(suite: support.Suite) -> None:
 def run_audit(suite: support.Suite) -> None:
     def aud_01() -> Outcome:
         rec = Rec()
-        r = suite.audit("admin", limit=50)
+        r = suite.audit("auditor", limit=50)
         rec.response("审计事件", r)
         rec.status_in(r, 200, "审计事件")
         events = [e for e in (r.body or []) if isinstance(e, dict)]
@@ -1683,7 +1683,7 @@ def run_audit(suite: support.Suite) -> None:
 
     def aud_02() -> Outcome:
         rec = Rec()
-        r = suite.audit("admin", action="QUERY", limit=50)
+        r = suite.audit("auditor", action="QUERY", limit=50)
         rec.response("按动作过滤", r)
         rec.status_in(r, 200, "按动作过滤")
         events = [e for e in (r.body or []) if isinstance(e, dict)]
@@ -1696,7 +1696,7 @@ def run_audit(suite: support.Suite) -> None:
 
     def aud_03() -> Outcome:
         rec = Rec()
-        r = suite.audit("admin", user_id="alice", limit=50)
+        r = suite.audit("auditor", user_id="alice", limit=50)
         rec.response("按用户过滤", r)
         rec.status_in(r, 200, "按用户过滤")
         events = [e for e in (r.body or []) if isinstance(e, dict)]
@@ -1709,7 +1709,7 @@ def run_audit(suite: support.Suite) -> None:
 
     def aud_04() -> Outcome:
         rec = Rec()
-        r = suite.audit("admin", limit=2)
+        r = suite.audit("auditor", limit=2)
         rec.response("limit=2", r)
         rec.status_in(r, 200, "limit")
         events = [e for e in (r.body or []) if isinstance(e, dict)]
@@ -1720,20 +1720,20 @@ def run_audit(suite: support.Suite) -> None:
 
     def aud_05() -> Outcome:
         rec = Rec()
-        r = suite.audit("admin", action="AUDIT_VIEW", limit=20)
+        r = suite.audit("auditor", action="AUDIT_VIEW", limit=20)
         rec.response("审计查看留痕", r)
         rec.status_in(r, 200, "审计查看留痕")
         events = [e for e in (r.body or []) if isinstance(e, dict)]
         rec.add("AUDIT_VIEW 事件", events[:3])
         rec.check(bool(events), "查看审计本身未留痕")
-        rec.check(any(e.get("resource") == "audit" and e.get("user_id") == "admin" for e in events), "缺少 admin 的 AUDIT_VIEW 事件")
+        rec.check(any(e.get("resource") == "audit" and e.get("user_id") == "auditor" for e in events), "缺少 auditor 的 AUDIT_VIEW 事件")
         return rec.ok("查看审计行为本身写入 AUDIT_VIEW 事件")
 
     suite.case("AUD-05", CAT_AUD, "审计查看自留痕", "查询审计产生 AUDIT_VIEW 事件", aud_05, severity="P2", feature="F-11")
 
     def aud_06() -> Outcome:
         rec = Rec()
-        r = suite.audit("admin", action="AUTH_DENY", limit=100)
+        r = suite.audit("auditor", action="AUTH_DENY", limit=100)
         rec.response("权限拒绝事件", r)
         rec.status_in(r, 200, "权限拒绝事件")
         events = [e for e in (r.body or []) if isinstance(e, dict)]
@@ -1751,7 +1751,7 @@ def run_audit(suite: support.Suite) -> None:
 
     def aud_07() -> Outcome:
         rec = Rec()
-        r = suite.audit("admin", action="REFUSAL", limit=100)
+        r = suite.audit("auditor", action="REFUSAL", limit=100)
         rec.response("拒答事件", r)
         rec.status_in(r, 200, "拒答事件")
         events = [e for e in (r.body or []) if isinstance(e, dict)]
@@ -1768,7 +1768,7 @@ def run_audit(suite: support.Suite) -> None:
         before = len(_docs(suite))
         payload = "alice' OR '1'='1"
         rec.request("注入式过滤参数", {"path": "/api/v1/audit/events", "query": {"user_id": payload}})
-        r = suite.audit("admin", user_id=payload)
+        r = suite.audit("auditor", user_id=payload)
         rec.response("注入式过滤参数", r)
         rec.status_in(r, 200, "注入式过滤参数")
         events = [e for e in (r.body or []) if isinstance(e, dict)]
@@ -1782,7 +1782,7 @@ def run_audit(suite: support.Suite) -> None:
 
     def aud_09() -> Outcome:
         rec = Rec()
-        r = suite.audit("admin", since="not-a-date", limit=5)
+        r = suite.audit("auditor", since="not-a-date", limit=5)
         rec.response("非法 since", r)
         rec.check(r.status in (200, 422), f"非法 since 返回 {r.status}：{r.snippet(300)}")
         return rec.ok(f"非法 since 被容忍（HTTP {r.status}），无 5xx")
@@ -2242,7 +2242,7 @@ def run_persistence(suite: support.Suite, server: support.ApiServer) -> None:
     alice_sid = suite.state["sessions"]["alice"]
     pre_msgs_resp = suite.session_messages(alice_sid, "alice")
     pre_msgs = [m for m in (pre_msgs_resp.body or []) if isinstance(m, dict)]
-    pre_audit_resp = suite.audit("admin", limit=1000)
+    pre_audit_resp = suite.audit("auditor", limit=1000)
     pre_audit = [e for e in (pre_audit_resp.body or []) if isinstance(e, dict)]
     pre_query = [e for e in pre_audit if e.get("action") == "QUERY"]
     suite.state["pers_pre"] = {
@@ -2300,7 +2300,7 @@ def run_persistence(suite: support.Suite, server: support.ApiServer) -> None:
 
     def pers_04() -> Outcome:
         rec = Rec()
-        r = suite.audit("admin", action="QUERY", limit=1000)
+        r = suite.audit("auditor", action="QUERY", limit=1000)
         rec.response("重启后 QUERY 审计", r)
         rec.status_in(r, 200, "重启后审计")
         events = [e for e in (r.body or []) if isinstance(e, dict)]

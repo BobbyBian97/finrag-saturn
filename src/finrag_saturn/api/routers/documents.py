@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends
 
-from finrag_saturn.api.deps import get_container, get_current_user
+from finrag_saturn.api.deps import get_container, get_management_user
 from finrag_saturn.api.schemas import (
     DocumentCreate,
     DocumentOut,
@@ -29,7 +29,7 @@ def _visible(container: Container, user: User, view: dict) -> bool:
 @router.post("/documents", response_model=DocumentOut)
 def create_document(
     payload: DocumentCreate,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_management_user),
     container: Container = Depends(get_container),
 ) -> DocumentOut:
     """登记并同步接入文档（pdf/docx/html/xlsx/csv/txt/md；OFD 明确报错）。"""
@@ -50,7 +50,7 @@ def create_document(
 @router.get("/documents", response_model=list[DocumentOut])
 def list_documents(
     corpus_id: str | None = None,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_management_user),
     container: Container = Depends(get_container),
 ) -> list[DocumentOut]:
     """文档列表（按调用者权限过滤，F-10）。"""
@@ -65,18 +65,18 @@ def list_documents(
 @router.get("/documents/quality", response_model=dict)
 def quality_report(
     corpus_id: str,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_management_user),
     container: Container = Depends(get_container),
 ) -> dict:
-    """解析质量报告：状态分布与失败原因分类（F-09）。"""
-    container.authorizer.authorize(user, AuditAction.AUDIT_VIEW, f"quality:{corpus_id}")
+    """解析质量报告：状态分布与失败原因分类（F-09，仅系统管理员）。"""
+    container.authorizer.authorize(user, AuditAction.DOC_READ, f"quality:{corpus_id}")
     return container.corpus.quality_report(corpus_id)
 
 
 @router.get("/documents/{document_id}/status", response_model=DocumentOut)
 def document_status(
     document_id: str,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_management_user),
     container: Container = Depends(get_container),
 ) -> DocumentOut:
     """解析与索引状态查询（F-03/F-09）。"""
@@ -91,7 +91,7 @@ def document_status(
 @router.delete("/documents/{document_id}")
 def delete_document(
     document_id: str,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_management_user),
     container: Container = Depends(get_container),
 ) -> dict[str, bool]:
     """删除文档及其索引（F-09）。"""
@@ -103,7 +103,7 @@ def delete_document(
 @router.post("/index/rebuild", response_model=IndexStatsOut)
 def rebuild_index(
     payload: IndexRebuildRequest | None = None,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_management_user),
     container: Container = Depends(get_container),
 ) -> IndexStatsOut:
     """全量重建索引（F-03）。"""
@@ -115,10 +115,11 @@ def rebuild_index(
 
 @router.get("/index/stats", response_model=list[IndexStatsOut])
 def index_stats(
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_management_user),
     container: Container = Depends(get_container),
 ) -> list[IndexStatsOut]:
-    """索引统计（F-03）。"""
+    """索引统计（F-03，仅系统管理员）。"""
+    container.authorizer.authorize(user, AuditAction.INDEX_READ, "index")
     return [
         IndexStatsOut.model_validate(stats, from_attributes=True)
         for stats in container.corpus.index_stats()

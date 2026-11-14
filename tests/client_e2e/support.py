@@ -357,7 +357,7 @@ class Suite:
     def rebuild(self, corpus_id: str = "*", user: str | None = "admin") -> Resp:
         return self.api("POST", "/api/v1/index/rebuild", user=user, json_body={"corpus_id": corpus_id}, timeout=120)
 
-    def audit(self, user: str | None = "admin", **params: Any) -> Resp:
+    def audit(self, user: str | None = "auditor", **params: Any) -> Resp:
         clean = {k: v for k, v in params.items() if v is not None}
         query = urlencode(clean)
         path = "/api/v1/audit/events" + (f"?{query}" if query else "")
@@ -565,7 +565,7 @@ def prepare_database() -> None:
 
     store = SqliteStore(str(DB_PATH))
     try:
-        store.save_user(User(id="admin", username="admin", role="admin"))
+        store.save_user(User(id="admin", username="admin", role="sysadmin"))
         store.save_user(User(id="alice", username="alice", role="analyst"))
         store.save_user(User(id="bob", username="bob", dept="risk", role=""))
         store.save_user(User(id="auditor", username="auditor", role="auditor"))

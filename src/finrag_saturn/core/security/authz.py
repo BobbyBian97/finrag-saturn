@@ -1,4 +1,9 @@
-"""权限模型（F-10）：角色×部门×语料×分级静态授权，检索前置过滤（R-03 最小权限）。"""
+"""权限模型（F-10）：三权分立角色 × 部门 × 语料 × 分级静态授权。
+
+- ``sysadmin``：系统管理员，文档上传/删除/索引重建 + 全语料访问；
+- ``secadmin``：安全管理员，仅用户与安全管理（见 API 用户路由），不得访问语料；
+- ``auditor``：安全审计员，仅审计查看（AUDIT_VIEW），不得业务操作。
+"""
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -10,20 +15,21 @@ from finrag_saturn.types import AccessFilter, DataLevel, PermissionGrant, User
 
 
 class RoleBasedAuthorizer(Authorizer):
-    """基于 PermissionGrant 矩阵的授权器。
+    """基于角色与 PermissionGrant 矩阵的授权器（默认拒绝）。"""
 
-    - access_filter：并集角色的部门/角色授权，注入检索前置过滤；
-    - authorize：管理类动作（上传/删除/重建/审计查看）独立把关；
-    - 违规尝试记 AUTH_DENY 审计事件。
-    """
-
-    ADMIN_ROLE = "admin"
-    AUDIT_ROLES = frozenset({"admin", "auditor"})
-    ADMIN_ACTIONS = frozenset(
+    SYSADMIN_ROLE = "sysadmin"
+    SECADMIN_ROLE = "secadmin"
+    AUDITOR_ROLE = "auditor"
+    ADMIN_ROLE = SYSADMIN_ROLE  # 兼容旧引用（会话归属等）
+    LOGIN_ROLES = frozenset({SYSADMIN_ROLE, SECADMIN_ROLE, AUDITOR_ROLE})
+    SEPARATED_ROLES = frozenset({SECADMIN_ROLE, AUDITOR_ROLE})
+    BUSINESS_ACTIONS = frozenset(
         {
             AuditAction.DOC_UPLOAD,
             AuditAction.DOC_DELETE,
+            AuditAction.DOC_READ,
             AuditAction.INDEX_REBUILD,
+            AuditAction.INDEX_READ,
         }
     )
 
@@ -39,11 +45,14 @@ class RoleBasedAuthorizer(Authorizer):
     def access_filter(self, user: User) -> AccessFilter:
         if user.disabled:
             return AccessFilter()
-        if user.role == self.ADMIN_ROLE:
+        if user.role == self.SYSADMIN_ROLE:
             return AccessFilter(
                 allowed_corpuses=frozenset({"*"}),
                 allowed_levels=frozenset(DataLevel),
             )
+        if user.role in self.SEPARATED_ROLES:
+            # 安全管理员/审计员不接触语料（三权分立）。
+            return AccessFilter()
 
         corpuses: set[str] = set()
         levels: set[DataLevel] = set()
@@ -65,13 +74,13 @@ class RoleBasedAuthorizer(Authorizer):
     def authorize(self, user: User, action: str, resource: str) -> None:
         if user.disabled:
             self._deny(user, action, resource)
-        if user.role == self.ADMIN_ROLE:
-            return
         if action == AuditAction.AUDIT_VIEW:
-            if user.role in self.AUDIT_ROLES:
+            if user.role == self.AUDITOR_ROLE:
                 return
             self._deny(user, action, resource)
-        if action in self.ADMIN_ACTIONS:
+        if action in self.BUSINESS_ACTIONS:
+            if user.role == self.SYSADMIN_ROLE:
+                return
             self._deny(user, action, resource)
 
     def _deny(self, user: User, action: str, resource: str) -> None:

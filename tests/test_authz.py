@@ -1,4 +1,4 @@
-"""权限与审计（F-10/F-11）：授权矩阵、默认拒绝与 AUTH_DENY 留痕。"""
+"""权限与审计（F-10/F-11）：三权分立动作矩阵、默认拒绝与 AUTH_DENY 留痕。"""
 from __future__ import annotations
 
 import pytest
@@ -20,14 +20,35 @@ class FakeAuditLogger:
         return self.events
 
 
-def _admin() -> User:
-    return User(id="admin", username="admin", role="admin")
+def _user(role: str = "", *, user_id: str = "u1") -> User:
+    return User(id=user_id, username=user_id, role=role)
 
 
-def test_admin_sees_everything() -> None:
-    access = RoleBasedAuthorizer().access_filter(_admin())
+def _sysadmin() -> User:
+    return _user("sysadmin")
+
+
+def test_sysadmin_sees_everything() -> None:
+    access = RoleBasedAuthorizer().access_filter(_sysadmin())
     assert access.allowed_corpuses == frozenset({"*"})
     assert access.allowed_levels == frozenset(DataLevel)
+
+
+def test_secadmin_and_auditor_have_no_corpus_access() -> None:
+    authorizer = RoleBasedAuthorizer(
+        [
+            PermissionGrant(
+                subject="secadmin", corpus_id="research", data_level=DataLevel.INTERNAL
+            ),
+            PermissionGrant(
+                subject="auditor", corpus_id="deal", data_level=DataLevel.SENSITIVE
+            ),
+        ]
+    )
+    for role in ("secadmin", "auditor"):
+        access = authorizer.access_filter(_user(role))
+        assert access.allowed_corpuses == frozenset()
+        assert access.allowed_levels == frozenset()
 
 
 def test_grants_union_by_role_and_dept() -> None:
@@ -64,21 +85,47 @@ def test_disabled_user_denied_and_audited() -> None:
     assert logger.events[-1].outcome == "denied"
 
 
-def test_admin_actions_require_admin_role() -> None:
+_MATRIX = {
+    "sysadmin": {
+        AuditAction.DOC_UPLOAD: True,
+        AuditAction.DOC_DELETE: True,
+        AuditAction.INDEX_REBUILD: True,
+        AuditAction.AUDIT_VIEW: False,
+    },
+    "secadmin": {
+        AuditAction.DOC_UPLOAD: False,
+        AuditAction.DOC_DELETE: False,
+        AuditAction.INDEX_REBUILD: False,
+        AuditAction.AUDIT_VIEW: False,
+    },
+    "auditor": {
+        AuditAction.DOC_UPLOAD: False,
+        AuditAction.DOC_DELETE: False,
+        AuditAction.INDEX_REBUILD: False,
+        AuditAction.AUDIT_VIEW: True,
+    },
+    "": {
+        AuditAction.DOC_UPLOAD: False,
+        AuditAction.DOC_DELETE: False,
+        AuditAction.INDEX_REBUILD: False,
+        AuditAction.AUDIT_VIEW: False,
+    },
+}
+
+
+@pytest.mark.parametrize("role", list(_MATRIX))
+def test_three_power_action_matrix(role: str) -> None:
     logger = FakeAuditLogger()
     authorizer = RoleBasedAuthorizer(audit_logger=logger)
-    analyst = User(id="u2", username="u2", role="analyst")
-
-    authorizer.authorize(_admin(), AuditAction.DOC_UPLOAD, "c1")  # 不抛错
-    with pytest.raises(PermissionDeniedError):
-        authorizer.authorize(analyst, AuditAction.DOC_DELETE, "d1")
-    with pytest.raises(PermissionDeniedError):
-        authorizer.authorize(analyst, AuditAction.AUDIT_VIEW, "audit")
-
-    auditor = User(id="u3", username="u3", role="auditor")
-    authorizer.authorize(auditor, AuditAction.AUDIT_VIEW, "audit")  # 审计员可查
-    assert len(logger.events) == 2
+    user = _user(role)
+    for action, allowed in _MATRIX[role].items():
+        if allowed:
+            authorizer.authorize(user, action, "r1")
+        else:
+            with pytest.raises(PermissionDeniedError):
+                authorizer.authorize(user, action, "r1")
+    denied_count = sum(1 for allowed in _MATRIX[role].values() if not allowed)
+    assert len(logger.events) == denied_count
     assert {event.detail["attempted_action"] for event in logger.events} == {
-        AuditAction.DOC_DELETE,
-        AuditAction.AUDIT_VIEW,
+        action for action, allowed in _MATRIX[role].items() if not allowed
     }

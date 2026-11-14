@@ -681,6 +681,59 @@ ADMIN_CSS = """
   line-height: 1.5;
 }
 
+/* ---------- 管理端：登录门禁补充 ---------- */
+.fs-gate__notice {
+  margin-top: 0.8rem;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid rgba(227, 179, 83, 0.28);
+  border-left: 2px solid var(--fs-gold);
+  border-radius: 10px;
+  background: var(--fs-gold-soft);
+  color: var(--fs-gold-bright);
+  font-size: 0.82rem;
+  line-height: 1.6;
+  text-align: left;
+}
+.fs-gate__form-hint {
+  margin: 0.2rem 0 0.9rem;
+  color: var(--fs-muted);
+  font-size: 0.74rem;
+  line-height: 1.6;
+  text-align: left;
+}
+.fs-side-identity { margin: 0.2rem 0 0.6rem; }
+.fs-side-identity__name {
+  color: var(--fs-text);
+  font-size: 0.9rem;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.fs-side-identity__meta {
+  margin-top: 2px;
+  color: var(--fs-muted);
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+}
+
+/* ---------- 管理端：用户与安全 ---------- */
+.fs-temp-pass { margin-bottom: 0.55rem; }
+.fs-user-cell { min-width: 0; }
+.fs-user-cell__name {
+  color: var(--fs-text);
+  font-size: 0.84rem;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.fs-user-cell__meta {
+  margin-top: 2px;
+  color: var(--fs-muted);
+  font-family: var(--fs-font-mono);
+  font-size: 0.68rem;
+  line-height: 1.5;
+}
+
 /* ---------- 管理端：响应式 ---------- */
 @media (max-width: 900px) {
   .fs-impact { flex-direction: column; gap: 7px; }
@@ -712,9 +765,27 @@ _ACTION: dict[str, tuple[str, str]] = {
     "REFUSAL": ("拒答", "muted"),
     "DOC_UPLOAD": ("文档接入", "ice"),
     "DOC_DELETE": ("文档删除", "danger"),
+    "DOC_READ": ("文档查看", "muted"),
     "INDEX_REBUILD": ("索引重建", "ok"),
+    "INDEX_READ": ("索引查看", "muted"),
     "AUTH_DENY": ("权限拒绝", "danger"),
     "AUDIT_VIEW": ("审计查看", "muted"),
+    "AUTH_LOGIN": ("登录", "ok"),
+    "AUTH_LOGOUT": ("退出登录", "muted"),
+    "LOGIN_FAILED": ("登录失败", "danger"),
+    "ACCOUNT_LOCKED": ("账号锁定", "danger"),
+    "PASSWORD_CHANGE": ("修改密码", "ice"),
+    "PASSWORD_RESET": ("重置密码", "warn"),
+    "USER_CREATE": ("创建用户", "ice"),
+    "USER_UPDATE": ("更新用户", "muted"),
+    "ACCOUNT_UNLOCK": ("解锁账号", "ok"),
+}
+
+# 三权分立角色：中文名 + 展示语义。
+_ROLE: dict[str, tuple[str, str]] = {
+    "sysadmin": ("系统管理员", "ok"),
+    "secadmin": ("安全管理员", "ice"),
+    "auditor": ("安全审计员", "muted"),
 }
 
 _REFUSAL_REASON: dict[str, str] = {
@@ -760,6 +831,23 @@ def action_label(value: Any) -> tuple[str, str]:
 def refusal_reason_label(value: Any) -> str:
     code = str(value or "")
     return _REFUSAL_REASON.get(code, code or "未提供原因")
+
+
+def role_label(value: Any) -> tuple[str, str]:
+    return _ROLE.get(str(value or ""), (str(value or "未知角色"), "muted"))
+
+
+def user_status(user: dict[str, Any]) -> tuple[str, str]:
+    """账号状态：禁用 > 锁定 > 待改密 > 正常。"""
+    if user.get("disabled"):
+        return "禁用", "danger"
+    # locked 由服务端按 locked_until 是否仍在未来计算；locked_until 仅表示
+    # 历史上曾锁定（可能已到期），不能单独作为锁定依据。
+    if user.get("locked"):
+        return "锁定", "danger"
+    if user.get("must_change_password"):
+        return "待改密", "warn"
+    return "正常", "ok"
 
 
 def badge(label: str, tone: str = "muted") -> str:
@@ -902,6 +990,68 @@ def render_documents_table(documents: Sequence[dict[str, Any]]) -> None:
     )
 
 
+def render_users_table(users: Sequence[dict[str, Any]]) -> None:
+    rows = []
+    for user in users:
+        role_text, role_tone = role_label(user.get("role"))
+        status_text, status_tone = user_status(user)
+        extra = ""
+        if status_text == "锁定" and user.get("locked_until"):
+            extra = (
+                '<div class="fs-user-cell__meta">锁定至 '
+                f"{esc(_short_ts(user.get('locked_until')))}</div>"
+            )
+        elif status_text == "待改密":
+            extra = (
+                '<div class="fs-user-cell__meta">'
+                "首次登录或口令重置后须修改</div>"
+            )
+        rows.append(
+            "<tr>"
+            f'<td><div class="fs-user-cell__name">{esc(user.get("username") or "—")}</div></td>'
+            f"<td>{badge(role_text, role_tone)}</td>"
+            f'<td>{esc(user.get("dept") or "—")}</td>'
+            f"<td>{badge(status_text, status_tone)}{extra}</td>"
+            f'<td><span class="fs-mono">'
+            f'{esc(_short_ts(user.get("last_login_at")))}</span></td>'
+            f'<td><span class="fs-mono">'
+            f'{esc(_short_ts(user.get("password_changed_at")))}</span></td>'
+            "</tr>"
+        )
+    st.markdown(
+        '<div class="fs-table-card">'
+        '<div class="fs-table-card__head">'
+        '<span class="fs-table-card__title">管理端账号</span>'
+        f'<span class="fs-table-card__meta">{len(users)} 个账号</span>'
+        "</div>"
+        '<div class="fs-table-wrap"><table class="fs-table"><thead><tr>'
+        "<th>用户名</th><th>角色</th><th>部门</th><th>状态</th>"
+        "<th>最近登录</th><th>密码更新时间</th>"
+        "</tr></thead><tbody>"
+        f'{"".join(rows)}</tbody></table></div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_temp_password(
+    *, username: str, password: str, action: str = "创建用户"
+) -> None:
+    """一次性临时密码展示：明确「仅显示一次」，密码单独放入可复制的代码块。"""
+    st.markdown(
+        '<div class="fs-success fs-temp-pass" role="status">'
+        '<div class="fs-success__head">'
+        f"<span>{esc(action)}成功 · {esc(username)}</span>"
+        '<span class="fs-success__tag">仅显示一次</span>'
+        "</div>"
+        '<p class="fs-success__body">临时密码只在本次页面打开期间显示，关闭提示或退出登录后'
+        "无法再次查看。请通过安全渠道交付账号本人，并要求其首次登录后立即修改；"
+        "不要通过群聊或明文邮件传递。</p>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    st.code(password, language=None)
+
+
 def render_index_table(stats: Sequence[dict[str, Any]]) -> None:
     rows = []
     for item in stats:
@@ -963,11 +1113,32 @@ def audit_context(event: dict[str, Any]) -> tuple[str, str]:
         )
     elif action == "AUTH_DENY":
         text = f"尝试动作：{detail.get('attempted_action') or event.get('resource') or '—'}"
+    elif action in {"AUTH_LOGIN", "AUTH_LOGOUT", "LOGIN_FAILED"}:
+        account = detail.get("username") or event.get("user_id") or "—"
+        reason = detail.get("reason")
+        text = f"账号：{account}" + (f" · {_truncate(reason, 90)}" if reason else "")
+    elif action in {
+        "ACCOUNT_LOCKED",
+        "ACCOUNT_UNLOCK",
+        "PASSWORD_CHANGE",
+        "PASSWORD_RESET",
+        "USER_CREATE",
+        "USER_UPDATE",
+    }:
+        account = (
+            detail.get("username")
+            or detail.get("target")
+            or event.get("resource")
+            or "—"
+        )
+        text = f"账号：{account}"
     elif action == "AUDIT_VIEW":
         text = "查看审计事件"
     else:
         text = event.get("resource") or "—"
 
+    if detail.get("ip"):
+        meta_parts.append(f"IP {detail.get('ip')}")
     if detail.get("session_id"):
         meta_parts.append(f"session {str(detail.get('session_id'))[:8]}")
     latency = detail.get("latency_ms")
@@ -1049,6 +1220,16 @@ def audit_detail_rows(event: dict[str, Any]) -> list[tuple[str, str]]:
         rows.append(("尝试动作", str(detail["attempted_action"])))
     if detail.get("role") or detail.get("dept"):
         rows.append(("身份", f"{detail.get('role', '')} · {detail.get('dept', '')}".strip(" ·")))
+    if detail.get("username"):
+        rows.append(("账号", str(detail["username"])))
+    if detail.get("target"):
+        rows.append(("目标账号", str(detail["target"])))
+    if detail.get("reason"):
+        rows.append(("原因", str(detail["reason"])))
+    if detail.get("ip"):
+        rows.append(("来源 IP", str(detail["ip"])))
+    if detail.get("user_agent"):
+        rows.append(("User-Agent", _truncate(detail["user_agent"], 160)))
     if detail.get("filters"):
         rows.append(("筛选条件", str(detail["filters"])))
     return rows

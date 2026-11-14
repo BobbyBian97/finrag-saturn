@@ -1,4 +1,7 @@
-"""API 端到端（FRS-RA-003 8 章）：接入 → 问答 → 会话 → 审计 → 权限。"""
+"""API 端到端（FRS-RA-003 8 章）：接入 → 问答 → 会话 → 审计 → 权限。
+
+管理端端点仅接受 Bearer 完整会话；问答/会话端点保留旧请求头回退（TQ-6 前）。
+"""
 from __future__ import annotations
 
 import pytest
@@ -8,11 +11,14 @@ from finrag_saturn.api.app import create_app
 from finrag_saturn.api.deps import get_container
 from finrag_saturn.bootstrap import build_container
 from finrag_saturn.config import Settings
+from finrag_saturn.core.security.passwords import hash_password
+from finrag_saturn.types import User
 
 _TEXT = (
     "星环科技2025年第三季度报告显示，公司实现营业收入12.5亿元，同比增长20%。"
     "归属于上市公司股东的净利润为3.2亿元，同比增长15%。"
 )
+PASSWORD = "Str0ng-Passw0rd!"
 
 
 class FakeChat:
@@ -21,6 +27,15 @@ class FakeChat:
 
     def chat(self, messages, *, stream: bool = False):
         return self.reply
+
+
+def _login(client: TestClient, username: str) -> str:
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": PASSWORD},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["token"]
 
 
 @pytest.fixture()
@@ -34,18 +49,29 @@ def api(tmp_path):
         api_key="test",
     )
     container = build_container(settings, chat=FakeChat(), embedder=None)
+    container.store.save_user(User(id="auditor", username="auditor", role="auditor"))
+    container.store.set_password("admin", hash_password(PASSWORD))
+    container.store.set_password("auditor", hash_password(PASSWORD))
     app = create_app()
     app.dependency_overrides[get_container] = lambda: container
     with TestClient(app) as client:
-        yield client, container, tmp_path
+        tokens = {
+            "admin": {"Authorization": f"Bearer {_login(client, 'admin')}"},
+            "auditor": {"Authorization": f"Bearer {_login(client, 'auditor')}"},
+        }
+        yield client, container, tmp_path, tokens
     container.store.close()
 
 
-def _admin() -> dict[str, str]:
-    return {"X-FinRAG-User": "admin"}
+def _admin(tokens: dict[str, dict[str, str]]) -> dict[str, str]:
+    return tokens["admin"]
 
 
-def _ingest(client: TestClient, tmp_path) -> str:
+def _auditor(tokens: dict[str, dict[str, str]]) -> dict[str, str]:
+    return tokens["auditor"]
+
+
+def _ingest(client: TestClient, tmp_path, tokens) -> str:
     path = tmp_path / "三季报.txt"
     path.write_text(_TEXT, encoding="utf-8")
     resp = client.post(
@@ -55,41 +81,52 @@ def _ingest(client: TestClient, tmp_path) -> str:
             "corpus_id": "research",
             "data_level": "internal",
         },
-        headers=_admin(),
+        headers=_admin(tokens),
     )
     assert resp.status_code == 200, resp.text
     return resp.json()["id"]
 
 
 def test_healthz(api) -> None:
-    client, _, _ = api
+    client, _, _, _ = api
     assert client.get("/healthz").json() == {"status": "ok"}
 
 
 def test_eval_still_501(api) -> None:
-    client, _, _ = api
-    assert client.post("/api/v1/eval/runs", headers=_admin()).status_code == 501
+    client, _, _, tokens = api
+    assert client.post("/api/v1/eval/runs", headers=_admin(tokens)).status_code == 501
 
 
 def test_ingest_ask_sessions_audit_flow(api) -> None:
-    client, container, tmp_path = api
-    document_id = _ingest(client, tmp_path)
+    client, container, tmp_path, tokens = api
+    document_id = _ingest(client, tmp_path, tokens)
 
-    listed = client.get("/api/v1/documents", headers=_admin())
+    listed = client.get("/api/v1/documents", headers=_admin(tokens))
     assert listed.status_code == 200
     assert [item["id"] for item in listed.json()] == [document_id]
     assert listed.json()[0]["parse_status"] == "indexed"
 
-    stats = client.get("/api/v1/index/stats", headers=_admin()).json()
+    stats = client.get("/api/v1/index/stats", headers=_admin(tokens)).json()
     assert stats[0]["corpus_id"] == "research" and stats[0]["chunk_count"] > 0
 
     quality = client.get(
-        "/api/v1/documents/quality", params={"corpus_id": "research"}, headers=_admin()
+        "/api/v1/documents/quality",
+        params={"corpus_id": "research"},
+        headers=_admin(tokens),
     ).json()
     assert quality["total"] == 1 and quality["by_status"] == {"indexed": 1}
+    # 质量报告属于系统管理业务，审计员无权查看。
+    assert (
+        client.get(
+            "/api/v1/documents/quality",
+            params={"corpus_id": "research"},
+            headers=_auditor(tokens),
+        ).status_code
+        == 403
+    )
 
     ask = client.post(
-        "/api/v1/qa/ask", json={"question": "营业收入是多少？"}, headers=_admin()
+        "/api/v1/qa/ask", json={"question": "营业收入是多少？"}, headers=_admin(tokens)
     )
     assert ask.status_code == 200, ask.text
     body = ask.json()
@@ -99,71 +136,80 @@ def test_ingest_ask_sessions_audit_flow(api) -> None:
     assert body["citations"][0]["title"] == "三季报"
     assert body["disclaimer"]
 
-    session = client.post("/api/v1/qa/sessions", json={"title": "投研"}, headers=_admin())
+    session = client.post(
+        "/api/v1/qa/sessions", json={"title": "投研"}, headers=_admin(tokens)
+    )
     assert session.status_code == 200
     session_id = session.json()["id"]
     follow = client.post(
         f"/api/v1/qa/sessions/{session_id}/messages",
         json={"question": "净利润是多少？"},
-        headers=_admin(),
+        headers=_admin(tokens),
     )
     assert follow.status_code == 200 and follow.json()["session_id"] == session_id
 
     messages = client.get(
-        f"/api/v1/qa/sessions/{session_id}/messages", headers=_admin()
+        f"/api/v1/qa/sessions/{session_id}/messages", headers=_admin(tokens)
     ).json()
     assert [message["role"] for message in messages] == ["user", "assistant"]
     assert messages[1]["citations"][0]["doc_id"] == document_id
 
-    own_sessions = client.get("/api/v1/qa/sessions", headers=_admin()).json()
+    own_sessions = client.get("/api/v1/qa/sessions", headers=_admin(tokens)).json()
     assert [item["id"] for item in own_sessions] == [session_id]
 
-    events = client.get("/api/v1/audit/events", headers=_admin()).json()
+    events = client.get("/api/v1/audit/events", headers=_auditor(tokens)).json()
     actions = {event["action"] for event in events}
     assert {"DOC_UPLOAD", "QUERY", "ANSWER", "AUDIT_VIEW"} <= actions
 
     rebuilt = client.post(
-        "/api/v1/index/rebuild", json={"corpus_id": "research"}, headers=_admin()
+        "/api/v1/index/rebuild", json={"corpus_id": "research"}, headers=_admin(tokens)
     )
     assert rebuilt.status_code == 200, rebuilt.text
     assert rebuilt.json()["chunk_count"] > 0
 
     assert (
-        client.delete(f"/api/v1/documents/{document_id}", headers=_admin()).status_code == 200
+        client.delete(
+            f"/api/v1/documents/{document_id}", headers=_admin(tokens)
+        ).status_code
+        == 200
     )
-    assert client.get("/api/v1/documents", headers=_admin()).json() == []
-    assert client.get(
-        f"/api/v1/documents/{document_id}/status", headers=_admin()
-    ).status_code == 404
+    assert client.get("/api/v1/documents", headers=_admin(tokens)).json() == []
+    assert (
+        client.get(
+            f"/api/v1/documents/{document_id}/status", headers=_admin(tokens)
+        ).status_code
+        == 404
+    )
 
-    session_deleted = client.delete(f"/api/v1/qa/sessions/{session_id}", headers=_admin())
+    session_deleted = client.delete(
+        f"/api/v1/qa/sessions/{session_id}", headers=_admin(tokens)
+    )
     assert session_deleted.json() == {"deleted": True}
 
 
 def test_unknown_user_has_no_access(api) -> None:
-    client, _, tmp_path = api
-    document_id = _ingest(client, tmp_path)
+    client, _, tmp_path, tokens = api
+    document_id = _ingest(client, tmp_path, tokens)
     hacker = {"X-FinRAG-User": "hacker"}
 
-    assert client.get("/api/v1/documents", headers=hacker).json() == []
-    assert (
-        client.get(f"/api/v1/documents/{document_id}/status", headers=hacker).status_code == 403
-    )
-    assert (
+    # 管理端端点不再信任请求头，未携带 Bearer 一律 401。
+    for response in (
+        client.get("/api/v1/documents", headers=hacker),
+        client.get(f"/api/v1/documents/{document_id}/status", headers=hacker),
         client.post(
             "/api/v1/documents",
             json={"source_uri": "x.txt", "corpus_id": "research"},
             headers=hacker,
-        ).status_code
-        == 403
-    )
-    assert client.get("/api/v1/audit/events", headers=hacker).status_code == 403
-    assert (
+        ),
+        client.get("/api/v1/audit/events", headers=hacker),
         client.get(
-            "/api/v1/documents/quality", params={"corpus_id": "research"}, headers=hacker
-        ).status_code
-        == 403
-    )
+            "/api/v1/documents/quality",
+            params={"corpus_id": "research"},
+            headers=hacker,
+        ),
+        client.get("/api/v1/index/stats", headers=hacker),
+    ):
+        assert response.status_code == 401
 
     ask = client.post("/api/v1/qa/ask", json={"question": "营业收入是多少？"}, headers=hacker)
     assert ask.status_code == 200
@@ -172,8 +218,8 @@ def test_unknown_user_has_no_access(api) -> None:
 
 
 def test_api_error_mapping(api) -> None:
-    client, container, tmp_path = api
-    admin = _admin()
+    client, container, tmp_path, tokens = api
+    admin = _admin(tokens)
 
     unsupported = client.post(
         "/api/v1/documents",
