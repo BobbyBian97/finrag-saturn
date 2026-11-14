@@ -1054,19 +1054,46 @@ h1, h2, h3, h4, h5, h6 {
   outline: 2px solid rgba(227, 179, 83, 0.65);
   outline-offset: 2px;
 }
+
+/* 主内容区（对话流）：滚动条常显、金色高对比，保证多轮问答后仍可滚动查看 */
+[data-testid="stAppScrollToBottomContainer"] {
+  overflow-y: auto;
+  scrollbar-width: auto;
+  scrollbar-gutter: stable;
+  scrollbar-color: rgba(227, 179, 83, 0.62) rgba(232, 237, 247, 0.07);
+}
+[data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+[data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar-track {
+  background: rgba(232, 237, 247, 0.06);
+}
+[data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: var(--fs-radius-pill);
+  background: rgba(227, 179, 83, 0.62);
+  background-clip: padding-box;
+}
+[data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar-thumb:hover {
+  background: rgba(244, 214, 140, 0.9);
+  background-clip: padding-box;
+}
+
+/* 其他局部滚动区（引用代码块、侧栏、表格）保持纤细但清晰可见 */
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   border-radius: var(--fs-radius-pill);
-  background: rgba(147, 160, 184, 0.3);
+  background: rgba(147, 160, 184, 0.45);
   background-clip: padding-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(227, 179, 83, 0.45);
+  background: rgba(227, 179, 83, 0.55);
   background-clip: padding-box;
 }
-* { scrollbar-width: thin; scrollbar-color: rgba(147, 160, 184, 0.32) transparent; }
+* { scrollbar-width: thin; scrollbar-color: rgba(147, 160, 184, 0.42) transparent; }
 
 /* ---------- 响应式 ---------- */
 @media (max-width: 900px) {

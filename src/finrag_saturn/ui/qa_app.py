@@ -14,12 +14,13 @@ import streamlit as st
 
 from finrag_saturn.config import Settings
 from finrag_saturn.types import Citation
-from finrag_saturn.ui import theme
+from finrag_saturn.ui import browser_state, theme
 from finrag_saturn.ui.api_client import api_error_message, api_request
 from finrag_saturn.ui.components import brand
 from finrag_saturn.ui.components.citations import render_citations
 
 _TEMP_SESSION_LABEL = "（临时对话 · 不保存）"
+_ACCESS_COOKIE = "finrag_access_token"
 _ASSISTANT_AVATAR = brand.app_icon_data_uri() or brand.mark_data_uri() or "🪐"
 
 _REASON_LABELS = {
@@ -132,6 +133,25 @@ _BUSY_CSS = """
 """
 
 
+# 多轮问答后主区需要滚动查看；新消息落定后自动定位到最新内容。
+_SCROLL_BOTTOM_SCRIPT = """
+<script>
+(() => {
+  const jump = () => {
+    const box =
+      document.querySelector('[data-testid="stAppScrollToBottomContainer"]') ||
+      document.querySelector('[data-testid="stMain"]');
+    if (box) box.scrollTop = box.scrollHeight;
+  };
+  jump();
+  requestAnimationFrame(jump);
+  setTimeout(jump, 150);
+  setTimeout(jump, 450);
+})();
+</script>
+"""
+
+
 def _inject_qa_css() -> None:
     st.markdown(f"<style>{_QA_CSS}</style>", unsafe_allow_html=True)
 
@@ -177,6 +197,7 @@ def _render_access_gate(expected: str) -> None:
                     error = "请输入访问令牌。"
                 elif hmac.compare_digest(value, expected):
                     st.session_state["_token_ok"] = True
+                    _queue_access_cookie(value)
                     st.rerun()
                 else:
                     error = "令牌无效，请核对后重试。"
@@ -199,11 +220,43 @@ def _check_access_token() -> bool:
     if not expected or st.session_state.get("_token_ok"):
         return True
     provided = str(st.query_params.get("token", "") or "").strip()
+    from_cookie = False
+    if not provided:
+        provided = browser_state.read_cookie(_ACCESS_COOKIE)
+        from_cookie = bool(provided)
     if provided and hmac.compare_digest(provided, expected):
         st.session_state["_token_ok"] = True
+        if not from_cookie:
+            _remember_access_token(provided)
         return True
     _render_access_gate(expected)
     return False
+
+
+def _remember_access_token(token: str) -> None:
+    """已验证的访问令牌写入会话 Cookie，刷新后无需再次输入。"""
+    browser_state.set_cookie(_ACCESS_COOKIE, token)
+
+
+def _queue_access_cookie(token: str) -> None:
+    """Cookie 写入排队到下一轮：st.rerun 会丢弃本轮已排队的元素。"""
+    st.session_state["_qa_access_cookie"] = token
+
+
+def _flush_access_cookie_op() -> None:
+    token = st.session_state.pop("_qa_access_cookie", None)
+    if token:
+        _remember_access_token(str(token))
+
+
+def _queue_scroll_bottom() -> None:
+    """排队「渲染后滚动到最新消息」：``st.rerun`` 会丢弃本轮已排队的元素。"""
+    st.session_state["_qa_scroll_bottom"] = True
+
+
+def _flush_scroll_bottom_op() -> None:
+    if st.session_state.pop("_qa_scroll_bottom", False):
+        browser_state.run_script(_SCROLL_BOTTOM_SCRIPT)
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +282,50 @@ def _init_state() -> None:
     st.session_state.setdefault("messages", [])
 
 
+def _restore_from_query(settings: Settings) -> None:
+    """刷新后恢复当前用户与已保存会话（消息重新从 API 拉取）。"""
+    if st.session_state.get("_qa_query_restored"):
+        return
+    st.session_state["_qa_query_restored"] = True
+    user_param = str(st.query_params.get("user") or "").strip()
+    if user_param:
+        st.session_state.user = user_param
+    session_param = str(st.query_params.get("session") or "").strip()
+    if not session_param:
+        return
+    user = str(st.session_state.user).strip() or "anonymous"
+    status, payload = api_request(settings, "GET", "/api/v1/qa/sessions", user=user)
+    if status != 200 or not isinstance(payload, list):
+        st.error(api_error_message(payload))
+        return
+    st.session_state.sessions = payload
+    if not any(str(item.get("id")) == session_param for item in payload):
+        _sync_session_param(None)
+        return
+    st.session_state.session_id = session_param
+    msg_status, messages = api_request(
+        settings,
+        "GET",
+        f"/api/v1/qa/sessions/{session_param}/messages",
+        user=user,
+    )
+    if msg_status == 200 and isinstance(messages, list):
+        st.session_state.messages = messages
+        _queue_scroll_bottom()
+    else:
+        st.error(api_error_message(messages))
+
+
+def _sync_session_param(session_id: str | None) -> None:
+    """把当前会话写入 URL，刷新时据此恢复对话。"""
+    if session_id:
+        if str(st.query_params.get("session") or "") != str(session_id):
+            st.query_params["session"] = str(session_id)
+        return
+    if "session" in st.query_params:
+        del st.query_params["session"]
+
+
 def _session_title(session: dict) -> str:
     return str(session.get("title") or "未命名会话")
 
@@ -251,13 +348,15 @@ def _refresh_sessions(settings: Settings, user: str) -> None:
         st.error(api_error_message(payload))
 
 
-def _create_session(settings: Settings, user: str) -> None:
+def _create_session(
+    settings: Settings, user: str, *, title: str = "新建会话"
+) -> None:
     status, payload = api_request(
         settings,
         "POST",
         "/api/v1/qa/sessions",
         user=user,
-        json={"title": "新建会话"},
+        json={"title": title},
     )
     if status == 200 and isinstance(payload, dict) and payload.get("id"):
         sessions = list(st.session_state.sessions)
@@ -268,6 +367,8 @@ def _create_session(settings: Settings, user: str) -> None:
         st.session_state.sessions = sessions
         st.session_state.session_id = payload["id"]
         st.session_state.messages = []
+        st.session_state.pop("_qs_temp_explicit", None)
+        _sync_session_param(str(payload["id"]))
     else:
         st.error(api_error_message(payload))
 
@@ -290,12 +391,16 @@ def _session_picker(settings: Settings, user: str) -> None:
     )
     if choice == _TEMP_SESSION_LABEL:
         st.session_state.session_id = None
+        st.session_state["_qs_temp_explicit"] = True
+        _sync_session_param(None)
         return
     selected = sessions[labels.index(choice) - 1]
     selected_id = str(selected.get("id"))
     if selected_id == str(st.session_state.session_id or ""):
         return
     st.session_state.session_id = selected_id
+    st.session_state.pop("_qs_temp_explicit", None)
+    _sync_session_param(selected_id)
     status, payload = api_request(
         settings,
         "GET",
@@ -304,6 +409,7 @@ def _session_picker(settings: Settings, user: str) -> None:
     )
     if status == 200 and isinstance(payload, list):
         st.session_state.messages = payload
+        _queue_scroll_bottom()
     else:
         st.session_state.messages = []
         st.error(api_error_message(payload))
@@ -379,6 +485,7 @@ def _delete_session_zone(settings: Settings, user: str) -> None:
                 ]
                 st.session_state.session_id = None
                 st.session_state.messages = []
+                _sync_session_param(None)
                 st.rerun()
             else:
                 st.error(api_error_message(payload))
@@ -393,6 +500,8 @@ def _render_sidebar(settings: Settings) -> str:
             help="用于会话归属与审计记录",
         )
         user = str(st.session_state.user).strip() or "anonymous"
+        if str(st.query_params.get("user") or "") != user:
+            st.query_params["user"] = user
 
         st.markdown(
             '<div class="fs-side-label">会话</div>', unsafe_allow_html=True
@@ -522,7 +631,22 @@ def _queue_prompt(prompt: str) -> None:
         "prompt": text,
         "session_id": st.session_state.session_id,
     }
+    _queue_scroll_bottom()
     st.rerun()
+
+
+def _session_title_from_prompt(prompt: str) -> str:
+    first_line = prompt.strip().splitlines()[0].strip() if prompt.strip() else ""
+    return first_line[:24] or "新建会话"
+
+
+def _submit_prompt(settings: Settings, user: str, prompt: str) -> None:
+    """默认对话首次提问时自动建立可恢复会话；显式临时对话除外。"""
+    if st.session_state.get("session_id") is None and not st.session_state.get(
+        "_qs_temp_explicit"
+    ):
+        _create_session(settings, user, title=_session_title_from_prompt(prompt))
+    _queue_prompt(prompt)
 
 
 def _resolve_pending(settings: Settings, user: str) -> None:
@@ -571,10 +695,11 @@ def _resolve_pending(settings: Settings, user: str) -> None:
         }
     st.session_state.messages.append(assistant_message)
     st.session_state.pop("_qa_pending", None)
+    _queue_scroll_bottom()
     st.rerun()
 
 
-def _render_empty_state() -> None:
+def _render_empty_state(settings: Settings, user: str) -> None:
     st.markdown(
         '<div class="fs-empty">'
         '<div class="fs-empty__eyebrow">开始提问</div>'
@@ -593,7 +718,7 @@ def _render_empty_state() -> None:
                     width="stretch",
                     wrap=True,
                 ):
-                    _queue_prompt(question)
+                    _submit_prompt(settings, user, question)
 
 
 # ---------------------------------------------------------------------------
@@ -607,12 +732,14 @@ def main() -> None:
         initial_sidebar_state="auto",
     )
     theme.inject_theme()
+    _flush_access_cookie_op()
 
     if not _check_access_token():
         return
 
     settings = Settings.from_env()
     _init_state()
+    _restore_from_query(settings)
     busy = bool(st.session_state.get("_qa_pending"))
     if busy:
         _inject_busy_css()
@@ -636,7 +763,9 @@ def main() -> None:
         _render_message(message, key_prefix=f"fs-cite-msg-{index}")
 
     if not st.session_state.messages and not busy:
-        _render_empty_state()
+        _render_empty_state(settings, user)
+
+    _flush_scroll_bottom_op()
 
     prompt = st.chat_input(
         "正在检索证据并核验引用…"
@@ -650,7 +779,7 @@ def main() -> None:
         return
 
     if prompt:
-        _queue_prompt(prompt)
+        _submit_prompt(settings, user, prompt)
 
 
 main()

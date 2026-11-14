@@ -67,6 +67,12 @@ class QAPipeline:
                 raise NotFoundError(f"会话不存在：{session_id}")
             history = self.session_store.history(session_id)[-self.max_history_messages :]
 
+        if session_id is not None and self.session_store is not None:
+            # 先落用户问题：即使检索/生成失败，刷新后问题仍然保留。
+            self.session_store.append_message(
+                session_id, ChatMessage(role="user", content=question)
+            )
+
         access = self.authorizer.access_filter(user)
         hits = self.retriever.retrieve(question, top_k=self.candidate_k, access=access)
         if self.reranker is not None:
@@ -78,9 +84,6 @@ class QAPipeline:
         answer.latency_ms = (time.perf_counter() - started) * 1000
 
         if session_id is not None and self.session_store is not None:
-            self.session_store.append_message(
-                session_id, ChatMessage(role="user", content=question)
-            )
             self.session_store.append_message(
                 session_id,
                 ChatMessage(

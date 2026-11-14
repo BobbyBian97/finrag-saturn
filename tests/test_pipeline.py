@@ -58,7 +58,7 @@ def _hits() -> list[RetrievalHit]:
 
 
 def _admin() -> User:
-    return User(id="admin", username="admin", role="admin")
+    return User(id="admin", username="admin", role="sysadmin")
 
 
 @pytest.fixture()
@@ -135,6 +135,27 @@ def test_pipeline_session_history_injection(store) -> None:
         "user",
         "assistant",
     ]
+
+
+def test_pipeline_persists_question_when_generation_fails(store) -> None:
+    class FailingGenerator:
+        def generate(self, question, hits, history=None) -> Answer:
+            raise RuntimeError("provider timed out")
+
+    pipeline = QAPipeline(
+        authorizer=RoleBasedAuthorizer(),
+        retriever=FakeRetriever(_hits()),
+        generator=FailingGenerator(),
+        session_store=store,
+    )
+    session_id = store.create("admin", title="失败会话")
+
+    with pytest.raises(RuntimeError):
+        pipeline.ask("问题要保留", _admin(), session_id=session_id)
+
+    messages = store.history(session_id)
+    assert [message.role for message in messages] == ["user"]
+    assert messages[0].content == "问题要保留"
 
 
 def test_pipeline_unknown_session_raises(store) -> None:
