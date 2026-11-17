@@ -16,23 +16,29 @@ ADMIN_CSS = """
 .fs-page-head { margin: 0.1rem 0 1rem; }
 .fs-page-head__eyebrow {
   color: var(--fs-gold);
+  font-family: var(--fs-font-sans);
   font-size: 0.66rem;
   font-weight: 600;
   letter-spacing: 0.22em;
   text-transform: uppercase;
 }
-.fs-page-head__title {
+/* Streamlit 的标题规则（class + h2）特异性高于裸类名：
+   用复合选择器接管字号、行高与盒模型，避免页头被撑高 */
+.fs-page-head .fs-page-head__title {
   margin: 0.32rem 0 0;
+  padding: 0;
   color: var(--fs-text);
+  font-family: var(--fs-font-sans);
   font-size: 1.45rem;
   font-weight: 600;
   line-height: 1.3;
   letter-spacing: -0.01em;
 }
-.fs-page-head__desc {
+.fs-page-head .fs-page-head__desc {
   max-width: 74ch;
   margin: 0.3rem 0 0;
   color: var(--fs-muted);
+  font-family: var(--fs-font-sans);
   font-size: 0.86rem;
   line-height: 1.65;
 }
@@ -102,6 +108,102 @@ ADMIN_CSS = """
   color: var(--fs-muted);
   font-size: 0.75rem;
   line-height: 1.55;
+}
+.fs-form-hint--busy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fs-gold-bright);
+}
+.fs-form-hint--busy::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fs-gold);
+  animation: fs-ingest-pulse 1.6s ease-out infinite;
+}
+@keyframes fs-ingest-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(227, 179, 83, 0.45); }
+  70% { box-shadow: 0 0 0 7px rgba(227, 179, 83, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(227, 179, 83, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fs-form-hint--busy::before { animation: none; }
+}
+/* 「后台接入中…」中间态：金色描边幽灵按钮，保持高对比度可读 */
+.st-key-fs-panel-ingest [data-testid="stBaseButton-primaryFormSubmit"]:disabled {
+  opacity: 1;
+  cursor: progress;
+  color: var(--fs-gold-bright);
+  background: rgba(227, 179, 83, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(227, 179, 83, 0.42);
+  transform: none;
+}
+.st-key-fs-panel-ingest [data-testid="stBaseButton-primaryFormSubmit"]:disabled p {
+  color: var(--fs-gold-bright);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* ---------- 管理端：接入等待控制条 ---------- */
+.st-key-fs-stop-wait {
+  margin: 0.2rem 0 0.8rem;
+  padding: 10px 12px 10px 14px;
+  border: 1px solid var(--fs-line-strong);
+  border-left: 2px solid rgba(143, 183, 217, 0.65);
+  border-radius: var(--fs-radius-card);
+  background: linear-gradient(
+    135deg, rgba(143, 183, 217, 0.075) 0%, rgba(11, 18, 32, 0.55) 100%
+  );
+}
+.fs-stop-wait__note { display: flex; align-items: flex-start; gap: 9px; }
+.fs-stop-wait__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 0.45rem;
+  border-radius: 50%;
+  background: var(--fs-ice);
+  box-shadow: 0 0 0 3px rgba(143, 183, 217, 0.14);
+}
+.st-key-fs-stop-wait .fs-stop-wait__note p {
+  margin: 0;
+  color: var(--fs-muted);
+  font-size: 0.78rem;
+  line-height: 1.55;
+}
+.st-key-fs-stop-wait .fs-stop-wait__note b {
+  color: var(--fs-text-body);
+  font-weight: 600;
+}
+.st-key-fs-stop-wait [data-testid="stBaseButton-secondary"] {
+  min-height: 2.75rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid rgba(143, 183, 217, 0.55);
+  border-radius: var(--fs-radius-control);
+  background: rgba(143, 183, 217, 0.08);
+  color: var(--fs-text);
+  font-weight: 500;
+  transition: border-color var(--fs-ease), background var(--fs-ease),
+    color var(--fs-ease), transform var(--fs-ease);
+}
+.st-key-fs-stop-wait [data-testid="stBaseButton-secondary"] p {
+  color: inherit;
+  font-size: 0.875rem;
+}
+.st-key-fs-stop-wait [data-testid="stBaseButton-secondary"]:hover {
+  border-color: rgba(143, 183, 217, 0.85);
+  background: rgba(143, 183, 217, 0.16);
+  color: var(--fs-text);
+}
+.st-key-fs-stop-wait [data-testid="stBaseButton-secondary"]:active {
+  transform: translateY(1px);
+}
+@media (max-width: 640px) {
+  .st-key-fs-stop-wait { padding: 12px; }
+  .st-key-fs-stop-wait [data-testid="stBaseButton-secondary"] { width: 100%; }
 }
 
 /* ---------- 管理端：状态徽章 ---------- */
@@ -384,6 +486,277 @@ ADMIN_CSS = """
   color: var(--fs-muted);
   font-size: 0.76rem;
   line-height: 1.55;
+}
+
+/* ---------- 管理端：接入完成（轨道闭合） ---------- */
+.fs-complete {
+  position: relative;
+  margin: 0.3rem 0 1rem;
+  padding: 18px 20px 16px;
+  overflow: hidden;
+  border: 1px solid rgba(227, 179, 83, 0.24);
+  border-left: 2px solid var(--fs-gold);
+  border-radius: var(--fs-radius-card);
+  background: linear-gradient(
+    135deg,
+    rgba(227, 179, 83, 0.08) 0%,
+    rgba(11, 18, 32, 0.62) 100%
+  );
+}
+.fs-complete__edge {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(244, 214, 140, 0.85) 18%,
+    rgba(227, 179, 83, 0.55) 55%,
+    transparent 100%
+  );
+  opacity: 0.25;
+  transform-origin: left center;
+}
+.fs-complete__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+.fs-complete__seal {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+}
+.fs-complete__halo {
+  position: absolute;
+  inset: 3px;
+  border: 1px solid rgba(227, 179, 83, 0.55);
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+}
+.fs-complete__seal svg {
+  display: block;
+  width: 42px;
+  height: 42px;
+}
+.fs-complete__orbit {
+  fill: none;
+  stroke: var(--fs-gold);
+  stroke-width: 1.6;
+  stroke-dasharray: 104;
+  stroke-dashoffset: 0;
+}
+.fs-complete__ring2 {
+  fill: none;
+  stroke: rgba(244, 214, 140, 0.38);
+  stroke-width: 1;
+}
+.fs-complete__core { fill: var(--fs-gold-bright); }
+.fs-complete__heading {
+  flex: 1;
+  min-width: 0;
+}
+.fs-complete__eyebrow {
+  color: var(--fs-gold);
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+/* Streamlit 的 h3 规则特异性更高：复合选择器接管字号与盒模型 */
+[data-testid="stMarkdownContainer"] .fs-complete__title {
+  display: -webkit-box;
+  margin: 3px 0 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--fs-text);
+  font-family: var(--fs-font-sans);
+  font-size: 1.02rem;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.fs-complete__meta {
+  display: block;
+  margin-top: 4px;
+  color: var(--fs-muted);
+  font-size: 0.74rem;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.fs-complete__sep {
+  margin: 0 7px;
+  color: rgba(147, 160, 184, 0.6);
+}
+.fs-complete__source {
+  display: inline-block;
+  max-width: 100%;
+}
+.fs-complete__mono {
+  color: rgba(147, 160, 184, 0.92);
+  font-family: var(--fs-font-mono);
+  font-size: 0.7rem;
+  overflow-wrap: anywhere;
+}
+.fs-complete__tag {
+  flex: none;
+  margin-left: auto;
+  padding: 3px 10px;
+  border: 1px solid rgba(227, 179, 83, 0.38);
+  border-radius: var(--fs-radius-pill);
+  background: rgba(227, 179, 83, 0.08);
+  color: var(--fs-gold-bright);
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+.fs-complete__stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin: 16px 0 12px;
+}
+.fs-complete__stats .fs-stat {
+  padding: 10px 12px;
+  background: rgba(7, 12, 22, 0.35);
+}
+.fs-complete__stats .fs-stat__value { font-size: 1.15rem; }
+.fs-complete__fallback {
+  margin: 0 0 10px;
+  color: rgba(147, 160, 184, 0.9);
+  font-size: 0.74rem;
+  line-height: 1.55;
+}
+.fs-complete__impact {
+  padding-top: 12px;
+  border-top: 1px solid var(--fs-line);
+}
+.fs-complete__impact-label {
+  display: inline-block;
+  padding: 2px 9px;
+  border: 1px solid rgba(143, 183, 217, 0.32);
+  border-radius: var(--fs-radius-pill);
+  background: var(--fs-ice-soft);
+  color: var(--fs-ice);
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.fs-complete__impact p {
+  margin: 7px 0 0;
+  color: var(--fs-text-body);
+  font-size: 0.82rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.fs-complete__next {
+  margin: 10px 0 0;
+  color: var(--fs-muted);
+  font-size: 0.78rem;
+  line-height: 1.6;
+}
+.fs-complete__next b {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--fs-gold);
+  font-size: 0.6rem;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+.fs-complete--fresh { animation: fs-complete-settle 900ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.fs-complete--fresh .fs-complete__edge {
+  animation: fs-complete-edge 820ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.fs-complete--fresh .fs-complete__halo {
+  animation: fs-complete-halo 720ms cubic-bezier(0.22, 1, 0.36, 1) 80ms both;
+}
+.fs-complete--fresh .fs-complete__orbit {
+  animation: fs-complete-draw 680ms cubic-bezier(0.22, 1, 0.36, 1) 80ms both;
+}
+@keyframes fs-complete-draw {
+  from { stroke-dashoffset: 104; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes fs-complete-halo {
+  0% { opacity: 0.5; transform: scale(0.82); }
+  70% { opacity: 0.18; }
+  100% { opacity: 0; transform: scale(1.22); }
+}
+@keyframes fs-complete-edge {
+  0% { opacity: 0; transform: scaleX(0); }
+  45% { opacity: 0.85; }
+  100% { opacity: 0.25; transform: scaleX(1); }
+}
+@keyframes fs-complete-settle {
+  /* 只动光晕，不碰 border-color：左侧金色描边必须始终可见 */
+  0% { box-shadow: 0 0 0 0 rgba(227, 179, 83, 0); }
+  35% { box-shadow: 0 0 22px -6px rgba(227, 179, 83, 0.28); }
+  100% { box-shadow: 0 0 0 0 rgba(227, 179, 83, 0); }
+}
+.st-key-fs-ingest-complete [data-testid="stBaseButton-secondary"] {
+  min-height: 2.75rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid rgba(143, 183, 217, 0.5);
+  border-radius: var(--fs-radius-control);
+  background: rgba(143, 183, 217, 0.08);
+  color: var(--fs-text);
+  font-weight: 500;
+  transition:
+    border-color var(--fs-ease),
+    background-color var(--fs-ease),
+    color var(--fs-ease);
+}
+.st-key-fs-ingest-complete [data-testid="stBaseButton-secondary"] p {
+  color: inherit;
+  font-size: 0.875rem;
+}
+.st-key-fs-ingest-complete [data-testid="stBaseButton-secondary"]:hover {
+  border-color: rgba(143, 183, 217, 0.85);
+  background: rgba(143, 183, 217, 0.16);
+  color: var(--fs-text);
+}
+.st-key-fs-ingest-complete [data-testid="stExpander"] summary {
+  color: var(--fs-muted);
+  font-size: 0.74rem;
+}
+.st-key-fs-ingest-complete [data-testid="stExpander"] summary:hover {
+  color: var(--fs-ice);
+}
+@media (max-width: 640px) {
+  .fs-complete { padding: 14px; }
+  .fs-complete__head { flex-wrap: wrap; }
+  .fs-complete__seal { width: 36px; height: 36px; }
+  .fs-complete__seal svg { width: 36px; height: 36px; }
+  .fs-complete__tag {
+    width: 100%;
+    margin: 6px 0 0;
+    text-align: center;
+    white-space: normal;
+  }
+  .fs-complete__stats {
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fs-complete--fresh,
+  .fs-complete--fresh .fs-complete__edge,
+  .fs-complete--fresh .fs-complete__halo,
+  .fs-complete--fresh .fs-complete__orbit {
+    animation: none;
+  }
+  .fs-complete__halo { display: none; }
+  .fs-complete__orbit { stroke-dashoffset: 0; }
+  .fs-complete__edge { opacity: 0.25; transform: none; }
 }
 
 /* ---------- 管理端：危险与确认 ---------- */
@@ -738,7 +1111,7 @@ ADMIN_CSS = """
 @media (max-width: 900px) {
   .fs-impact { flex-direction: column; gap: 7px; }
   .fs-impact__label { align-self: flex-start; }
-  .fs-page-head__title { font-size: 1.28rem; }
+  .fs-page-head .fs-page-head__title { font-size: 1.28rem; }
   .fs-table-card__head { align-items: flex-start; flex-direction: column; gap: 3px; }
   [class*="st-key-fs-panel-"] { padding: 0.85rem 0.8rem; }
 }
@@ -763,6 +1136,7 @@ _ACTION: dict[str, tuple[str, str]] = {
     "QUERY": ("提问", "ice"),
     "ANSWER": ("回答", "ok"),
     "REFUSAL": ("拒答", "muted"),
+    "FILE_UPLOAD": ("文件上传", "ice"),
     "DOC_UPLOAD": ("文档接入", "ice"),
     "DOC_DELETE": ("文档删除", "danger"),
     "DOC_READ": ("文档查看", "muted"),
@@ -905,6 +1279,161 @@ def render_success(*, title: str, body: str, tag: str = "已完成") -> None:
         "</div>"
         f'<p class="fs-success__body">{esc(body)}</p>'
         "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _format_duration(seconds: float | None) -> str | None:
+    """页面等待耗时：<1 分钟按秒、<1 小时按分秒、再长按时分。"""
+    if seconds is None or seconds < 0:
+        return None
+    total = int(seconds)
+    if total < 60:
+        return f"{total} 秒"
+    minutes, sec = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {sec} 秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时 {minutes} 分"
+
+
+def render_ingest_complete(
+    *,
+    title: str,
+    corpus_id: str,
+    source_uri: str,
+    version: int,
+    format: str = "",
+    chunk_count: int | None = None,
+    page_count: int | None = None,
+    elapsed_seconds: float | None = None,
+    deduplicated: bool = False,
+    fresh: bool = False,
+) -> None:
+    """接入完成卡：轨道闭合印章 + 指标摘要 + 下一步。
+
+    ``fresh`` 仅由完成瞬间的 session 标记置真，用于一次性的环线动效与
+    越屏 toast；后续 rerun 渲染静态版本，避免动画反复播放。
+    """
+    fmt = format.strip().upper()
+    segments = [
+        f'语料库 <span class="fs-complete__mono">{esc(corpus_id)}</span>'
+    ]
+    if fmt:
+        segments.append(esc(fmt))
+    segments.append(
+        '<span class="fs-complete__source">来源 '
+        f'<span class="fs-complete__mono">{esc(source_uri)}</span></span>'
+    )
+    if deduplicated:
+        segments.append(esc("重复提交已复用"))
+    meta_html = '<span class="fs-complete__sep" aria-hidden="true">·</span>'.join(
+        segments
+    )
+
+    stats: list[str] = []
+    if chunk_count is None:
+        stats.append(
+            '<div class="fs-stat">'
+            '<div class="fs-stat__label">切片块数</div>'
+            '<div class="fs-stat__value fs-stat__value--muted">—</div>'
+            '<div class="fs-stat__hint">明细未返回</div>'
+            "</div>"
+        )
+    else:
+        chunk_tone = " fs-stat__value--danger" if chunk_count == 0 else ""
+        chunk_hint = (
+            "未写入有效切片，建议复核文档"
+            if chunk_count == 0
+            else "已写入检索索引"
+        )
+        stats.append(
+            '<div class="fs-stat">'
+            '<div class="fs-stat__label">切片块数</div>'
+            f'<div class="fs-stat__value{chunk_tone}">{chunk_count:,}</div>'
+            f'<div class="fs-stat__hint">{esc(chunk_hint)}</div>'
+            "</div>"
+        )
+    if page_count is not None and fmt == "PDF":
+        stats.append(
+            '<div class="fs-stat">'
+            '<div class="fs-stat__label">PDF 页数</div>'
+            f'<div class="fs-stat__value fs-stat__value--ice">{page_count:,}</div>'
+            '<div class="fs-stat__hint">原文页数</div>'
+            "</div>"
+        )
+    duration = _format_duration(elapsed_seconds)
+    if duration is not None:
+        stats.append(
+            '<div class="fs-stat">'
+            '<div class="fs-stat__label">页面等待</div>'
+            f'<div class="fs-stat__value fs-stat__value--ice">{esc(duration)}</div>'
+            '<div class="fs-stat__hint">提交 → 检测到完成</div>'
+            "</div>"
+        )
+    fallback = (
+        '<p class="fs-complete__fallback">接入已完成；块数明细未返回，'
+        "可在「语料管理」查看该文档。</p>"
+        if chunk_count is None
+        else ""
+    )
+    if chunk_count == 0:
+        impact = (
+            "本次未写入有效切片，问答端暂时无法检索该文档；"
+            "建议复核文档内容或解析结果。"
+        )
+        next_text = (
+            "请先在「语料管理」复核该文档，确认切片生成后再前往「索引状态」；"
+            "必要时删除后重新接入。"
+        )
+    elif version > 1:
+        impact = f"已更新为 v{version}，问答端将引用本次更新后的内容。"
+        next_text = (
+            "本次已增量写入索引，无需重建即可被检索；"
+            "需要全量重算时再前往「索引状态」。"
+        )
+    else:
+        impact = (
+            "问答端现在可以检索并引用该文档；"
+            "引用会出现在下一次提问的依据中。"
+        )
+        next_text = (
+            "本次已增量写入索引，无需重建即可被检索；"
+            "需要全量重算时再前往「索引状态」。"
+        )
+    seal = (
+        '<span class="fs-complete__seal" aria-hidden="true">'
+        '<span class="fs-complete__halo"></span>'
+        '<svg viewBox="0 0 42 42" focusable="false" aria-hidden="true">'
+        '<circle class="fs-complete__orbit" cx="21" cy="21" r="16.5"></circle>'
+        '<circle class="fs-complete__ring2" cx="21" cy="21" r="10.5"></circle>'
+        '<circle class="fs-complete__core" cx="21" cy="21" r="2.6"></circle>'
+        "</svg></span>"
+    )
+    fresh_class = " fs-complete--fresh" if fresh else ""
+    st.markdown(
+        f'<section class="fs-complete{fresh_class}" role="status" '
+        'aria-live="polite" aria-atomic="true">'
+        '<span class="fs-complete__edge" aria-hidden="true"></span>'
+        '<div class="fs-complete__head">'
+        f"{seal}"
+        '<div class="fs-complete__heading">'
+        '<div class="fs-complete__eyebrow">INGEST COMPLETE · 接入完成</div>'
+        f'<h3 class="fs-complete__title" title="{esc(title)}">'
+        f"《{esc(title)}》已进入检索索引</h3>"
+        f'<div class="fs-complete__meta">{meta_html}</div>'
+        "</div>"
+        f'<span class="fs-complete__tag">已索引 · v{version}</span>'
+        "</div>"
+        f'<div class="fs-complete__stats">{"".join(stats)}</div>'
+        f"{fallback}"
+        '<div class="fs-complete__impact" role="note">'
+        '<span class="fs-complete__impact-label">对问答端的影响</span>'
+        f"<p>{esc(impact)}</p>"
+        "</div>"
+        '<p class="fs-complete__next"><b>下一步</b>'
+        f"{esc(next_text)}</p>"
+        "</section>",
         unsafe_allow_html=True,
     )
 

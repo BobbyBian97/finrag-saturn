@@ -10,18 +10,20 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html
-from pathlib import Path
+import time
 from typing import Any
 
 import streamlit as st
 
-from finrag_saturn.config import Settings
+from finrag_saturn.config import Settings, load_app_settings
+from finrag_saturn.core.ingest.formats import UPLOAD_FORMATS
 from finrag_saturn.ui import browser_state, theme
 from finrag_saturn.ui.api_client import api_error_message, api_request
 from finrag_saturn.ui.components import admin_ui, brand
 
-_SUPPORTED = ["pdf", "docx", "html", "htm", "xlsx", "csv", "txt", "md"]
+_SUPPORTED = sorted(UPLOAD_FORMATS)
 _DATA_LEVELS = ("internal", "public", "sensitive")
 _MANAGED_ROLES = ("sysadmin", "secadmin", "auditor")
 _ADMIN_COOKIE = "finrag_admin_token"
@@ -30,6 +32,7 @@ _ACTION_OPTIONS = [
     "QUERY",
     "ANSWER",
     "REFUSAL",
+    "FILE_UPLOAD",
     "DOC_UPLOAD",
     "DOC_DELETE",
     "DOC_READ",
@@ -110,6 +113,8 @@ def _init_state() -> None:
     st.session_state.setdefault("admin_expires", None)
     st.session_state.setdefault("admin_must_change", False)
     st.session_state.setdefault("admin_ingest_result", None)
+    st.session_state.setdefault("admin_ingest_job", None)
+    st.session_state.setdefault("admin_ingest_failure", None)
     st.session_state.setdefault("admin_rebuild_result", None)
     st.session_state.setdefault("admin_doc_status", None)
     st.session_state.setdefault("admin_audit_result", None)
@@ -230,6 +235,14 @@ def _count(value: Any) -> int:
         return int(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+_MD_SPECIAL = frozenset("\\`*_{}[]<>#+-.!|")
+
+
+def _md_text(value: str) -> str:
+    """转义 Markdown 特殊字符：toast 等按 Markdown 渲染的短文本。"""
+    return "".join(f"\\{ch}" if ch in _MD_SPECIAL else ch for ch in value)
 
 
 def _aggregate_stats(stats: list[dict[str, Any]] | None) -> dict[str, Any] | None:
@@ -752,51 +765,507 @@ def _render_sidebar(settings: Settings, role: str, token: str) -> None:
 # ---------------------------------------------------------------------------
 # 文档接入（供给）
 # ---------------------------------------------------------------------------
+def _ingest_job_active() -> bool:
+    """session_state 中的在飞接入任务标志：用于禁用提交按钮直到终态。"""
+    return isinstance(st.session_state.get("admin_ingest_job"), dict)
+
+
+def _start_ingest_job(payload: dict[str, Any], *, form_nonce: int) -> None:
+    """记录异步接入任务并清空上一轮结果，随后由页面轮询终态。"""
+    st.session_state.admin_ingest_result = None
+    st.session_state.admin_ingest_failure = None
+    st.session_state.admin_ingest_dup = None
+    st.session_state["admin_ingest_completed_meta"] = None
+    st.session_state["admin_ingest_job"] = {
+        "id": str(payload.get("id") or ""),
+        "title": str(payload.get("title") or "未命名文档"),
+        "corpus_id": str(payload.get("corpus_id") or "—"),
+        "source_uri": str(payload.get("source_uri") or "—"),
+        "parse_status": str(payload.get("parse_status") or "pending"),
+        "deduplicated": bool(payload.get("deduplicated")),
+        "started_at": time.monotonic(),
+        "poll_failures": 0,
+    }
+    st.session_state.admin_ingest_form_nonce = form_nonce + 1
+    _clear_health_cache()
+
+
+def _find_duplicate_upload(
+    settings: Settings,
+    user: str,
+    *,
+    corpus_id: str,
+    uploaded: Any,
+) -> dict[str, Any] | None:
+    """检测同语料库内的同名文件：内容未变化（sha256 一致）或已更新。
+
+    前置检查失败（网络/权限异常）时返回 None，不阻塞正常接入。
+    """
+    filename = str(getattr(uploaded, "name", "") or "")
+    if not filename:
+        return None
+    digest = hashlib.sha256(uploaded.getvalue()).hexdigest()
+    status, payload = _api(
+        settings,
+        "GET",
+        "/api/v1/documents",
+        user=user,
+        params={"corpus_id": corpus_id},
+    )
+    if status != 200 or not isinstance(payload, list):
+        return None
+    same_name = [
+        doc
+        for doc in payload
+        if isinstance(doc, dict)
+        and str(doc.get("corpus_id") or "") == corpus_id
+        and str(doc.get("original_name") or "").casefold() == filename.casefold()
+    ]
+    if not same_name:
+        return None
+    same_name.sort(
+        key=lambda doc: (
+            str(doc.get("parse_status") or "") == "indexed",
+            _count(doc.get("version")),
+            str(doc.get("created_at") or ""),
+        ),
+        reverse=True,
+    )
+    indexed = [
+        doc for doc in same_name if doc.get("parse_status") == "indexed"
+    ]
+    unchanged = next(
+        (doc for doc in indexed if doc.get("sha256") == digest), None
+    )
+    if unchanged is None and not indexed:
+        # 同名文档尚未成功索引：同内容按「重试」直接提交，不打扰用户。
+        if any(doc.get("sha256") == digest for doc in same_name):
+            return None
+    doc = unchanged or same_name[0]
+    return {
+        "kind": "unchanged" if unchanged is not None else "updated",
+        "filename": filename,
+        "corpus_id": corpus_id,
+        "sha256": digest,
+        "count": len(same_name),
+        "doc": {
+            "id": str(doc.get("id") or ""),
+            "title": str(doc.get("title") or "未命名文档"),
+            "version": _count(doc.get("version")) or 1,
+            "parse_status": str(doc.get("parse_status") or ""),
+        },
+    }
+
+
+def _submit_upload_ingest(
+    settings: Settings,
+    user: str,
+    uploaded: Any,
+    *,
+    corpus_id: str,
+    title: str,
+    data_level: str,
+    form_nonce: int,
+) -> tuple[bool, str]:
+    """上传文件并提交异步接入；成功时启动任务轮询并返回 (True, "")。"""
+    size = getattr(uploaded, "size", None)
+    if size is None:
+        size = len(uploaded.getvalue())
+    if size > settings.max_upload_bytes:
+        return (
+            False,
+            "文件超过大小上限："
+            f"{size:,} / {settings.max_upload_bytes:,} 字节。",
+        )
+    status, payload = _api(
+        settings,
+        "POST",
+        "/api/v1/files",
+        user=user,
+        files={
+            "file": (
+                uploaded.name,
+                uploaded.getvalue(),
+                uploaded.type or "application/octet-stream",
+            )
+        },
+    )
+    if status != 200 or not isinstance(payload, dict):
+        return False, f"上传失败：{api_error_message(payload)}"
+    file_id = str(payload.get("file_id") or "")
+    doc_status, doc_payload = _api(
+        settings,
+        "POST",
+        "/api/v1/documents/async",
+        user=user,
+        json={
+            "file_id": file_id,
+            "corpus_id": corpus_id,
+            "title": title or None,
+            "data_level": data_level,
+        },
+    )
+    if doc_status == 202 and isinstance(doc_payload, dict):
+        _start_ingest_job(doc_payload, form_nonce=form_nonce)
+        return True, ""
+    return (
+        False,
+        f"文件已保存(file_id={file_id})，提交接入失败："
+        f"{api_error_message(doc_payload)}",
+    )
+
+
+def _render_ingest_failure() -> None:
+    failure = st.session_state.get("admin_ingest_failure")
+    if not isinstance(failure, dict):
+        return
+    error_type = str(failure.get("error_type") or "Unknown")
+    error = str(failure.get("error") or "未提供失败原因")
+    preserved = bool(failure.get("preserved_previous"))
+    if preserved:
+        title = "本次重提失败，已保留上一成功版本"
+        body = f"失败类型：{error_type}；原因：{error}"
+        hints = (
+            f"文档：{failure.get('title') or '未命名文档'}"
+            f" · 语料库 {failure.get('corpus_id') or '—'}",
+            "旧版本与其切片未被删除，问答端仍可检索上一成功版本；"
+            "修正来源或文件后可重新提交，系统不会自动重试。",
+        )
+    else:
+        title = "接入失败"
+        body = f"失败类型：{error_type}；原因：{error}"
+        hints = (
+            f"文档：{failure.get('title') or '未命名文档'}"
+            f" · 语料库 {failure.get('corpus_id') or '—'}",
+            "修正来源或文件后可重新提交；重新提交会复用文档 ID 并递增版本，"
+            "系统不会自动重试。",
+        )
+    admin_ui.render_warn_card(title, body, hints)
+    if st.button(
+        "关闭失败提示",
+        type="tertiary",
+        width="stretch",
+        key="fs-ingest-failure-dismiss",
+    ):
+        st.session_state.admin_ingest_failure = None
+        st.rerun()
+
+
+@st.fragment(run_every="2s")
+def _poll_ingest_job(settings: Settings, user: str) -> None:
+    """每 2 秒轮询状态；连续失败或手动停止时只停 UI 轮询，后台任务继续。"""
+    job = st.session_state.get("admin_ingest_job")
+    if not isinstance(job, dict):
+        return
+    document_id = str(job.get("id") or "")
+    if not document_id:
+        st.session_state.admin_ingest_job = None
+        return
+    if "started_at" not in job:
+        # 兼容旧会话：从首次轮询开始计耗时。
+        job["started_at"] = time.monotonic()
+        job["poll_failures"] = 0
+        st.session_state["admin_ingest_job"] = job
+
+    status, payload = _api(
+        settings,
+        "GET",
+        f"/api/v1/documents/{document_id}/status",
+        user=user,
+    )
+    if status == 404:
+        st.session_state.admin_ingest_job = None
+        st.session_state.admin_ingest_failure = {
+            "title": job.get("title"),
+            "corpus_id": job.get("corpus_id"),
+            "error_type": "NotFoundError",
+            "error": "文档已不存在（可能已在「语料管理」中删除）。",
+        }
+        st.rerun(scope="app")
+        return
+    if status != 200 or not isinstance(payload, dict):
+        # 网络或服务异常：有限重试；连续 5 次失败停止轮询并恢复提交按钮。
+        failures = _count(job.get("poll_failures")) + 1
+        job["poll_failures"] = failures
+        st.session_state["admin_ingest_job"] = job
+        if failures >= 5:
+            st.session_state.admin_ingest_job = None
+            st.session_state.admin_ingest_failure = {
+                "title": job.get("title"),
+                "corpus_id": job.get("corpus_id"),
+                "error_type": "StatusPollingError",
+                "error": (
+                    f"连续 {failures} 次状态查询失败（HTTP {status}）："
+                    f"{api_error_message(payload)}；已停止页面轮询，"
+                    "后台任务可能仍在执行。"
+                ),
+            }
+            _clear_health_cache()
+            st.rerun(scope="app")
+            return
+        admin_ui.render_warn_card(
+            "正在接入 · 状态暂时不可读",
+            f"第 {failures}/5 次查询失败，HTTP {status}：{api_error_message(payload)}",
+            ("连续 5 次失败将停止轮询并恢复提交按钮；不会自动重新提交。",),
+        )
+        return
+
+    job["poll_failures"] = 0
+    state = str(payload.get("parse_status") or "pending")
+    if state == "indexed" and payload.get("error"):
+        # 重提在解析阶段失败：旧成功版本仍在（status 回到 indexed），本次错误可查。
+        st.session_state.admin_ingest_job = None
+        st.session_state.admin_ingest_failure = {
+            **payload,
+            "preserved_previous": True,
+        }
+        _clear_health_cache()
+        st.rerun(scope="app")
+        return
+    if state == "indexed":
+        started_at = job.get("started_at")
+        elapsed = (
+            max(0.0, time.monotonic() - float(started_at))
+            if isinstance(started_at, (int, float))
+            else None
+        )
+        st.session_state.admin_ingest_job = None
+        st.session_state.admin_ingest_result = payload
+        st.session_state["admin_ingest_completed_meta"] = {
+            "fresh": True,
+            "elapsed_seconds": elapsed,
+            "deduplicated": bool(job.get("deduplicated")),
+        }
+        _clear_health_cache()
+        st.rerun(scope="app")
+        return
+    if state == "failed":
+        st.session_state.admin_ingest_job = None
+        st.session_state.admin_ingest_failure = payload
+        _clear_health_cache()
+        st.rerun(scope="app")
+        return
+
+    job["parse_status"] = state
+    job["title"] = str(payload.get("title") or job.get("title") or "未命名文档")
+    st.session_state["admin_ingest_job"] = job
+    status_label, _ = admin_ui.parse_status_label(state)
+    dedupe_note = (
+        "服务端识别为重复提交，复用同一文档、不会重复解析。"
+        if job.get("deduplicated")
+        else ""
+    )
+    admin_ui.render_success(
+        title=f"已提交：{job['title']}",
+        tag=f"状态 · {status_label}",
+        body=(
+            f"语料库 {job.get('corpus_id')} · 来源 {job.get('source_uri')}。"
+            "后台单 worker 正在接入（pending → parsing → indexing），"
+            f"页面每 2 秒自动刷新。{dedupe_note}"
+        ),
+    )
+    admin_ui.render_flow(
+        (
+            ("pending 待处理", "文档已登记，等待后台 worker 接取。"),
+            ("parsing → indexing", "解析抽取文本后切片，并写入检索索引。"),
+            ("indexed / failed", "完成后展示结果；失败会显示错误类型与原因。"),
+        )
+    )
+    started_at = float(job.get("started_at") or time.monotonic())
+    if time.monotonic() - started_at > 600:
+        st.caption(
+            "耗时较长，可继续等待或稍后查看；后台任务不受页面轮询影响。"
+        )
+    with st.container(key="fs-stop-wait"):
+        col_note, col_action = st.columns(
+            [2.45, 1], gap="small", vertical_alignment="center"
+        )
+        with col_note:
+            st.markdown(
+                '<div class="fs-stop-wait__note" role="note">'
+                '<span class="fs-stop-wait__dot" aria-hidden="true"></span>'
+                "<p><b>仅停止本页轮询</b>：后台接入任务会继续执行，"
+                "可稍后在「语料管理」查看该文档状态与结果。</p>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+        with col_action:
+            if st.button(
+                "停止等待",
+                icon=":material/visibility_off:",
+                type="secondary",
+                width="stretch",
+                key="fs-ingest-stop-wait",
+                help="仅停止页面每 2 秒的状态刷新；后台接入任务继续执行。",
+            ):
+                st.session_state.admin_ingest_job = None
+                _set_flash(
+                    "已停止等待",
+                    "页面不再自动轮询状态；后台接入任务仍会继续执行，"
+                    "可稍后在「语料管理」查看文档状态与结果。",
+                    tag="后台继续",
+                )
+                st.rerun(scope="app")
+
+
 def _render_ingest_result() -> None:
     result = st.session_state.get("admin_ingest_result")
     if not isinstance(result, dict):
         return
     title = str(result.get("title") or "未命名文档")
-    corpus_id = str(result.get("corpus_id") or "—")
-    source_uri = str(result.get("source_uri") or "—")
-    status_label, _ = admin_ui.parse_status_label(result.get("parse_status"))
-    admin_ui.render_success(
-        title=f"已接入：{title}",
-        tag=f"状态 · {status_label}",
-        body=(
-            f"语料库 {corpus_id} · 来源 {source_uri}。"
-            "接入完成不等于问答端立即可见，请继续完成索引。"
-        ),
+    version = _count(result.get("version")) or 1
+    meta = st.session_state.get("admin_ingest_completed_meta")
+    meta = meta if isinstance(meta, dict) else {}
+    fresh = bool(meta.get("fresh"))
+    chunk_raw = result.get("chunk_count")
+    page_raw = result.get("page_count")
+    chunk_count = _count(chunk_raw) if chunk_raw is not None else None
+    page_count = _count(page_raw) if page_raw is not None else None
+    elapsed = meta.get("elapsed_seconds")
+    admin_ui.render_ingest_complete(
+        title=title,
+        corpus_id=str(result.get("corpus_id") or "—"),
+        source_uri=str(result.get("source_uri") or "—"),
+        version=version,
+        format=str(result.get("format") or ""),
+        chunk_count=chunk_count,
+        page_count=page_count,
+        elapsed_seconds=elapsed if isinstance(elapsed, (int, float)) else None,
+        deduplicated=bool(meta.get("deduplicated")),
+        fresh=fresh,
     )
-    admin_ui.render_flow(
-        (
-            ("接入完成", "文档已登记，解析状态已更新。"),
-            ("下一步：重建索引", "到「索引状态」重建语料库索引，让切片进入检索层。"),
-            ("问答端可引用", "索引完成后，问答端才能稳定检索并引用该文档。"),
+    if fresh:
+        # 完成瞬间只播一次动效与 toast；后续 rerun 切换为静态卡。
+        meta["fresh"] = False
+        st.session_state["admin_ingest_completed_meta"] = meta
+        short_title = title if len(title) <= 16 else f"{title[:16]}…"
+        safe_title = _md_text(short_title)
+        if chunk_count == 0:
+            st.toast(
+                f"《{safe_title}》已索引，但未生成切片，请复核文档",
+                icon=":material/warning:",
+                duration="short",
+            )
+        else:
+            st.toast(
+                f"《{safe_title}》已索引，问答端可引用",
+                icon=":material/check_circle:",
+                duration="short",
+            )
+    with st.container(key="fs-ingest-complete"):
+        col_goto, col_close = st.columns(2)
+        with col_goto:
+            if st.button(
+                "前往索引状态",
+                icon=":material/east:",
+                type="secondary",
+                width="stretch",
+                key="fs-ingest-goto-index",
+            ):
+                _set_page("index")
+                st.rerun()
+        with col_close:
+            if st.button(
+                "关闭提示",
+                type="tertiary",
+                width="stretch",
+                key="fs-ingest-dismiss",
+            ):
+                st.session_state.admin_ingest_result = None
+                st.session_state["admin_ingest_completed_meta"] = None
+                st.rerun()
+        with st.expander("查看接入响应（JSON）"):
+            st.json(result)
+
+
+def _render_duplicate_upload_prompt(
+    settings: Settings,
+    user: str,
+    uploaded: Any,
+    duplicate: dict[str, Any],
+    *,
+    corpus_id: str,
+    title: str,
+    data_level: str,
+    form_nonce: int,
+) -> None:
+    """同名重复上传的确认提示：文件无变化 / 文件已更新。"""
+    doc = duplicate.get("doc") if isinstance(duplicate.get("doc"), dict) else {}
+    doc_title = str(doc.get("title") or "未命名文档")
+    version = _count(doc.get("version")) or 1
+    status_label, _ = admin_ui.parse_status_label(doc.get("parse_status"))
+    filename = str(duplicate.get("filename") or getattr(uploaded, "name", ""))
+    kind = str(duplicate.get("kind") or "updated")
+    count = _count(duplicate.get("count")) or 1
+
+    if kind == "unchanged":
+        admin_ui.render_warn_card(
+            "检测到重复上传 · 文件无变化",
+            f"《{filename}》与已接入文档《{doc_title}》"
+            f"（v{version}，{status_label}）的 SHA-256 一致，内容没有变化。",
+            (
+                "直接重新接入只会让同一文档版本 +1，不会新增内容。",
+                "如解析器或切片策略升级、确需重跑，再选择「仍然重新接入」。",
+            ),
         )
-    )
-    col_goto, col_close = st.columns(2)
-    with col_goto:
+        confirm_label = "仍然重新接入"
+        cancel_label = "取消，不重复接入"
+        cancel_title = "已取消重复接入"
+        cancel_body = (
+            f"《{filename}》内容未变化，未提交新任务；现有文档保持不变。"
+        )
+    else:
+        items = [
+            "当前按文件内容标识上传来源：直接接入会新建一个独立文档，"
+            "旧文档及其问答引用仍保留。",
+            "如需替换旧文档：先在「语料管理」删除旧文档，再重新上传。",
+        ]
+        if count > 1:
+            items.insert(0, f"语料库内现有 {count} 个同名文档。")
+        admin_ui.render_warn_card(
+            "检测到重复上传 · 文件已更新",
+            f"同名文件已接入为《{doc_title}》（v{version}，{status_label}），"
+            "但本次文件内容与现有版本不同。",
+            tuple(items),
+        )
+        confirm_label = "作为新文档接入"
+        cancel_label = "取消，保留现有文档"
+        cancel_title = "已取消本次接入"
+        cancel_body = (
+            f"未提交《{filename}》；现有文档《{doc_title}》保持不变。"
+        )
+
+    col_confirm, col_cancel = st.columns(2)
+    with col_confirm:
         if st.button(
-            "前往索引状态",
-            icon=":material/east:",
+            confirm_label,
             type="secondary",
             width="stretch",
-            key="fs-ingest-goto-index",
+            key="fs-ingest-dup-confirm",
         ):
-            _set_page("index")
-            st.rerun()
-    with col_close:
+            ok, message = _submit_upload_ingest(
+                settings,
+                user,
+                uploaded,
+                corpus_id=corpus_id,
+                title=title,
+                data_level=data_level,
+                form_nonce=form_nonce,
+            )
+            if ok:
+                st.rerun()
+            else:
+                st.error(message)
+    with col_cancel:
         if st.button(
-            "关闭提示",
+            cancel_label,
             type="tertiary",
             width="stretch",
-            key="fs-ingest-dismiss",
+            key="fs-ingest-dup-cancel",
         ):
-            st.session_state.admin_ingest_result = None
+            st.session_state.admin_ingest_dup = None
+            _set_flash(cancel_title, cancel_body, tag="未提交")
             st.rerun()
-    with st.expander("查看接入响应"):
-        st.json(result)
 
 
 def _ingest_page(settings: Settings, user: str) -> None:
@@ -806,10 +1275,13 @@ def _ingest_page(settings: Settings, user: str) -> None:
         "让知识进入系统：登记来源、归属语料并标注数据分级。",
     )
     admin_ui.render_impact(
-        "文档接入只完成登记与解析；重建索引后，问答端才能稳定检索并引用该文档。"
-        "尚未进入索引的内容不会出现在回答依据中。"
+        "提交后在 API 后台单 worker 解析与索引；页面每 2 秒轮询状态，"
+        "失败会展示错误类型与原因。尚未完成索引的内容不会出现在回答依据中。"
     )
     _render_ingest_result()
+    _render_ingest_failure()
+    if _ingest_job_active():
+        _poll_ingest_job(settings, user)
 
     with st.container(key="fs-panel-ingest"):
         nonce = st.session_state.setdefault("admin_ingest_form_nonce", 0)
@@ -831,7 +1303,11 @@ def _ingest_page(settings: Settings, user: str) -> None:
             )
             st.markdown(
                 '<p class="fs-form-hint">上传文件优先于服务器路径；'
-                "路径方式要求 API 服务进程可读。接入后请重建索引，问答端才会引用。</p>",
+                "路径方式要求 API 服务进程可读。重复上传同名文件会先校验并提示："
+                "内容未变化可取消重复接入；内容已变化会说明将新建独立文档"
+                "（旧文档保留），替换需先在「语料管理」删除旧文档。"
+                "提交后立即返回，解析与索引在后台执行；接入期间按钮显示"
+                "「后台接入中…」并禁用，完成或失败后自动恢复；服务端按来源去重。</p>",
                 unsafe_allow_html=True,
             )
 
@@ -871,43 +1347,107 @@ def _ingest_page(settings: Settings, user: str) -> None:
                 unsafe_allow_html=True,
             )
 
+            busy = _ingest_job_active()
+            ingest_job = st.session_state.get("admin_ingest_job")
+            submit_label = "后台接入中…" if busy else "接入文档"
             submitted = st.form_submit_button(
-                "接入文档", type="primary", width="stretch"
+                submit_label, type="primary", width="stretch", disabled=busy
             )
+            if busy:
+                job_title = ""
+                if isinstance(ingest_job, dict):
+                    job_title = str(ingest_job.get("title") or "")
+                title_note = f"「{html.escape(job_title)}」" if job_title else ""
+                st.markdown(
+                    '<p class="fs-form-hint fs-form-hint--busy">'
+                    f"文档{title_note}已提交，后台正在解析与索引；"
+                    "完成（成功或失败）后按钮自动恢复，请勿重复提交。</p>",
+                    unsafe_allow_html=True,
+                )
 
-        if submitted:
+        if submitted and busy:
+            st.warning("已有文档正在后台接入中，请等待完成或失败后再提交。")
+        elif submitted:
             source = server_path.strip()
-            file_format = None
             if uploaded is not None:
-                upload_dir = Path(settings.data_dir) / "uploads"
-                upload_dir.mkdir(parents=True, exist_ok=True)
-                target = upload_dir / uploaded.name
-                target.write_bytes(uploaded.getbuffer())
-                source = str(target)
-                file_format = Path(uploaded.name).suffix.lstrip(".").lower()
-            if not source:
-                st.warning("请上传文件或填写服务器路径")
-            else:
+                size = getattr(uploaded, "size", None)
+                if size is None:
+                    size = len(uploaded.getvalue())
+                if size > settings.max_upload_bytes:
+                    st.error(
+                        "文件超过大小上限："
+                        f"{size:,} / {settings.max_upload_bytes:,} 字节。"
+                    )
+                else:
+                    duplicate = _find_duplicate_upload(
+                        settings,
+                        user,
+                        corpus_id=corpus_id,
+                        uploaded=uploaded,
+                    )
+                    if duplicate is not None:
+                        st.session_state["admin_ingest_dup"] = {
+                            **duplicate,
+                            "title": title,
+                            "data_level": data_level,
+                        }
+                        st.rerun()
+                    ok, message = _submit_upload_ingest(
+                        settings,
+                        user,
+                        uploaded,
+                        corpus_id=corpus_id,
+                        title=title,
+                        data_level=data_level,
+                        form_nonce=nonce,
+                    )
+                    if ok:
+                        st.rerun()
+                    else:
+                        st.error(message)
+            elif source:
                 status, payload = _api(
                     settings,
                     "POST",
-                    "/api/v1/documents",
+                    "/api/v1/documents/async",
                     user=user,
                     json={
                         "source_uri": source,
                         "corpus_id": corpus_id,
                         "title": title or None,
-                        "format": file_format,
+                        "format": None,
                         "data_level": data_level,
                     },
                 )
-                if status == 200:
-                    st.session_state.admin_ingest_result = payload
-                    st.session_state.admin_ingest_form_nonce = nonce + 1
-                    _clear_health_cache()
+                if status == 202 and isinstance(payload, dict):
+                    _start_ingest_job(payload, form_nonce=nonce)
                     st.rerun()
                 else:
-                    st.error(f"接入失败：{api_error_message(payload)}")
+                    st.error(f"提交接入失败：{api_error_message(payload)}")
+            else:
+                st.warning("请上传文件或填写服务器路径")
+
+    duplicate = st.session_state.get("admin_ingest_dup")
+    if isinstance(duplicate, dict):
+        if (
+            uploaded is None
+            or str(getattr(uploaded, "name", ""))
+            != str(duplicate.get("filename") or "")
+            or corpus_id != str(duplicate.get("corpus_id") or "")
+            or _ingest_job_active()
+        ):
+            st.session_state.admin_ingest_dup = None
+        else:
+            _render_duplicate_upload_prompt(
+                settings,
+                user,
+                uploaded,
+                duplicate,
+                corpus_id=corpus_id,
+                title=title,
+                data_level=data_level,
+                form_nonce=nonce,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1043,6 +1583,8 @@ def _documents_page(settings: Settings, user: str) -> None:
             1 for doc in documents if str(doc.get("corpus_id")) == corpus_id
         )
         participates = selected_doc.get("parse_status") == "indexed"
+        # 非终态（pending/parsing/indexing）服务端会拒绝删除（409），前端同步禁用。
+        delete_blocked = selected_doc.get("parse_status") not in {"indexed", "failed"}
         with st.popover(
             "删除文档",
             icon=":material/delete:",
@@ -1067,11 +1609,13 @@ def _documents_page(settings: Settings, user: str) -> None:
                 "我确认删除该文档及其索引",
                 key=f"fs-delete-check-{selected_id}",
             )
+            if delete_blocked:
+                st.caption("接入进行中，完成或失败后才能删除")
             if st.button(
                 "确认删除",
                 key="fs-delete-confirm-button",
                 width="stretch",
-                disabled=not confirmed,
+                disabled=not confirmed or delete_blocked,
             ):
                 status_code, result = _api(
                     settings,
@@ -1959,7 +2503,7 @@ def main() -> None:
     )
     theme.inject_theme()
     admin_ui.inject_admin_css()
-    settings = Settings.from_env()
+    settings = load_app_settings()
     _init_state()
     _flush_admin_cookie_op()
     if not _require_login(settings):
