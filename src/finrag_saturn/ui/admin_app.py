@@ -324,6 +324,52 @@ def _handle_logout(settings: Settings) -> None:
     st.rerun()
 
 
+def _submit_login(settings: Settings) -> None:
+    """登录表单回调：先于 rerun 写入会话，成功时不再重绘登录页。
+
+    登录若写在表单渲染之后，提交触发的 rerun 会先下发一份新的登录卡片，
+    随后 ``st.rerun()`` 中止本轮；被中止的一轮不会被前端清理，旧卡片
+    重建后即出现双登录表单。
+    """
+    nonce = int(st.session_state.get("_gate_form_nonce") or 0)
+    name = str(st.session_state.get(f"fs-login-username-{nonce}") or "").strip()
+    password = str(st.session_state.get(f"fs-login-password-{nonce}") or "")
+    if not name or not password:
+        st.session_state["admin_gate_error"] = "请输入用户名和密码。"
+        return
+    status, payload = api_request(
+        settings,
+        "POST",
+        "/api/v1/auth/login",
+        json={"username": name, "password": password},
+    )
+    if status == 200 and isinstance(payload, dict) and payload.get("token"):
+        identity = payload.get("user")
+        st.session_state.admin_token = str(payload["token"])
+        st.session_state.admin_identity = (
+            identity if isinstance(identity, dict) else {}
+        )
+        st.session_state.admin_expires = payload.get("expires_at")
+        st.session_state.admin_must_change = bool(
+            payload.get("must_change_password")
+            or (
+                isinstance(identity, dict)
+                and identity.get("must_change_password")
+            )
+        )
+        st.session_state.pop("admin_gate_error", None)
+        if st.session_state.admin_must_change:
+            st.session_state["_admin_cookie_discarded"] = True
+            _queue_admin_cookie_op("clear")
+        else:
+            st.session_state.pop("_admin_cookie_discarded", None)
+            _queue_admin_cookie_op("set", str(payload["token"]))
+        st.session_state["_gate_form_nonce"] = nonce + 1
+        _clear_health_cache()
+        return
+    st.session_state["admin_gate_error"] = _login_error(payload)
+
+
 def _render_login_page(settings: Settings) -> None:
     _left, center, _right = st.columns([1, 1.15, 1])
     with center:
@@ -342,69 +388,31 @@ def _render_login_page(settings: Settings) -> None:
             )
             _render_gate_notice()
             nonce = int(st.session_state.get("_gate_form_nonce") or 0)
-            error: str | None = None
+            error = st.session_state.pop("admin_gate_error", None)
             with st.form(f"fs_admin_login_form_{nonce}", border=False):
-                username = st.text_input(
+                st.text_input(
                     "用户名",
                     placeholder="用户名",
                     key=f"fs-login-username-{nonce}",
                     label_visibility="collapsed",
                 )
-                password = st.text_input(
+                st.text_input(
                     "密码",
                     type="password",
                     placeholder="密码",
                     key=f"fs-login-password-{nonce}",
                     label_visibility="collapsed",
                 )
-                submitted = st.form_submit_button(
-                    "登录管理端", type="primary", width="stretch"
+                st.form_submit_button(
+                    "登录管理端",
+                    type="primary",
+                    width="stretch",
+                    on_click=_submit_login,
+                    args=(settings,),
                 )
-            if submitted:
-                name = username.strip()
-                if not name or not password:
-                    error = "请输入用户名和密码。"
-                else:
-                    status, payload = api_request(
-                        settings,
-                        "POST",
-                        "/api/v1/auth/login",
-                        json={"username": name, "password": password},
-                    )
-                    if (
-                        status == 200
-                        and isinstance(payload, dict)
-                        and payload.get("token")
-                    ):
-                        identity = payload.get("user")
-                        st.session_state.admin_token = str(payload["token"])
-                        st.session_state.admin_identity = (
-                            identity if isinstance(identity, dict) else {}
-                        )
-                        st.session_state.admin_expires = payload.get("expires_at")
-                        st.session_state.admin_must_change = bool(
-                            payload.get("must_change_password")
-                            or (
-                                isinstance(identity, dict)
-                                and identity.get("must_change_password")
-                            )
-                        )
-                        if st.session_state.admin_must_change:
-                            st.session_state["_admin_cookie_discarded"] = True
-                            _queue_admin_cookie_op("clear")
-                        else:
-                            st.session_state.pop("_admin_cookie_discarded", None)
-                            _queue_admin_cookie_op(
-                                "set", str(payload["token"])
-                            )
-                        st.session_state["_gate_form_nonce"] = nonce + 1
-                        _clear_health_cache()
-                        st.rerun()
-                    else:
-                        error = _login_error(payload)
             if error:
                 st.markdown(
-                    f'<div class="fs-gate__error" role="alert">{html.escape(error)}</div>',
+                    f'<div class="fs-gate__error" role="alert">{html.escape(str(error))}</div>',
                     unsafe_allow_html=True,
                 )
             session_hours = getattr(settings, "auth_session_hours", 8)
@@ -414,6 +422,51 @@ def _render_login_page(settings: Settings) -> None:
                 f"空闲 {idle_minutes} 分钟自动退出 · 连续登录失败将临时锁定账号</div>",
                 unsafe_allow_html=True,
             )
+
+
+def _submit_change_password(settings: Settings) -> None:
+    """改密表单回调：成功或会话失效时先清状态，rerun 后不再重绘表单。"""
+    token = st.session_state.get("admin_token")
+    nonce = int(st.session_state.get("_change_form_nonce") or 0)
+    old_password = str(st.session_state.get(f"fs-change-old-{nonce}") or "")
+    new_password = str(st.session_state.get(f"fs-change-new-{nonce}") or "")
+    confirm_password = str(st.session_state.get(f"fs-change-confirm-{nonce}") or "")
+    if not old_password or not new_password or not confirm_password:
+        st.session_state["admin_change_error"] = "请完整填写当前密码、新密码与确认新密码。"
+        return
+    if new_password != confirm_password:
+        st.session_state["admin_change_error"] = "两次输入的新密码不一致。"
+        return
+    if new_password == old_password:
+        st.session_state["admin_change_error"] = "新密码不能与当前密码相同。"
+        return
+    if not token:
+        return
+    status, payload = api_request(
+        settings,
+        "POST",
+        "/api/v1/auth/change-password",
+        token=token,
+        json={"old_password": old_password, "new_password": new_password},
+    )
+    if status == 200 and isinstance(payload, dict) and payload.get("ok"):
+        st.session_state["_admin_cookie_discarded"] = True
+        _queue_admin_cookie_op("clear")
+        _clear_all_admin_state()
+        _clear_health_cache()
+        st.session_state["_change_form_nonce"] = nonce + 1
+        st.session_state["_gate_form_nonce"] = (
+            int(st.session_state.get("_gate_form_nonce") or 0) + 1
+        )
+        _set_gate_notice("密码已更新，请使用新密码重新登录。")
+        return
+    if status == 401:
+        _clear_all_admin_state()
+        _set_gate_notice("会话已失效，请重新登录。")
+        return
+    st.session_state["admin_change_error"] = (
+        api_error_message(payload).strip() or "修改密码失败，请稍后重试。"
+    )
 
 
 def _render_change_password_page(settings: Settings) -> None:
@@ -443,77 +496,39 @@ def _render_change_password_page(settings: Settings) -> None:
                 unsafe_allow_html=True,
             )
             nonce = int(st.session_state.get("_change_form_nonce") or 0)
-            error: str | None = None
+            error = st.session_state.pop("admin_change_error", None)
             with st.form(f"fs_admin_change_form_{nonce}", border=False):
-                old_password = st.text_input(
+                st.text_input(
                     "当前密码",
                     type="password",
                     placeholder="当前密码",
                     key=f"fs-change-old-{nonce}",
                     label_visibility="collapsed",
                 )
-                new_password = st.text_input(
+                st.text_input(
                     "新密码",
                     type="password",
                     placeholder="新密码",
                     key=f"fs-change-new-{nonce}",
                     label_visibility="collapsed",
                 )
-                confirm_password = st.text_input(
+                st.text_input(
                     "确认新密码",
                     type="password",
                     placeholder="再次输入新密码",
                     key=f"fs-change-confirm-{nonce}",
                     label_visibility="collapsed",
                 )
-                submitted = st.form_submit_button(
-                    "修改密码并重新登录", type="primary", width="stretch"
+                st.form_submit_button(
+                    "修改密码并重新登录",
+                    type="primary",
+                    width="stretch",
+                    on_click=_submit_change_password,
+                    args=(settings,),
                 )
-            if submitted:
-                if not old_password or not new_password or not confirm_password:
-                    error = "请完整填写当前密码、新密码与确认新密码。"
-                elif new_password != confirm_password:
-                    error = "两次输入的新密码不一致。"
-                elif new_password == old_password:
-                    error = "新密码不能与当前密码相同。"
-                else:
-                    status, payload = api_request(
-                        settings,
-                        "POST",
-                        "/api/v1/auth/change-password",
-                        token=token,
-                        json={
-                            "old_password": old_password,
-                            "new_password": new_password,
-                        },
-                    )
-                    if (
-                        status == 200
-                        and isinstance(payload, dict)
-                        and payload.get("ok")
-                    ):
-                        st.session_state["_admin_cookie_discarded"] = True
-                        _queue_admin_cookie_op("clear")
-                        _clear_all_admin_state()
-                        _clear_health_cache()
-                        st.session_state["_change_form_nonce"] = nonce + 1
-                        st.session_state["_gate_form_nonce"] = (
-                            int(st.session_state.get("_gate_form_nonce") or 0) + 1
-                        )
-                        _set_gate_notice("密码已更新，请使用新密码重新登录。")
-                        st.rerun()
-                    elif status == 401:
-                        _clear_all_admin_state()
-                        _set_gate_notice("会话已失效，请重新登录。")
-                        st.rerun()
-                    else:
-                        error = (
-                            api_error_message(payload).strip()
-                            or "修改密码失败，请稍后重试。"
-                        )
             if error:
                 st.markdown(
-                    f'<div class="fs-gate__error" role="alert">{html.escape(error)}</div>',
+                    f'<div class="fs-gate__error" role="alert">{html.escape(str(error))}</div>',
                     unsafe_allow_html=True,
                 )
             if st.button(
