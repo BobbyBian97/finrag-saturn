@@ -25,6 +25,7 @@ class RoleBasedAuthorizer(Authorizer):
     SEPARATED_ROLES = frozenset({SECADMIN_ROLE, AUDITOR_ROLE})
     BUSINESS_ACTIONS = frozenset(
         {
+            AuditAction.FILE_UPLOAD,
             AuditAction.DOC_UPLOAD,
             AuditAction.DOC_DELETE,
             AuditAction.DOC_READ,

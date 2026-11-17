@@ -47,6 +47,7 @@ def api(tmp_path):
         embedding_enable=False,
         rerank_enable=False,
         api_key="test",
+        storage_backend="local",
     )
     container = build_container(settings, chat=FakeChat(), embedder=None)
     container.store.save_user(User(id="auditor", username="auditor", role="auditor"))

@@ -5,9 +5,11 @@ import pytest
 
 from finrag_saturn.adapters.parsers.ofd import OfdLoader
 from finrag_saturn.adapters.parsers.pdf import PdfLoader
+from finrag_saturn.adapters.storage.local import LocalStorage
+from finrag_saturn.adapters.storage.minio import MinioStorage
 from finrag_saturn.core.exceptions import UnsupportedFormatError
 from finrag_saturn.core.ingest.chunkers import FixedWindowChunker, SemanticChunker
-from finrag_saturn.core.protocols import Loader, Retriever
+from finrag_saturn.core.protocols import Loader, Retriever, StorageProvider
 from finrag_saturn.core.retrieval.rerank import RerankStage
 from finrag_saturn.types import Chunk, ChunkPolicy, Document, RetrievalHit
 
@@ -82,3 +84,36 @@ def test_chunker_keeps_table_whole() -> None:
     assert len(chunks) == 1
     assert chunks[0].is_table is True
     assert chunks[0].text == table
+
+
+class _IncompleteStorage:
+    backend = "broken"
+
+    def put(self, key, data, *, content_type=""):
+        return None
+
+    def open(self, key):
+        return None
+
+    def delete(self, key) -> None:
+        return None
+
+    def exists(self, key) -> bool:
+        return False
+
+    def check_ready(self) -> None:
+        return None
+
+
+def test_storage_provider_conformance(tmp_path) -> None:
+    assert isinstance(LocalStorage(tmp_path / "objects"), StorageProvider)
+    minio = MinioStorage(
+        endpoint="http://127.0.0.1:9000",
+        bucket="finrag",
+        access_key="a",
+        secret_key="s",
+        client=object(),
+    )
+    assert isinstance(minio, StorageProvider)
+    # 缺少 materialize 的实现不满足协议（防止只实现一半的适配器混入）。
+    assert not isinstance(_IncompleteStorage(), StorageProvider)

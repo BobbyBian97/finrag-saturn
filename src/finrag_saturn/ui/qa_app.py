@@ -12,7 +12,7 @@ import os
 
 import streamlit as st
 
-from finrag_saturn.config import Settings
+from finrag_saturn.config import Settings, load_app_settings
 from finrag_saturn.types import Citation
 from finrag_saturn.ui import browser_state, theme
 from finrag_saturn.ui.api_client import api_error_message, api_request
@@ -737,7 +737,7 @@ def main() -> None:
     if not _check_access_token():
         return
 
-    settings = Settings.from_env()
+    settings = load_app_settings()
     _init_state()
     _restore_from_query(settings)
     busy = bool(st.session_state.get("_qa_pending"))

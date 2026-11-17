@@ -28,6 +28,7 @@ from finrag_saturn.types import (
     ParseStatus,
     PermissionGrant,
     Session,
+    StoredFile,
     User,
 )
 
@@ -49,6 +50,20 @@ CREATE TABLE IF NOT EXISTS documents (
 );
 CREATE INDEX IF NOT EXISTS idx_documents_corpus ON documents(corpus_id);
 CREATE INDEX IF NOT EXISTS idx_documents_source ON documents(corpus_id, source_uri);
+
+CREATE TABLE IF NOT EXISTS files (
+    id TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    storage_backend TEXT NOT NULL,
+    storage_key TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT '',
+    size_bytes INTEGER NOT NULL,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE (sha256, storage_backend)
+);
+CREATE INDEX IF NOT EXISTS idx_files_sha ON files(sha256);
 
 CREATE TABLE IF NOT EXISTS chunks (
     id TEXT PRIMARY KEY,
@@ -295,6 +310,18 @@ class SqliteStore:
             if name not in audit_columns:
                 self._conn.execute(f"ALTER TABLE audit_events ADD COLUMN {name} {decl}")
 
+        # 文件存储字段：仅 ALTER ADD COLUMN，不删/重建 documents 表（旧库兼容）。
+        document_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(documents)")
+        }
+        for name, decl in (("file_id", "TEXT"), ("sha256", "TEXT")):
+            if name not in document_columns:
+                self._conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {decl}")
+        # 列存在后建索引；不能放进 _SCHEMA，否则老库建表前执行会失败。
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_file ON documents(file_id)"
+        )
+
         # 一期 admin 角色迁移为 sysadmin（幂等）。
         self._conn.execute("UPDATE users SET role = 'sysadmin' WHERE role = 'admin'")
         self._backfill_audit_chain()
@@ -375,15 +402,17 @@ class SqliteStore:
         self._execute(
             """INSERT INTO documents
                (id, corpus_id, title, source_uri, format, data_level, parse_status,
-                version, meta, effective_date, expiry_date, created_by, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                version, meta, effective_date, expiry_date, created_by, created_at,
+                file_id, sha256)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET
                  corpus_id=excluded.corpus_id, title=excluded.title,
                  source_uri=excluded.source_uri, format=excluded.format,
                  data_level=excluded.data_level, parse_status=excluded.parse_status,
                  version=excluded.version, meta=excluded.meta,
                  effective_date=excluded.effective_date, expiry_date=excluded.expiry_date,
-                 created_by=excluded.created_by""",
+                 created_by=excluded.created_by, file_id=excluded.file_id,
+                 sha256=excluded.sha256""",
             (
                 doc.id,
                 doc.corpus_id,
@@ -398,8 +427,43 @@ class SqliteStore:
                 doc.expiry_date,
                 doc.created_by,
                 doc.created_at,
+                doc.file_id,
+                doc.sha256,
             ),
         )
+
+    def update_document_if_exists(self, doc: Document) -> bool:
+        """仅更新已存在文档行；不存在返回 False，绝不插入（防止已删文档复活）。
+
+        解析/提交/失败/中断恢复等「行已存在后」的写回一律走本方法。与
+        ``save_document``（UPSERT，仅供首次登记等有意插入场景）不同，本方法
+        在同一 SQL 语句内完成「存在性判断 + 更新」，避免删除与写回竞态下把
+        已删除的行重新插入。不更新 ``created_at``。
+        """
+        cur = self._execute(
+            """UPDATE documents SET
+                 corpus_id=?, title=?, source_uri=?, format=?, data_level=?,
+                 parse_status=?, version=?, meta=?, effective_date=?, expiry_date=?,
+                 created_by=?, file_id=?, sha256=?
+               WHERE id=?""",
+            (
+                doc.corpus_id,
+                doc.title,
+                doc.source_uri,
+                doc.format,
+                doc.data_level.value,
+                doc.parse_status.value,
+                doc.version,
+                _dumps(doc.meta),
+                doc.effective_date,
+                doc.expiry_date,
+                doc.created_by,
+                doc.file_id,
+                doc.sha256,
+                doc.id,
+            ),
+        )
+        return bool(cur.rowcount and cur.rowcount > 0)
 
     @staticmethod
     def _row_to_document(row: sqlite3.Row) -> Document:
@@ -417,6 +481,8 @@ class SqliteStore:
             expiry_date=row["expiry_date"],
             created_by=row["created_by"],
             created_at=row["created_at"],
+            file_id=row["file_id"],
+            sha256=row["sha256"],
         )
 
     def get_document(self, document_id: str) -> Document | None:
@@ -446,6 +512,21 @@ class SqliteStore:
             raise NotFoundError(f"文档不存在：{document_id}")
         self._execute("DELETE FROM documents WHERE id = ?", (document_id,))
 
+    def delete_document_if_terminal(self, document_id: str) -> bool:
+        """仅当文档处于 indexed/failed 时删除行；返回是否删除。
+
+        用于删除与重提的原子裁决：单条条件 DELETE 在同一语句内完成「状态判断 +
+        删除」。重提已把行置为 pending/parsing/indexing 时返回 False（删除方
+        让位给重提）；不存在或非终态返回 False，不抛异常。删除返回 True 后，
+        重提的后续条件写都会因行不存在而失败，不会再有新切片落库。
+        """
+        cur = self._execute(
+            "DELETE FROM documents WHERE id = ? "
+            "AND parse_status IN ('indexed','failed')",
+            (document_id,),
+        )
+        return bool(cur.rowcount and cur.rowcount > 0)
+
     def update_parse_status(
         self,
         document_id: str,
@@ -467,6 +548,64 @@ class SqliteStore:
             "UPDATE documents SET parse_status = ?, meta = ? WHERE id = ?",
             (value, _dumps(meta), document_id),
         )
+
+    # ---- 文件存储记录 ----
+
+    def save_file(self, record: StoredFile) -> bool:
+        """按 (sha256, backend) 去重插入；返回是否真正新建了记录。"""
+        record.created_at = record.created_at or _now_iso()
+        cur = self._execute(
+            """INSERT OR IGNORE INTO files
+               (id, sha256, storage_backend, storage_key, original_name,
+                content_type, size_bytes, created_by, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                record.id,
+                record.sha256,
+                record.storage_backend,
+                record.storage_key,
+                record.original_name,
+                record.content_type,
+                record.size_bytes,
+                record.created_by,
+                record.created_at,
+            ),
+        )
+        return bool(cur.rowcount and cur.rowcount > 0)
+
+    @staticmethod
+    def _row_to_file(row: sqlite3.Row) -> StoredFile:
+        return StoredFile(
+            id=row["id"],
+            sha256=row["sha256"],
+            storage_backend=row["storage_backend"],
+            storage_key=row["storage_key"],
+            original_name=row["original_name"],
+            content_type=row["content_type"],
+            size_bytes=row["size_bytes"],
+            created_by=row["created_by"],
+            created_at=row["created_at"],
+        )
+
+    def get_file(self, file_id: str) -> StoredFile | None:
+        rows = self._query("SELECT * FROM files WHERE id = ?", (file_id,))
+        return self._row_to_file(rows[0]) if rows else None
+
+    def get_file_by_sha(self, sha256: str, backend: str) -> StoredFile | None:
+        rows = self._query(
+            "SELECT * FROM files WHERE sha256 = ? AND storage_backend = ?",
+            (sha256, backend),
+        )
+        return self._row_to_file(rows[0]) if rows else None
+
+    def delete_file(self, file_id: str) -> None:
+        self._execute("DELETE FROM files WHERE id = ?", (file_id,))
+
+    def count_documents_by_file(self, file_id: str) -> int:
+        rows = self._query(
+            "SELECT COUNT(*) AS n FROM documents WHERE file_id = ?", (file_id,)
+        )
+        return int(rows[0]["n"])
 
     # ---- 切片与向量（F-03）----
 

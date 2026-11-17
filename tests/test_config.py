@@ -1,9 +1,11 @@
 """配置：默认值与环境变量覆盖解析。"""
 from __future__ import annotations
 
+import os
+
 import pytest
 
-from finrag_saturn.config import Settings
+from finrag_saturn.config import Settings, load_app_settings
 
 
 def test_defaults() -> None:
@@ -60,3 +62,239 @@ def test_auth_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_admin_password_not_in_repr() -> None:
     s = Settings(admin_password="Super-Secret-123!")
     assert "Super-Secret-123!" not in repr(s)
+
+
+def test_storage_defaults() -> None:
+    s = Settings()
+    assert s.storage_backend == "minio"
+    assert s.storage_endpoint == "http://127.0.0.1:9000"
+    assert s.storage_local_root == ""
+    assert s.storage_bucket == "finrag"
+    assert s.storage_prefix == "finrag"
+    assert s.max_upload_bytes == 52428800
+    assert s.upload_temp_dir == ""
+    assert s.storage_use_path_style is True
+    assert s.storage_verify_tls is True
+    assert s.storage_auto_create_bucket is True
+    assert s.storage_delete_on_document_delete is False
+
+
+def test_storage_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FINRAG_STORAGE_BACKEND", "local")
+    monkeypatch.setenv("FINRAG_STORAGE_LOCAL_ROOT", "D:/objects")
+    monkeypatch.setenv("FINRAG_STORAGE_BUCKET", "reports")
+    monkeypatch.setenv("FINRAG_STORAGE_PREFIX", "finrag/prod")
+    monkeypatch.setenv("FINRAG_STORAGE_USE_PATH_STYLE", "0")
+    monkeypatch.setenv("FINRAG_STORAGE_VERIFY_TLS", "no")
+    monkeypatch.setenv("FINRAG_STORAGE_AUTO_CREATE_BUCKET", "off")
+    monkeypatch.setenv("FINRAG_STORAGE_DELETE_ON_DOCUMENT_DELETE", "yes")
+    monkeypatch.setenv("FINRAG_MAX_UPLOAD_BYTES", "1024")
+    monkeypatch.setenv("FINRAG_UPLOAD_TEMP_DIR", "D:/tmp/uploads")
+    s = Settings.from_env()
+    assert s.storage_local_root == "D:/objects"
+    assert s.storage_bucket == "reports"
+    assert s.storage_prefix == "finrag/prod"
+    assert s.storage_use_path_style is False
+    assert s.storage_verify_tls is False
+    assert s.storage_auto_create_bucket is False
+    assert s.storage_delete_on_document_delete is True
+    assert s.max_upload_bytes == 1024
+    assert s.upload_temp_dir == "D:/tmp/uploads"
+
+
+def test_empty_env_value_still_means_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FINRAG_TOP_K", "")
+    assert Settings.from_env().top_k == 5
+
+
+def test_env_file_low_priority_and_no_environ_writes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / "custom.env"
+    env_file.write_text(
+        "\ufeff# 注释行\n"
+        "\n"
+        "FINRAG_TOP_K=9\n"
+        "export FINRAG_CHAT_MODEL='from-file'\n"
+        "FINRAG_STORAGE_BUCKET=file-bucket # 行内注释\n"
+        'FINRAG_STORAGE_SECRET_KEY="s3cr3t"\n'
+        "FINRAG_DISCLAIMER_TEXT=\"含空格 的声明\"\n"
+        "OTHER_KEY=ignored\n",
+        encoding="utf-8",
+    )
+    for name in (
+        "FINRAG_TOP_K",
+        "FINRAG_CHAT_MODEL",
+        "FINRAG_STORAGE_BUCKET",
+        "FINRAG_STORAGE_SECRET_KEY",
+        "FINRAG_DISCLAIMER_TEXT",
+        "OTHER_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("FINRAG_TOP_K", "11")
+
+    s = Settings.from_env(env_file)
+    assert s.top_k == 11  # 真实环境变量优先
+    assert s.chat_model == "from-file"
+    assert s.storage_bucket == "file-bucket"
+    assert s.storage_secret_key == "s3cr3t"
+    assert s.disclaimer_text == "含空格 的声明"
+    # .env 解析不得写入 os.environ。
+    for name in (
+        "FINRAG_CHAT_MODEL",
+        "FINRAG_STORAGE_BUCKET",
+        "FINRAG_STORAGE_SECRET_KEY",
+        "FINRAG_DISCLAIMER_TEXT",
+        "OTHER_KEY",
+    ):
+        assert os.environ.get(name) is None
+    assert Settings.from_env().chat_model != "from-file"
+
+
+def test_from_env_without_arg_ignores_cwd_dotenv(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("FINRAG_TOP_K=9\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FINRAG_TOP_K", raising=False)
+    assert Settings.from_env().top_k == 5
+
+
+def test_load_app_settings_reads_env_file_and_explicit_wins(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("FINRAG_TOP_K=8\nFINRAG_CHAT_MODEL=file-model\n", encoding="utf-8")
+    monkeypatch.setenv("FINRAG_ENV_FILE", str(env_file))
+    monkeypatch.delenv("FINRAG_TOP_K", raising=False)
+    monkeypatch.delenv("FINRAG_CHAT_MODEL", raising=False)
+
+    s = load_app_settings()
+    assert s.top_k == 8 and s.chat_model == "file-model"
+
+    monkeypatch.setenv("FINRAG_TOP_K", "4")
+    assert load_app_settings().top_k == 4
+
+
+def test_load_app_settings_reads_cwd_dotenv(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("FINRAG_RERANK_ENABLE=true\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FINRAG_ENV_FILE", raising=False)
+    monkeypatch.delenv("FINRAG_RERANK_ENABLE", raising=False)
+    assert load_app_settings().rerank_enable is True
+
+
+def test_load_app_settings_explicit_missing_file(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FINRAG_ENV_FILE", str(tmp_path / "missing.env"))
+    with pytest.raises(ValueError, match="不存在"):
+        load_app_settings()
+
+
+def test_storage_backend_validation() -> None:
+    with pytest.raises(ValueError, match="local|minio"):
+        Settings(storage_backend="s3")
+    with pytest.raises(ValueError, match="必须为正整数"):
+        Settings(max_upload_bytes=0)
+    with pytest.raises(ValueError, match="不得包含"):
+        Settings(storage_prefix="../evil")
+
+
+def test_minio_backend_requires_endpoint_and_bucket() -> None:
+    with pytest.raises(ValueError, match="FINRAG_STORAGE_ENDPOINT"):
+        Settings(storage_backend="minio", storage_endpoint="")
+    with pytest.raises(ValueError, match="http"):
+        Settings(storage_backend="minio", storage_endpoint="127.0.0.1:9000")
+    with pytest.raises(ValueError, match="FINRAG_STORAGE_BUCKET"):
+        Settings(storage_backend="minio", storage_bucket="")
+    ok = Settings(
+        storage_backend="minio",
+        storage_endpoint="https://minio.example.com:9000",
+        storage_access_key="a",
+        storage_secret_key="s",
+    )
+    assert ok.storage_backend == "minio"
+    # 默认 minio 但凭据为空：配置层放行，由 MinioStorage 构造时明确报错。
+    assert Settings().storage_access_key == ""
+
+
+def test_storage_secrets_not_in_repr() -> None:
+    s = Settings(storage_access_key="ACCESS-KEY-123", storage_secret_key="SECRET-KEY-456")
+    text = repr(s)
+    assert "ACCESS-KEY-123" not in text
+    assert "SECRET-KEY-456" not in text
+
+
+@pytest.mark.parametrize(
+    "raw_value,expected",
+    [
+        ('"my bucket" # note', "my bucket"),
+        ("'my bucket' # note", "my bucket"),
+        ("my bucket # note", "my bucket"),
+        ('"keep # inside" # note', "keep # inside"),
+        ("plain#hash", "plain#hash"),
+    ],
+)
+def test_env_file_quotes_and_inline_comments(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, raw_value: str, expected: str
+) -> None:
+    env_file = tmp_path / "quotes.env"
+    env_file.write_text(f"FINRAG_STORAGE_BUCKET={raw_value}\n", encoding="utf-8")
+    monkeypatch.delenv("FINRAG_STORAGE_BUCKET", raising=False)
+    assert Settings.from_env(env_file).storage_bucket == expected
+
+
+def test_storage_endpoint_rejects_userinfo_without_leaking_password() -> None:
+    with pytest.raises(ValueError, match="不得包含用户名或密码") as exc_info:
+        Settings(
+            storage_backend="minio",
+            storage_endpoint="http://svc:APISECRET123@minio.example.com:9000",
+            storage_access_key="a",
+            storage_secret_key="s",
+        )
+    assert "APISECRET123" not in str(exc_info.value)
+
+    # local 后端同样拒绝，防止日后切换后端时凭据经 status/502 回显。
+    with pytest.raises(ValueError, match="不得包含用户名或密码"):
+        Settings(storage_endpoint="https://user:APISECRET123@example.com")
+
+
+def test_ingest_sync_timeout_default_env_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FINRAG_INGEST_SYNC_TIMEOUT", raising=False)
+    assert Settings.from_env().ingest_sync_timeout == 900.0
+
+    monkeypatch.setenv("FINRAG_INGEST_SYNC_TIMEOUT", "0.25")
+    assert Settings.from_env().ingest_sync_timeout == 0.25
+
+    for invalid in ("0", "-1"):
+        monkeypatch.setenv("FINRAG_INGEST_SYNC_TIMEOUT", invalid)
+        with pytest.raises(ValueError, match="FINRAG_INGEST_SYNC_TIMEOUT"):
+            Settings.from_env()
+    with pytest.raises(ValueError, match="FINRAG_INGEST_SYNC_TIMEOUT"):
+        Settings(ingest_sync_timeout=0)
+    with pytest.raises(ValueError, match="FINRAG_INGEST_SYNC_TIMEOUT"):
+        Settings(ingest_sync_timeout=-1)
+
+
+def test_storage_timeout_and_retries_defaults_env_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    defaults = Settings()
+    assert defaults.storage_timeout == 5.0
+    assert defaults.storage_max_retries == 1
+
+    monkeypatch.setenv("FINRAG_STORAGE_TIMEOUT", "2.5")
+    monkeypatch.setenv("FINRAG_STORAGE_MAX_RETRIES", "4")
+    s = Settings.from_env()
+    assert s.storage_timeout == 2.5
+    assert s.storage_max_retries == 4
+
+    with pytest.raises(ValueError, match="FINRAG_STORAGE_TIMEOUT"):
+        Settings(storage_timeout=0)
+    with pytest.raises(ValueError, match="FINRAG_STORAGE_MAX_RETRIES"):
+        Settings(storage_max_retries=-1)

@@ -9,8 +9,8 @@
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
-from functools import lru_cache
 
 from fastapi import Depends, Header, HTTPException, Request
 
@@ -20,10 +20,28 @@ from finrag_saturn.core.exceptions import AuthenticationError
 from finrag_saturn.services.auth_service import SCOPE_FULL
 from finrag_saturn.types import AuthSession, User
 
+_container: Container | None = None
+_container_lock = threading.Lock()
 
-@lru_cache(maxsize=1)
+
 def get_container() -> Container:
-    return build_container()
+    """进程级容器单例（双检锁）：冷启动并发请求只构建一次、恢复一次。
+
+    真实服务启动后恢复未完成接入：pending 重新入队，中断状态置 failed。
+    测试通过 dependency_overrides 注入容器，不会触发这里的恢复逻辑；需要验证
+    构建行为时可 monkeypatch 本模块的 ``build_container`` 并重置 ``_container``。
+    """
+    global _container
+    container = _container
+    if container is not None:
+        return container
+    with _container_lock:
+        container = _container
+        if container is None:
+            container = build_container()
+            container.ingest_runner.recover()
+            _container = container
+    return container
 
 
 def get_settings(container: Container = Depends(get_container)) -> Settings:

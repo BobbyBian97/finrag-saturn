@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from finrag_saturn.services.auth_service import LoginResult, UserProfile
 from finrag_saturn.types import Answer
@@ -35,13 +35,20 @@ class AskResponse(BaseModel):
 
 
 class DocumentCreate(BaseModel):
-    source_uri: str
+    source_uri: str | None = None
+    file_id: str | None = None
     corpus_id: str
     title: str | None = None
     format: str | None = None
     data_level: str = "internal"
     effective_date: str | None = None
     expiry_date: str | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one_source(self) -> DocumentCreate:
+        if bool(self.source_uri) == bool(self.file_id):
+            raise ValueError("source_uri 与 file_id 必须且只能提供一个")
+        return self
 
 
 class DocumentOut(BaseModel):
@@ -58,6 +65,37 @@ class DocumentOut(BaseModel):
     expiry_date: str | None = None
     error: str | None = None
     error_type: str | None = None
+    page_count: int | None = None
+    chunk_count: int | None = None
+    file_id: str | None = None
+    sha256: str | None = None
+    original_name: str | None = None
+
+
+class AsyncIngestOut(DocumentOut):
+    """异步接入响应：文档已登记（pending）并入队；deduplicated 表示复用在飞任务。"""
+
+    deduplicated: bool = False
+
+
+class FileOut(BaseModel):
+    file_id: str
+    sha256: str
+    size_bytes: int
+    original_name: str
+    content_type: str = ""
+    storage_backend: str
+    deduplicated: bool
+    created_at: str | None = None
+
+
+class StorageStatusOut(BaseModel):
+    backend: str
+    available: bool
+    detail: str = ""
+    bucket: str = ""
+    prefix: str = ""
+    max_upload_bytes: int = 0
 
 
 class SessionCreate(BaseModel):

@@ -51,6 +51,23 @@ class Document:
     expiry_date: str | None = None
     created_by: str = ""
     created_at: str | None = None
+    file_id: str | None = None
+    sha256: str | None = None
+
+
+@dataclass
+class StoredFile:
+    """文件存储记录（文件身份 = 内容 SHA-256，而非文件名）。"""
+
+    id: str
+    sha256: str
+    storage_backend: str
+    storage_key: str
+    original_name: str
+    content_type: str = ""
+    size_bytes: int = 0
+    created_by: str = ""
+    created_at: str | None = None
 
 
 @dataclass

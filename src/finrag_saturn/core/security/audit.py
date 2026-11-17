@@ -15,6 +15,7 @@ class AuditAction:
     QUERY = "QUERY"
     ANSWER = "ANSWER"
     REFUSAL = "REFUSAL"
+    FILE_UPLOAD = "FILE_UPLOAD"
     DOC_UPLOAD = "DOC_UPLOAD"
     DOC_DELETE = "DOC_DELETE"
     DOC_READ = "DOC_READ"

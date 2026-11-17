@@ -40,6 +40,121 @@ python -m venv .venv
 .venv/Scripts/python.exe -m streamlit run src/finrag_saturn/ui/admin_app.py
 ```
 
+## 文件存储
+
+管理端上传的文件经可切换存储中间层落盘，检索/问答链路不直接依赖存储后端。
+
+### 默认 MinIO（对象存储）
+
+1. 一次性安装依赖：`pip install -e ".[api,ui,dev,minio]"`（boto3 为可选 extra）。
+2. `.env` 默认 `FINRAG_STORAGE_BACKEND=minio`；填写
+   `FINRAG_STORAGE_ENDPOINT`（默认 `http://127.0.0.1:9000`，须为 `http(s)://host:port`）、
+   `FINRAG_STORAGE_BUCKET`、`FINRAG_STORAGE_ACCESS_KEY`、`FINRAG_STORAGE_SECRET_KEY`。
+   凭据缺失时启动报错，并提示可改用 `local`。
+3. 重启 API（无需改代码）；访问 `GET /api/v1/storage/status` 确认
+   `backend=minio, available=true`。
+4. 常用可选变量：`FINRAG_STORAGE_REGION`、`FINRAG_STORAGE_PREFIX`、
+   `FINRAG_STORAGE_USE_PATH_STYLE`、`FINRAG_STORAGE_VERIFY_TLS`、
+   `FINRAG_STORAGE_AUTO_CREATE_BUCKET`、`FINRAG_STORAGE_TIMEOUT`（默认 5 秒）、
+   `FINRAG_STORAGE_MAX_RETRIES`（默认 1）。
+- 端点中不得包含 `user:pass@`；凭据只放在 ACCESS_KEY/SECRET_KEY。
+- 桶应保持私有；MinIO 不可用时文件端点返回 502，问答/列表不受影响。
+
+### 切换本地存储
+
+- 在 `.env` 设置 `FINRAG_STORAGE_BACKEND=local` 后重启 API，无需安装 boto3、
+  无需配置端点与凭据。
+- 存储根为 `{FINRAG_DATA_DIR}/files`（默认 `data/files`），可用
+  `FINRAG_STORAGE_LOCAL_ROOT` 改为 D 盘任意目录。
+- 两种后端共用对象键规则：`finrag/<sha256 前两位>/<sha256>`，路径不含原始文件名；
+  同内容同后端重复上传返回同一 `file_id`（`deduplicated=true`）。
+- 上传：`POST /api/v1/files`（仅 sysadmin，multipart 字段 `file`）返回 `file_id`；
+  接入：`POST /api/v1/documents` 使用 `file_id`（与服务器路径 `source_uri` 二选一）。
+- 上传上限 `FINRAG_MAX_UPLOAD_BYTES`（默认 50 MiB）；服务端流式计数并计算 SHA-256。
+
+### 临时目录与不写 C 盘
+
+Python/Starlette 对超过 1MiB 的 multipart 分块会用 `SpooledTemporaryFile` 写入
+进程 TEMP。`deploy/start-api.ps1`、`deploy/start-local.ps1` 会在启动前把
+`TEMP`/`TMP`/`TMPDIR` 指向 `FINRAG_UPLOAD_TEMP_DIR`（未设置则
+`<repo>/data/tmp`）并创建该目录；`data/run-api.bat` 固定指向仓库 `data/tmp`
+（不读取该环境变量）。手动 `uvicorn` 启动时必须显式设置这三个变量到 D 盘或
+其他数据盘，不得落到系统盘。
+
+API 中间件会在 multipart 解析前按 `Content-Length` 直接 413 拒绝超限上传；
+若请求没有 `Content-Length`（如 chunked），中间件无法预判，只能由应用层流式
+计数兜底，此时框架可能已把分块 spool 到 TEMP。反向代理应设置
+`client_max_body_size`（建议不低于 `FINRAG_MAX_UPLOAD_BYTES` + 5 MiB），
+并尽量强制 `Content-Length`，降低该残余风险。
+
+### 备份
+
+- Local：按“先对象、后数据库”的顺序备份（先复制存储根，再备份 SQLite），
+  避免数据库记录指向尚未备份的对象。
+- MinIO：依赖服务端版本化/对象锁；桶保持私有，按最小权限授予
+  PutObject/GetObject/DeleteObject（前缀 `FINRAG_STORAGE_PREFIX/*`）。
+
+## 异步文档接入（大文档）
+
+`POST /api/v1/documents` 保持同步语义（兼容旧调用与测试），但内部改为经
+`IngestRunner.run_sync` 入队：同步与异步请求共享同一单 worker 队列和同一在飞去重
+表，同源异步解析在飞时再发同步请求会复用同一任务并等待其结果，不会重复 load；
+同步请求可能排在已在飞的异步任务之后串行执行。同步端点最多等待
+`FINRAG_INGEST_SYNC_TIMEOUT`（默认 900 秒）：超时返回 400 `IngestError`，后台
+任务继续执行，可轮询文档状态。管理端与大批量接入请使用异步端点：
+
+- `POST /api/v1/documents/async`：入参与鉴权同同步端点；登记 PENDING 文档后立即
+  返回 `202 Accepted`（响应体为文档信息 + `deduplicated`），`Location` 指向
+  `/api/v1/documents/{id}/status`。
+- 状态机：`pending → parsing → indexing → indexed | failed`。轮询状态端点可看到
+  当前阶段；失败时响应包含 `error_type` 与 `error`。
+- 解析在 API 进程内的单个后台 daemon worker 中串行执行，避免并发抢占 CPU/内存。
+  因此 **API 必须单进程运行**（uvicorn 不要开多个 worker，也不要起多个实例）；
+  多进程会各自恢复 pending 文档，可能重复解析。同步端点同样跨进程无去重。
+- 去重：同 `(corpus_id, source_uri)` 在飞期间重复提交返回同一 document_id 且
+  `deduplicated=true`，不会重复解析；进入终态后重新提交沿用现有语义：
+  document_id 不变、提交成功后版本 +1、替换旧切片。
+- 重提的两阶段语义（`prepare` 单行 + attempt 快照）：
+  - 重提只把旧文档置为 `pending`，不改旧行的标题、版本、分级与日期；旧 meta
+    （含上一成功版本的解析产物 `text/blocks/page_count` 等）保留，本次基准
+    版本/状态/标题记入内部 attempt 快照。解析期间不把 Loader 结果写回旧行，
+    只有提交成功/失败时才落库，避免中断恢复后出现「旧切片 + 新标题」。
+  - **解析+切片阶段失败**：恢复原状态（通常 `indexed`），版本、标题、旧切片
+    与旧解析产物均不动，`error/error_type` 可查询，问答端仍能召回上一成功版本；
+    同步调用返回 400。失败重提的 Loader 不会收到旧 `text/blocks` 等产物。
+  - **提交阶段失败**（删旧切片→写新索引）：只能置 `failed`，旧切片可能已被删除，
+    并会清理该文档可能已写入的切片与统计（failed 内容不再被问答端检索），
+    需修正后重新提交。
+  - 标题优先级：本次显式 > 旧显式 > Loader/自动标题。重提不传标题时沿用旧显式
+    标题；旧为自动标题则允许本次解析标题更新；本次显式标题仅在提交成功后生效。
+- 失败与重启：「失败为终态」仅指**首次接入**（无上一成功版本）：需人工修正后
+  重新提交，不会自动重试。重提解析失败会回滚到基准状态（`base_status`，通常
+  `indexed`），`error/error_type` 可查，同样需要重新提交（不自动重试）。服务
+  进程启动后**首个依赖容器的 API 请求**时执行一次恢复（进程内容器双检锁单例，
+  冷启动并发请求只构建/恢复一次；无 lifespan 钩子）。恢复矩阵按 attempt 状态
+  精确判定：
+  - `pending`：重新入队，成功提交才版本 +1；
+  - `parsing` 且存在 attempt 且 `attempt.status != committing`（重提，无论基准
+    状态是 `indexed` 还是 `failed`）：恢复 `base_status` 与 `base_title`，记录
+    “服务重启中断”，旧版本/切片/解析产物不变（不清理索引），
+    `attempt.status=failed`；
+  - `parsing` 且无 attempt（首次接入）：置 `failed`；
+  - `indexing` 或 `attempt.status=committing`：置 `failed`，并 best-effort
+    清理该文档可能已写入的切片与统计（failed 内容不可检索；旧切片可能已删）。
+- 删除守卫：非终态（`pending/parsing/indexing`）文档删除返回 409
+  `ConflictError`，需等待接入完成或失败后再删；`indexed` 但带 `error` 表示上次
+  重提失败、上一成功版本仍在，可正常检索与删除。
+- 管理端「文档接入」页提交后即显示“已提交，正在接入”，每 2 秒轮询状态并在终态
+  展示结果或失败原因；在飞期间提交按钮禁用，服务端去重兜底。轮询保护：连续 5 次
+  状态查询失败自动停止轮询并恢复提交按钮；可点“停止等待”只停页面轮询（后台任务
+  继续）；超过 10 分钟仅提示耗时较长，不强制停止；终态 `indexed` 且带 `error`
+  表示本次重提失败、上一成功版本仍在。
+
+`deploy/start-api.ps1` 与 `deploy/start-local.ps1` 按 `FINRAG_UPLOAD_TEMP_DIR`
+（未设置则仓库 `data/tmp`）设置 `TEMP`/`TMP`/`TMPDIR`；`data/run-api.bat` 固定
+指向仓库 `data/tmp`；手动启动 API 时必须显式设置这三个变量，避免上传分块落到
+C 盘。
+
 ## 管理端登录与账号运维
 
 管理端启用登录门禁：未登录时不发起任何 API 请求；三员账号通过

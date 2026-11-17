@@ -1,10 +1,11 @@
 """文档与索引路由（F-01/F-03/F-09）：接入、列表、状态、删除、重建。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 
 from finrag_saturn.api.deps import get_container, get_management_user
 from finrag_saturn.api.schemas import (
+    AsyncIngestOut,
     DocumentCreate,
     DocumentOut,
     IndexRebuildRequest,
@@ -32,19 +33,93 @@ def create_document(
     user: User = Depends(get_management_user),
     container: Container = Depends(get_container),
 ) -> DocumentOut:
-    """登记并同步接入文档（pdf/docx/html/xlsx/csv/txt/md；OFD 明确报错）。"""
+    """登记并同步接入文档（pdf/docx/html/xlsx/csv/txt/md；OFD 明确报错）。
+
+    来源二选一：服务器路径 source_uri，或已上传文件 file_id（upload://<id>）。
+    同步请求经 ``IngestRunner.run_sync`` 与异步端点共享单 worker 队列和去重：
+    同源在飞期间不会重复解析，但可能排在已在飞的异步任务之后串行执行。
+    """
     container.authorizer.authorize(user, AuditAction.DOC_UPLOAD, payload.corpus_id)
-    document_id = container.ingest.ingest(
-        payload.source_uri,
-        corpus_id=payload.corpus_id,
-        title=payload.title,
-        data_level=payload.data_level,
-        created_by=user.id,
-        effective_date=payload.effective_date,
-        expiry_date=payload.expiry_date,
-        meta={"format": payload.format} if payload.format else None,
-    )
+    if payload.file_id:
+        document_id = container.ingest_runner.run_sync(
+            None,
+            file_id=payload.file_id,
+            corpus_id=payload.corpus_id,
+            title=payload.title,
+            data_level=payload.data_level,
+            created_by=user.id,
+            effective_date=payload.effective_date,
+            expiry_date=payload.expiry_date,
+            timeout=container.settings.ingest_sync_timeout,
+        )
+    else:
+        document_id = container.ingest_runner.run_sync(
+            payload.source_uri,
+            corpus_id=payload.corpus_id,
+            title=payload.title,
+            data_level=payload.data_level,
+            created_by=user.id,
+            effective_date=payload.effective_date,
+            expiry_date=payload.expiry_date,
+            meta={"format": payload.format} if payload.format else None,
+            timeout=container.settings.ingest_sync_timeout,
+        )
     return DocumentOut.model_validate(container.corpus.get_document(document_id))
+
+
+@router.post(
+    "/documents/async",
+    response_model=AsyncIngestOut,
+    status_code=202,
+    responses={
+        202: {
+            "description": "文档已登记并入队，后台异步接入",
+            "headers": {
+                "Location": {
+                    "description": "文档状态轮询路径",
+                    "schema": {"type": "string"},
+                }
+            },
+        }
+    },
+)
+def create_document_async(
+    payload: DocumentCreate,
+    response: Response,
+    user: User = Depends(get_management_user),
+    container: Container = Depends(get_container),
+) -> AsyncIngestOut:
+    """异步接入：登记 PENDING 并入队后立即返回 202。
+
+    解析/索引由后台单 worker 执行；状态通过 Location 指向的 /status 端点轮询。
+    同来源在飞期间重复提交返回同一 document_id，deduplicated=True。
+    """
+    container.authorizer.authorize(user, AuditAction.DOC_UPLOAD, payload.corpus_id)
+    if payload.file_id:
+        document_id, deduplicated = container.ingest_runner.enqueue(
+            None,
+            file_id=payload.file_id,
+            corpus_id=payload.corpus_id,
+            title=payload.title,
+            data_level=payload.data_level,
+            created_by=user.id,
+            effective_date=payload.effective_date,
+            expiry_date=payload.expiry_date,
+        )
+    else:
+        document_id, deduplicated = container.ingest_runner.enqueue(
+            payload.source_uri,
+            corpus_id=payload.corpus_id,
+            title=payload.title,
+            data_level=payload.data_level,
+            created_by=user.id,
+            effective_date=payload.effective_date,
+            expiry_date=payload.expiry_date,
+            meta={"format": payload.format} if payload.format else None,
+        )
+    view = container.corpus.get_document(document_id)
+    response.headers["Location"] = f"/api/v1/documents/{document_id}/status"
+    return AsyncIngestOut.model_validate({**view, "deduplicated": deduplicated})
 
 
 @router.get("/documents", response_model=list[DocumentOut])

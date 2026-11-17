@@ -1,17 +1,26 @@
 """语料管理用例（F-09）：文档全生命周期、解析质量报告与索引重建。"""
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from typing import Any
 
 from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
-from finrag_saturn.core.exceptions import NotFoundError
+from finrag_saturn.core.exceptions import ConflictError, NotFoundError
 from finrag_saturn.core.protocols import AuditLogger, Indexer
 from finrag_saturn.core.security.audit import AuditAction, AuditService
+from finrag_saturn.services.files_service import FilesService
 from finrag_saturn.types import Document, IndexStats, ParseStatus
 
+logger = logging.getLogger(__name__)
 
-def _document_view(doc: Document) -> dict[str, Any]:
+
+def _document_view(
+    doc: Document, *, original_name: str | None = None
+) -> dict[str, Any]:
+    # 解析产物只在成功索引后对外可见：提交失败/中断时 meta 可能残留本次
+    # 解析结果，但索引并未写入，不能把块数当作已生效数据展示。
+    indexed = doc.parse_status is ParseStatus.INDEXED
     return {
         "id": doc.id,
         "corpus_id": doc.corpus_id,
@@ -27,8 +36,11 @@ def _document_view(doc: Document) -> dict[str, Any]:
         "created_at": doc.created_at,
         "error": doc.meta.get("error"),
         "error_type": doc.meta.get("error_type"),
-        "page_count": doc.meta.get("page_count"),
-        "chunk_count": doc.meta.get("chunk_count"),
+        "page_count": doc.meta.get("page_count") if indexed else None,
+        "chunk_count": doc.meta.get("chunk_count") if indexed else None,
+        "file_id": doc.file_id,
+        "sha256": doc.sha256,
+        "original_name": original_name,
     }
 
 
@@ -39,14 +51,25 @@ class CorpusService:
         store: SqliteStore,
         indexer: Indexer,
         audit_logger: AuditLogger | None = None,
+        files: FilesService | None = None,
     ) -> None:
         self.store = store
         self.indexer = indexer
+        self.files = files
         self._audit = AuditService(audit_logger) if audit_logger is not None else None
+
+    def _view(self, doc: Document) -> dict[str, Any]:
+        """文档视图：补充原始文件名，供管理端识别同名重复上传。"""
+        original_name: str | None = None
+        if doc.file_id:
+            stored = self.store.get_file(doc.file_id)
+            if stored is not None:
+                original_name = stored.original_name
+        return _document_view(doc, original_name=original_name)
 
     def list_documents(self, *, corpus_id: str | None = None) -> list[dict[str, Any]]:
         return [
-            _document_view(doc)
+            self._view(doc)
             for doc in self.store.list_documents(corpus_id=corpus_id)
         ]
 
@@ -54,20 +77,51 @@ class CorpusService:
         doc = self.store.get_document(document_id)
         if doc is None:
             raise NotFoundError(f"文档不存在：{document_id}")
-        return _document_view(doc)
+        return self._view(doc)
 
     def delete_document(self, document_id: str, *, user_id: str = "system") -> None:
+        """删除文档行、切片与统计，随后释放孤立文件并写审计（删除是最终态）。
+
+        顺序与原因：
+        1. ``get_document`` 仅作 UX 前置守卫，先行给出 404/409 提示；
+        2. ``delete_document_if_terminal`` 用单条条件 DELETE 原子裁决「删除 vs
+           重提」：仅当行仍为 indexed/failed 时删除。行已被重提置为
+           pending/parsing/indexing 时返回 False（409），不破坏重提；删除赢得
+           裁决后，重提的后续条件写都会因行不存在而失败，不会再有新切片落库；
+        3. **行删除成功后**才清理索引切片并刷新统计：此时行已不存在，按
+           ``corpus_id`` 兜底刷新，doc_count/chunk_count 均归零，避免「先删索引、
+           行还在」时统计不下降。
+        索引清理抛错时行保持已删除并上抛异常，不回滚行（删除是最终态）。
+        """
         doc = self.store.get_document(document_id)
         if doc is None:
             raise NotFoundError(f"文档不存在：{document_id}")
-        self.indexer.delete_document(document_id)
-        self.store.delete_document(document_id)
+        if doc.parse_status not in {ParseStatus.INDEXED, ParseStatus.FAILED}:
+            raise ConflictError(
+                f"文档正在接入中（当前状态：{doc.parse_status.value}），"
+                "请等待接入完成或失败后再删除"
+            )
+        if not self.store.delete_document_if_terminal(document_id):
+            raise ConflictError("文档状态已变化（可能正在重新接入），请稍后重试")
+        try:
+            self.indexer.delete_document(document_id, corpus_id=doc.corpus_id)
+        except Exception:
+            logger.exception("文档行已删除，但清理索引切片失败：%s", document_id)
+            raise
+        file_deleted = False
+        if doc.file_id and self.files is not None:
+            file_deleted = self.files.release_if_orphan(doc.file_id)
         if self._audit is not None:
             self._audit.record(
                 user_id=user_id,
                 action=AuditAction.DOC_DELETE,
                 resource=document_id,
-                detail={"corpus_id": doc.corpus_id, "title": doc.title},
+                detail={
+                    "corpus_id": doc.corpus_id,
+                    "title": doc.title,
+                    "file_id": doc.file_id,
+                    "file_deleted": file_deleted,
+                },
             )
 
     def quality_report(self, corpus_id: str) -> dict[str, Any]:

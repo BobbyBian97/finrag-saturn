@@ -6,8 +6,9 @@ runtime_checkable 供测试与装配校验（仅校验成员存在性）。
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import Any, BinaryIO, ClassVar, Protocol, runtime_checkable
 
 from finrag_saturn.types import (
     AccessFilter,
@@ -51,7 +52,9 @@ class Indexer(Protocol):
     def upsert(self, chunks: Sequence[Chunk]) -> IndexStats:
         ...
 
-    def delete_document(self, document_id: str) -> None:
+    def delete_document(
+        self, document_id: str, *, corpus_id: str | None = None
+    ) -> None:
         ...
 
     def rebuild(self, corpus_id: str) -> IndexStats:
@@ -122,6 +125,41 @@ class Generator(Protocol):
         hits: Sequence[RetrievalHit],
         history: Sequence[ChatMessage] | None = None,
     ) -> Answer:
+        ...
+
+
+@runtime_checkable
+class StorageProvider(Protocol):
+    """文件存储抽象（local / minio）：不提供 get，仅以 materialize 桥接 Parser。
+
+    materialize 返回只读路径上下文：Local 零拷贝直接给出存储路径；MinIO 下载
+    到 dest_dir 下的临时目录，退出 with 时清理。
+    """
+
+    backend: ClassVar[str]  # "local" | "minio"
+
+    def put(self, key: str, data: BinaryIO, *, content_type: str = "") -> None:
+        ...
+
+    def open(self, key: str) -> BinaryIO:
+        ...
+
+    def materialize(
+        self,
+        key: str,
+        dest_dir: str | Path,
+        *,
+        filename: str | None = None,
+    ) -> AbstractContextManager[Path]:
+        ...
+
+    def delete(self, key: str) -> None:
+        ...
+
+    def exists(self, key: str) -> bool:
+        ...
+
+    def check_ready(self) -> None:
         ...
 
 

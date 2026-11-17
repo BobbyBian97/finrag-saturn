@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 
 from finrag_saturn.adapters.openai_compat.chat import OpenAICompatChatProvider
 from finrag_saturn.adapters.openai_compat.embedding import OpenAICompatEmbeddingProvider
@@ -17,19 +18,21 @@ from finrag_saturn.adapters.parsers.html import HtmlLoader
 from finrag_saturn.adapters.parsers.ofd import OfdLoader
 from finrag_saturn.adapters.parsers.pdf import PdfLoader
 from finrag_saturn.adapters.parsers.text import TextLoader
+from finrag_saturn.adapters.storage.local import LocalStorage
+from finrag_saturn.adapters.storage.minio import MinioStorage
 from finrag_saturn.adapters.stores.hybrid_index import (
     Bm25Retriever,
     HybridIndex,
     VectorRetriever,
 )
 from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
-from finrag_saturn.config import Settings
+from finrag_saturn.config import Settings, load_app_settings
 from finrag_saturn.core.generation.answer import GroundedGenerator
 from finrag_saturn.core.generation.refusal import RefusalPolicy
 from finrag_saturn.core.ingest.chunkers import FixedWindowChunker
 from finrag_saturn.core.ingest.loaders import LoaderRegistry
 from finrag_saturn.core.pipeline import QAPipeline
-from finrag_saturn.core.protocols import ChatProvider, EmbeddingProvider
+from finrag_saturn.core.protocols import ChatProvider, EmbeddingProvider, StorageProvider
 from finrag_saturn.core.retrieval.hybrid import HybridRetriever
 from finrag_saturn.core.retrieval.rerank import RerankStage
 from finrag_saturn.core.security.authz import RoleBasedAuthorizer
@@ -37,6 +40,8 @@ from finrag_saturn.core.security.password_policy import validate_password
 from finrag_saturn.core.security.passwords import hash_password
 from finrag_saturn.services.auth_service import AuthService
 from finrag_saturn.services.corpus_service import CorpusService
+from finrag_saturn.services.files_service import FilesService
+from finrag_saturn.services.ingest_runner import IngestRunner
 from finrag_saturn.services.ingest_service import IngestService
 from finrag_saturn.services.qa_service import QAService
 from finrag_saturn.services.session_service import SessionService
@@ -53,8 +58,11 @@ class Container:
     settings: Settings
     store: SqliteStore
     index: HybridIndex
+    storage: StorageProvider
     authorizer: RoleBasedAuthorizer
     ingest: IngestService
+    ingest_runner: IngestRunner
+    files: FilesService
     corpus: CorpusService
     sessions: SessionService
     qa: QAService
@@ -106,15 +114,38 @@ def _ensure_admin_password(store: SqliteStore, settings: Settings) -> None:
     )
 
 
+def _build_storage(settings: Settings) -> StorageProvider:
+    """按配置装配存储后端；minio 缺少依赖/配置时构造即报错，绝不降级 local。"""
+    if settings.storage_backend == "minio":
+        return MinioStorage(
+            endpoint=settings.storage_endpoint,
+            bucket=settings.storage_bucket,
+            access_key=settings.storage_access_key,
+            secret_key=settings.storage_secret_key,
+            region=settings.storage_region,
+            prefix=settings.storage_prefix,
+            use_path_style=settings.storage_use_path_style,
+            verify_tls=settings.storage_verify_tls,
+            auto_create_bucket=settings.storage_auto_create_bucket,
+            timeout=settings.storage_timeout,
+            max_retries=settings.storage_max_retries,
+        )
+    root = settings.storage_local_root or str(Path(settings.data_dir) / "files")
+    return LocalStorage(root)
+
+
 def build_container(
     settings: Settings | None = None,
     *,
     chat: ChatProvider | None = None,
     embedder: EmbeddingProvider | None = None,
+    storage: StorageProvider | None = None,
 ) -> Container:
-    """构建完整依赖图；chat/embedder 可注入（测试或本地替身）。"""
-    settings = settings or Settings.from_env()
+    """构建完整依赖图；chat/embedder/storage 可注入（测试或本地替身）。"""
+    settings = settings or load_app_settings()
     store = SqliteStore(settings.db_path)
+    storage = storage or _build_storage(settings)
+    temp_dir = settings.upload_temp_dir or str(Path(settings.data_dir) / "tmp")
 
     if embedder is None and settings.embedding_enable:
         embedder = OpenAICompatEmbeddingProvider(
@@ -177,20 +208,35 @@ def build_container(
     _ensure_admin_password(store, settings)
 
     auth = AuthService(store, settings=settings, audit_logger=store)
+    files = FilesService(
+        store=store,
+        storage=storage,
+        settings=settings,
+        temp_dir=temp_dir,
+        audit_logger=store,
+    )
+    ingest = IngestService(
+        loaders=_build_loaders(),
+        chunker=chunker,
+        indexer=index,
+        store=store,
+        policy=chunker.policy,
+        audit_logger=store,
+        storage=storage,
+        temp_dir=temp_dir,
+    )
     container = Container(
         settings=settings,
         store=store,
         index=index,
+        storage=storage,
         authorizer=authorizer,
-        ingest=IngestService(
-            loaders=_build_loaders(),
-            chunker=chunker,
-            indexer=index,
-            store=store,
-            policy=chunker.policy,
-            audit_logger=store,
+        ingest=ingest,
+        ingest_runner=IngestRunner(ingest),
+        files=files,
+        corpus=CorpusService(
+            store=store, indexer=index, audit_logger=store, files=files
         ),
-        corpus=CorpusService(store=store, indexer=index, audit_logger=store),
         sessions=SessionService(store),
         qa=QAService(pipeline),
         auth=auth,

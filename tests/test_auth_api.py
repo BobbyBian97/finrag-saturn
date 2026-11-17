@@ -54,6 +54,7 @@ def _make_api(tmp_path, *, trust_proxy: bool = False):
         embedding_enable=False,
         rerank_enable=False,
         api_key="test",
+        storage_backend="local",
         trust_proxy=trust_proxy,
     )
     container = build_container(settings, chat=FakeChat(), embedder=None)

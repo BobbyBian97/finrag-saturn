@@ -11,6 +11,12 @@ from finrag_saturn.types import Document
 class OfdLoader(Loader):
     formats = frozenset({"ofd"})
 
+    def preflight(self) -> None:
+        """登记前预检：格式明确不支持时立即拒绝，不留下 PENDING 文档行。"""
+        raise UnsupportedFormatError(
+            "OFD 格式一期不支持（FRS-RA-003 4.1），待二期评估解析方案"
+        )
+
     def load(self, source: str | Path, *, meta: dict | None = None) -> Document:
         raise UnsupportedFormatError(
             "OFD 格式一期不支持（FRS-RA-003 4.1），待二期评估解析方案"

@@ -18,6 +18,7 @@ from finrag_saturn.types import (
     Document,
     ParseStatus,
     PermissionGrant,
+    StoredFile,
     User,
 )
 
@@ -62,6 +63,38 @@ def test_document_roundtrip_and_status(store) -> None:
 
     with pytest.raises(NotFoundError):
         store.update_parse_status("missing", ParseStatus.PARSING)
+
+
+def test_delete_document_if_terminal_only_deletes_terminal_rows(store) -> None:
+    for status in (ParseStatus.PENDING, ParseStatus.PARSING, ParseStatus.INDEXING):
+        doc = _doc(f"doc-{status.value}")
+        doc.parse_status = status
+        store.save_document(doc)
+        assert store.delete_document_if_terminal(doc.id) is False
+        kept = store.get_document(doc.id)
+        assert kept is not None and kept.parse_status is status
+
+    indexed = _doc("doc-indexed")
+    indexed.parse_status = ParseStatus.INDEXED
+    store.save_document(indexed)
+    assert store.delete_document_if_terminal("doc-indexed") is True
+    assert store.get_document("doc-indexed") is None
+
+    failed = _doc("doc-failed")
+    failed.parse_status = ParseStatus.FAILED
+    store.save_document(failed)
+    assert store.delete_document_if_terminal("doc-failed") is True
+    assert store.get_document("doc-failed") is None
+
+    # 不存在：返回 False，不抛异常。
+    assert store.delete_document_if_terminal("missing-doc") is False
+    # 非终态三行仍在，终态两行已删除。
+    assert store.count_documents() == 3
+    assert {doc.parse_status for doc in store.list_documents()} == {
+        ParseStatus.PENDING,
+        ParseStatus.PARSING,
+        ParseStatus.INDEXING,
+    }
 
 
 def test_chunks_vectors_and_delete(store) -> None:
@@ -411,5 +444,149 @@ def test_audit_hash_chain_detects_tail_truncation(tmp_path) -> None:
     try:
         assert reopened.verify_audit_chain() is False
         assert reopened.query(action="QUERY")
+    finally:
+        reopened.close()
+
+
+def test_file_records_roundtrip_and_dedupe(store) -> None:
+    sha = "a" * 64
+    record = StoredFile(
+        id="f1",
+        sha256=sha,
+        storage_backend="local",
+        storage_key=f"finrag/{sha[:2]}/{sha}",
+        original_name="报告.txt",
+        content_type="text/plain",
+        size_bytes=12,
+        created_by="admin",
+    )
+    assert store.save_file(record) is True
+    loaded = store.get_file("f1")
+    assert loaded is not None
+    assert loaded.sha256 == sha
+    assert loaded.storage_backend == "local"
+    assert loaded.original_name == "报告.txt"
+    assert loaded.content_type == "text/plain"
+    assert loaded.size_bytes == 12
+    assert loaded.created_by == "admin"
+    assert loaded.created_at is not None
+    assert store.get_file_by_sha(sha, "local").id == "f1"
+    assert store.get_file_by_sha(sha, "minio") is None
+
+    duplicate = StoredFile(
+        id="f2",
+        sha256=sha,
+        storage_backend="local",
+        storage_key="finrag/aa/other",
+        original_name="重复.txt",
+    )
+    assert store.save_file(duplicate) is False
+    assert store.get_file("f2") is None
+    assert store.get_file("f1").original_name == "报告.txt"
+
+    other_backend = StoredFile(
+        id="f3",
+        sha256=sha,
+        storage_backend="minio",
+        storage_key=f"finrag/{sha[:2]}/{sha}",
+        original_name="报告.txt",
+    )
+    assert store.save_file(other_backend) is True
+    assert store.get_file_by_sha(sha, "minio").id == "f3"
+
+    store.delete_file("f3")
+    assert store.get_file("f3") is None
+
+
+def test_document_file_link_and_reference_count(store) -> None:
+    record = StoredFile(
+        id="f1",
+        sha256="b" * 64,
+        storage_backend="local",
+        storage_key="finrag/bb/" + "b" * 64,
+        original_name="三季报.txt",
+    )
+    store.save_file(record)
+    doc = _doc()
+    doc.file_id = record.id
+    doc.sha256 = record.sha256
+    store.save_document(doc)
+
+    loaded = store.get_document(doc.id)
+    assert loaded is not None
+    assert loaded.file_id == record.id
+    assert loaded.sha256 == record.sha256
+    assert store.count_documents_by_file(record.id) == 1
+    store.delete_document(doc.id)
+    assert store.count_documents_by_file(record.id) == 0
+
+
+def test_legacy_documents_migration_adds_file_columns(tmp_path) -> None:
+    db_path = str(tmp_path / "legacy-docs.db")
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            corpus_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            source_uri TEXT NOT NULL,
+            format TEXT NOT NULL,
+            data_level TEXT NOT NULL,
+            parse_status TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            meta TEXT NOT NULL DEFAULT '{}',
+            effective_date TEXT,
+            expiry_date TEXT,
+            created_by TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO documents
+            (id, corpus_id, title, source_uri, format, data_level, parse_status,
+             version, meta, created_by, created_at)
+        VALUES ('legacy', 'research', '旧报表', 'research/old.txt', 'txt',
+                'internal', 'indexed', 1, '{}', 'admin', '2026-01-01T00:00:00+00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteStore(db_path)
+    try:
+        columns = {row[1] for row in store._query("PRAGMA table_info(documents)")}
+        assert {"file_id", "sha256"} <= columns
+        legacy = store.get_document("legacy")
+        assert legacy is not None
+        assert legacy.title == "旧报表" and legacy.version == 1
+        assert legacy.file_id is None and legacy.sha256 is None
+        indexes = {
+            row["name"] for row in store._query("PRAGMA index_list(documents)")
+        }
+        assert "idx_documents_file" in indexes
+        assert store.count_documents() == 1
+
+        record = StoredFile(
+            id="f-legacy",
+            sha256="c" * 64,
+            storage_backend="local",
+            storage_key="finrag/cc/" + "c" * 64,
+            original_name="旧报表.txt",
+        )
+        store.save_file(record)
+        legacy.file_id = record.id
+        legacy.sha256 = record.sha256
+        store.save_document(legacy)
+        assert store.count_documents_by_file(record.id) == 1
+    finally:
+        store.close()
+
+    # 重复打开幂等：列与数据均保留。
+    reopened = SqliteStore(db_path)
+    try:
+        columns = {row[1] for row in reopened._query("PRAGMA table_info(documents)")}
+        assert {"file_id", "sha256"} <= columns
+        reloaded = reopened.get_document("legacy")
+        assert reloaded is not None and reloaded.file_id == "f-legacy"
+        assert reopened.count_documents() == 1
     finally:
         reopened.close()

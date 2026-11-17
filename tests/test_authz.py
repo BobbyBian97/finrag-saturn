@@ -129,3 +129,22 @@ def test_three_power_action_matrix(role: str) -> None:
     assert {event.detail["attempted_action"] for event in logger.events} == {
         action for action, allowed in _MATRIX[role].items() if not allowed
     }
+
+
+@pytest.mark.parametrize(
+    "role,allowed",
+    [("sysadmin", True), ("secadmin", False), ("auditor", False), ("", False)],
+)
+def test_file_upload_action_matrix(role: str, allowed: bool) -> None:
+    logger = FakeAuditLogger()
+    authorizer = RoleBasedAuthorizer(audit_logger=logger)
+    user = _user(role)
+    if allowed:
+        authorizer.authorize(user, AuditAction.FILE_UPLOAD, "files")
+        assert logger.events == []
+    else:
+        with pytest.raises(PermissionDeniedError):
+            authorizer.authorize(user, AuditAction.FILE_UPLOAD, "files")
+        assert logger.events[-1].action == AuditAction.AUTH_DENY
+        assert logger.events[-1].detail["attempted_action"] == AuditAction.FILE_UPLOAD
+        assert logger.events[-1].outcome == "denied"

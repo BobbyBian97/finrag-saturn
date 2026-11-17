@@ -40,6 +40,7 @@ def api(tmp_path):
         embedding_enable=False,
         rerank_enable=False,
         api_key="test",
+        storage_backend="local",
     )
     container = build_container(settings, chat=FakeChat(), embedder=None)
     _seed_user(container, "sec1", "secadmin")
@@ -264,6 +265,7 @@ def test_last_enabled_secadmin_protection(tmp_path) -> None:
         embedding_enable=False,
         rerank_enable=False,
         api_key="test",
+        storage_backend="local",
     )
     container = build_container(settings, chat=FakeChat(), embedder=None)
     try:

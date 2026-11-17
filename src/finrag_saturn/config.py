@@ -1,8 +1,14 @@
-"""配置：Settings 数据类 + FINRAG_ 前缀环境变量解析。零框架依赖（NF-07/NF-08）。"""
+"""配置：Settings 数据类 + FINRAG_ 前缀环境变量 / .env 解析。零框架依赖（NF-07/NF-08）。
+
+.env 仅由应用入口经 ``load_app_settings()`` 加载；``Settings.from_env()`` 默认不读
+当前目录 .env，真实环境变量始终优先，且加载过程不写入 ``os.environ``。
+"""
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field, fields
+from pathlib import Path
+from urllib.parse import urlparse
 
 _PREFIX = "FINRAG_"
 
@@ -27,9 +33,61 @@ _INT_FIELDS = frozenset({
     "auth_max_failures",
     "auth_lock_minutes",
     "password_rotation_days",
+    "max_upload_bytes",
+    "storage_max_retries",
 })
-_FLOAT_FIELDS = frozenset({"refusal_min_score", "timeout"})
-_BOOL_FIELDS = frozenset({"embedding_enable", "rerank_enable", "trust_proxy"})
+_FLOAT_FIELDS = frozenset(
+    {"refusal_min_score", "timeout", "storage_timeout", "ingest_sync_timeout"}
+)
+_BOOL_FIELDS = frozenset({
+    "embedding_enable",
+    "rerank_enable",
+    "trust_proxy",
+    "storage_use_path_style",
+    "storage_verify_tls",
+    "storage_auto_create_bucket",
+    "storage_delete_on_document_delete",
+})
+_STORAGE_BACKENDS = frozenset({"local", "minio"})
+
+
+def _strip_env_comment(raw_value: str) -> str:
+    """剥离引号外的行内注释：``#`` 仅在其前为空白时视为注释起点。"""
+    quote = ""
+    for index, char in enumerate(raw_value):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in {"'", '"'}:
+            quote = char
+        elif char == "#" and index > 0 and raw_value[index - 1].isspace():
+            return raw_value[:index]
+    return raw_value
+
+
+def _read_env_file(path: str | Path) -> dict[str, str]:
+    """读取 FINRAG_ 前缀的 KEY=VALUE 文件；不修改进程环境。
+
+    支持 UTF-8 BOM、空行、# 注释、``export`` 前缀、单/双引号与行内 " #" 注释。
+    先剥离引号外的行内注释，再去成对引号，避免 ``KEY="a b" # note`` 把引号留在值里。
+    """
+    values: dict[str, str] = {}
+    with open(path, encoding="utf-8-sig") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            key, separator, raw_value = line.partition("=")
+            key = key.strip()
+            if not separator or not key.startswith(_PREFIX):
+                continue
+            value = _strip_env_comment(raw_value).strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                value = value[1:-1]
+            values[key[len(_PREFIX):].lower()] = value
+    return values
 
 
 @dataclass(frozen=True)
@@ -81,6 +139,26 @@ class Settings:
     api_base_url: str = "http://127.0.0.1:8000"
     timeout: float = 60.0
     max_retries: int = 3
+    # 同步接入端点最多等待时长（秒）；超时返回 400，后台任务继续执行。
+    ingest_sync_timeout: float = 900.0
+
+    # 文件存储（管理端上传；minio 默认，改配置切 local）
+    storage_backend: str = "minio"
+    storage_local_root: str = ""  # 留空 {data_dir}/files
+    storage_endpoint: str = "http://127.0.0.1:9000"  # MinIO/S3：http(s)://host:port
+    storage_bucket: str = "finrag"
+    storage_access_key: str = field(default="", repr=False)
+    storage_secret_key: str = field(default="", repr=False)
+    storage_region: str = "us-east-1"
+    storage_use_path_style: bool = True
+    storage_verify_tls: bool = True
+    storage_prefix: str = "finrag"
+    storage_auto_create_bucket: bool = True
+    storage_delete_on_document_delete: bool = False
+    storage_timeout: float = 5.0  # MinIO 连接/读取超时（秒），避免宕机时长时间阻塞
+    storage_max_retries: int = 1  # botocore 重试次数（max_attempts）
+    max_upload_bytes: int = 52428800  # 50 MiB
+    upload_temp_dir: str = ""  # 留空 {data_dir}/tmp；禁止系统临时目录
 
     def __post_init__(self) -> None:
         if self.audit_retention_days < AUDIT_RETENTION_MIN_DAYS:
@@ -88,13 +166,70 @@ class Settings:
                 "FINRAG_AUDIT_RETENTION_DAYS 不得低于 "
                 f"{AUDIT_RETENTION_MIN_DAYS} 天（等保三级审计留存要求）"
             )
+        if self.storage_backend not in _STORAGE_BACKENDS:
+            raise ValueError(
+                f"FINRAG_STORAGE_BACKEND 仅支持 local|minio，当前：{self.storage_backend}"
+            )
+        if self.max_upload_bytes <= 0:
+            raise ValueError("FINRAG_MAX_UPLOAD_BYTES 必须为正整数")
+        if ".." in self.storage_prefix:
+            raise ValueError("FINRAG_STORAGE_PREFIX 不得包含 ..")
+        if self.storage_timeout <= 0:
+            raise ValueError("FINRAG_STORAGE_TIMEOUT 必须为正数（秒）")
+        if self.storage_max_retries < 0:
+            raise ValueError("FINRAG_STORAGE_MAX_RETRIES 不得为负数")
+        if self.ingest_sync_timeout <= 0:
+            raise ValueError(
+                "FINRAG_INGEST_SYNC_TIMEOUT 必须为正数（秒）"
+            )
+        if self.storage_endpoint:
+            endpoint = urlparse(self.storage_endpoint)
+            if (
+                "@" in endpoint.netloc
+                or endpoint.username is not None
+                or endpoint.password is not None
+            ):
+                # 错误信息不得回显端点（其中可能含密码）。
+                raise ValueError(
+                    "FINRAG_STORAGE_ENDPOINT 不得包含用户名或密码；"
+                    "MinIO 凭据请使用 FINRAG_STORAGE_ACCESS_KEY/FINRAG_STORAGE_SECRET_KEY"
+                )
+        if self.storage_backend == "minio":
+            # 凭据不在此处强制：默认后端为 minio 时仍需允许仅凭 Settings() 启动，
+            # 缺失凭据由 MinioStorage 构造时给出可操作报错。
+            missing = [
+                name
+                for name, value in (
+                    ("FINRAG_STORAGE_ENDPOINT", self.storage_endpoint),
+                    ("FINRAG_STORAGE_BUCKET", self.storage_bucket),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(
+                    "MinIO 后端缺少必填配置：" + "、".join(missing)
+                )
+            parsed = urlparse(self.storage_endpoint)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ValueError(
+                    "FINRAG_STORAGE_ENDPOINT 必须是 http(s):// 开头的完整地址，"
+                    f"当前：{self.storage_endpoint}"
+                )
 
     @classmethod
-    def from_env(cls) -> Settings:
-        """从 FINRAG_ 前缀环境变量构造；未设置项取默认值。"""
+    def from_env(cls, env_file: str | Path | None = None) -> Settings:
+        """从 FINRAG_ 环境变量构造；可选 env_file 作为低优先级来源。
+
+        优先级：os.environ > env_file > 默认值。空字符串仍视为未设置。
+        无参调用不会自动读取当前目录 .env（应用入口用 load_app_settings）。
+        """
+        file_values = _read_env_file(env_file) if env_file is not None else {}
         values: dict[str, object] = {}
         for f in fields(cls):
-            raw = os.environ.get(_PREFIX + f.name.upper())
+            env_name = _PREFIX + f.name.upper()
+            raw = os.environ.get(env_name)
+            if raw is None or raw == "":
+                raw = file_values.get(f.name)
             if raw is None or raw == "":
                 continue
             if f.name in _BOOL_FIELDS:
@@ -106,3 +241,17 @@ class Settings:
             else:
                 values[f.name] = raw
         return cls(**values)  # type: ignore[arg-type]
+
+
+def load_app_settings() -> Settings:
+    """应用入口加载配置：显式 FINRAG_ENV_FILE > 当前目录 .env > 纯环境变量。"""
+    explicit = os.environ.get("FINRAG_ENV_FILE", "").strip()
+    if explicit:
+        path = Path(explicit)
+        if not path.is_file():
+            raise ValueError(f"FINRAG_ENV_FILE 指定的文件不存在：{explicit}")
+        return Settings.from_env(path)
+    default = Path.cwd() / ".env"
+    if default.is_file():
+        return Settings.from_env(default)
+    return Settings.from_env()

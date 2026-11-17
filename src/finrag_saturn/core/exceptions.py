@@ -37,5 +37,9 @@ class ValidationError(FinragError):
     """业务参数校验失败（口令策略/角色取值等），对外 400。"""
 
 
+class FileTooLargeError(ValidationError):
+    """上传文件超过大小上限，对外 413。"""
+
+
 class ConflictError(FinragError):
     """唯一性冲突（用户名重复等），对外 409。"""
