@@ -75,22 +75,24 @@ html, body, .stApp, [data-testid="stAppViewContainer"] {
   background-attachment: fixed;
 }
 [data-testid="stHeader"] { background: transparent; }
-[data-testid="stDecoration"] { display: none; }
 [data-testid="stAppDeployButton"] { display: none; }
-[data-testid="stToolbar"] { right: 1rem; }
 
 /* ---------- Streamlit 右上角控件中文化 ---------- */
 [data-testid="stMainMenuItem-rerun"] [data-testid="stMainMenuItemLabel"],
 [data-testid="stMainMenuItem-clearCache"] [data-testid="stMainMenuItemLabel"],
 [data-testid="stMainMenuItem-print"] [data-testid="stMainMenuItemLabel"],
-[data-testid="stMainMenuItem-recordScreencast"] [data-testid="stMainMenuItemLabel"] {
+[data-testid="stMainMenuItem-recordScreencast"] [data-testid="stMainMenuItemLabel"],
+[data-testid="stMainMenuItem-about"] [data-testid="stMainMenuItemLabel"] {
   font-size: 0;
 }
 [data-testid="stMainMenuItem-rerun"] [data-testid="stMainMenuItemLabel"]::after,
 [data-testid="stMainMenuItem-clearCache"] [data-testid="stMainMenuItemLabel"]::after,
 [data-testid="stMainMenuItem-print"] [data-testid="stMainMenuItemLabel"]::after,
-[data-testid="stMainMenuItem-recordScreencast"] [data-testid="stMainMenuItemLabel"]::after {
+[data-testid="stMainMenuItem-recordScreencast"] [data-testid="stMainMenuItemLabel"]::after,
+[data-testid="stMainMenuItem-about"] [data-testid="stMainMenuItemLabel"]::after {
+  font-family: var(--fs-font-sans);
   font-size: 0.875rem;
+  font-weight: 500;
   line-height: 1.4;
   white-space: nowrap;
   color: var(--fs-text);
@@ -107,47 +109,43 @@ html, body, .stApp, [data-testid="stAppViewContainer"] {
 [data-testid="stMainMenuItem-recordScreencast"] [data-testid="stMainMenuItemLabel"]::after {
   content: "录制屏幕";
 }
+[data-testid="stMainMenuItem-about"] [data-testid="stMainMenuItemLabel"]::after {
+  content: "关于";
+}
+/* 自动重跑是开关项：标签为按钮内的裸文本节点，无 Label 容器可挂伪元素 */
 [data-testid="stMainMenuItem-autoRerun"] { font-size: 0; }
 [data-testid="stMainMenuItem-autoRerun"]::before {
   content: "自动重跑";
+  font-family: var(--fs-font-sans);
   font-size: 0.875rem;
+  font-weight: 500;
   line-height: 1.4;
   white-space: nowrap;
   color: var(--fs-text);
 }
+/* 产品仅提供深色主题：隐藏主题切换器 */
+[data-testid="stThemeSwitcher"] { display: none; }
 [data-testid="stMainMenuPopover"] div:has(> .stMenuVersionCopyButton) > span {
   font-size: 0;
 }
 [data-testid="stMainMenuPopover"] div:has(> .stMenuVersionCopyButton) > span::after {
   content: "由 Streamlit 驱动";
+  font-family: var(--fs-font-sans);
   font-size: 0.72rem;
+  font-weight: 500;
   letter-spacing: 0.02em;
   color: var(--fs-muted);
 }
 .stMenuVersionCopyButton { display: none; }
 
-/* 运行状态：中文状态词与停止按钮 */
-[data-testid="stStatusWidgetRunningIcon"] { display: none; }
-[data-testid="stStatusWidget"] > div > span::before {
-  content: "运行中";
-  margin-right: 0.55rem;
-  color: var(--fs-muted);
-  font-size: 0.8rem;
-  letter-spacing: 0.04em;
-}
-[data-testid="stStatusWidget"] button { font-size: 0; }
-[data-testid="stStatusWidget"] button::after {
-  content: "停止";
-  font-size: 0.8rem;
-  letter-spacing: 0.02em;
-  color: var(--fs-text);
-}
+/* 运行状态统一隐藏：加载反馈放在交互框上，与问答端一致 */
+[data-testid="stStatusWidget"] { display: none !important; }
 
 [data-testid="stMainBlockContainer"],
 .block-container {
   width: 100%;
   max-width: var(--fs-max-width);
-  padding: 2.4rem 2.2rem 5.5rem;
+  padding: calc(3.75rem + 1.25rem) 2.2rem 5.5rem;
   margin: 0 auto;
 }
 
@@ -159,18 +157,24 @@ h1, h2, h3, h4, h5, h6 {
   font-family: var(--fs-font-sans);
   letter-spacing: -0.01em;
 }
+[data-testid="stMarkdownContainer"] { font-family: var(--fs-font-sans); }
 [data-testid="stMarkdownContainer"] h1,
 [data-testid="stMarkdownContainer"] h2,
 [data-testid="stMarkdownContainer"] h3,
-[data-testid="stMarkdownContainer"] h4 {
+[data-testid="stMarkdownContainer"] h4,
+[data-testid="stMarkdownContainer"] h5,
+[data-testid="stMarkdownContainer"] h6 {
   color: var(--fs-text);
+  font-family: var(--fs-font-sans);
 }
 [data-testid="stMarkdownContainer"] p {
   color: var(--fs-text-body);
+  font-family: var(--fs-font-sans);
   line-height: 1.65;
 }
 [data-testid="stMarkdownContainer"] li {
   color: var(--fs-text-body);
+  font-family: var(--fs-font-sans);
   line-height: 1.65;
 }
 [data-testid="stMarkdownContainer"] strong { color: var(--fs-text); }
@@ -275,15 +279,18 @@ h1, h2, h3, h4, h5, h6 {
 .fs-hero__eyebrow {
   margin-bottom: 0.35rem;
   color: var(--fs-gold);
+  font-family: var(--fs-font-sans);
   font-size: 0.68rem;
   font-weight: 600;
   letter-spacing: 0.24em;
   text-transform: uppercase;
 }
-.fs-hero__title {
+/* Streamlit 的标题规则（class + h1）特异性高于裸类名，需用复合选择器接管 */
+[data-testid="stMarkdownContainer"] .fs-hero__title {
   margin: 0;
   padding: 0;
   color: var(--fs-text);
+  font-family: var(--fs-font-sans);
   font-size: clamp(1.9rem, 3.2vw, 2.7rem);
   font-weight: 650;
   line-height: 1.06;
@@ -293,9 +300,10 @@ h1, h2, h3, h4, h5, h6 {
 .fs-hero__title .fs-hero__accent { color: var(--fs-gold-bright); }
 .fs-hero__title [data-testid="stHeaderActionElements"],
 .fs-gate__title [data-testid="stHeaderActionElements"] { display: none; }
-.fs-hero__tagline {
+[data-testid="stMarkdownContainer"] .fs-hero__tagline {
   margin: 0.5rem 0 0;
   color: var(--fs-muted);
+  font-family: var(--fs-font-sans);
   font-size: 0.94rem;
   letter-spacing: 0.04em;
 }
@@ -313,9 +321,10 @@ h1, h2, h3, h4, h5, h6 {
   border-radius: var(--fs-radius-pill);
   background: var(--fs-gold-soft);
   color: var(--fs-gold-bright);
+  font-family: var(--fs-font-sans);
   font-size: 0.68rem;
-  font-weight: 500;
-  letter-spacing: 0.08em;
+  font-weight: 600;
+  letter-spacing: 0.12em;
   white-space: nowrap;
 }
 
@@ -327,6 +336,7 @@ h1, h2, h3, h4, h5, h6 {
   padding: 2px 0 14px;
   margin-bottom: 8px;
   border-bottom: 1px solid var(--fs-line);
+  font-family: var(--fs-font-sans);
 }
 .fs-side-brand__mark {
   flex: 0 0 auto;
@@ -1098,14 +1108,16 @@ h1, h2, h3, h4, h5, h6 {
 /* ---------- 响应式 ---------- */
 @media (max-width: 900px) {
   [data-testid="stMainBlockContainer"],
-  .block-container { padding: 1.6rem 1rem 4.5rem; }
+  .block-container { padding: calc(3.75rem + 0.75rem) 1rem 4.5rem; }
   .fs-hero {
     flex-wrap: wrap;
     gap: 16px;
     padding: 20px;
   }
   .fs-hero__mark { width: 84px; height: 84px; }
-  .fs-hero__title { font-size: clamp(1.7rem, 7vw, 2.2rem); }
+  [data-testid="stMarkdownContainer"] .fs-hero__title {
+    font-size: clamp(1.7rem, 7vw, 2.2rem);
+  }
   .fs-hero__chips {
     margin-left: 0;
     max-width: none;
