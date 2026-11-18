@@ -2,10 +2,11 @@
 """生成《架构图-切片改造方案》drawio 源文件（单页，方案级数据流）。
 
 drawio 为图形主源（app.diagrams.net 或桌面版可直接编辑），PNG 为导出产物。
-图中覆盖一期 P0-1..P0-4 的完整链路：
+图中覆盖阶段 1 P0-1..P0-4 与阶段 2 P0-5/P0-6 的完整链路：
 上传 → 解析 blocks → 结构识别 → 切分三分支（表格/结构/窗口）
 → anchor 元数据 → 上下文前缀 → embedding / BM25 / prompt → 测试与验收门。
-P0-5（生成端预算）与 P0-6（接入前校验）以虚线标注为阶段 2。
+P0-5（生成端预算）与 P0-6（接入前校验）为阶段 2（2026-11-17 已实施），
+以冰蓝虚线区分于阶段 1 主链路。
 
 坐标约定：matplotlib 设计坐标（左下原点），S=10 缩放到 drawio 页面像素（Y 翻转）。
 
@@ -183,7 +184,7 @@ class Page:
 p = Page(440, 272)
 p.bg()
 p.brand(19, 262, scale=0.85)
-p.text_cell(40, 263, "FinRAG-Saturn · 切片改造方案（P0-1..P0-4）", fs(18), C["text"],
+p.text_cell(40, 263, "FinRAG-Saturn · 切片改造方案（P0-1..P0-6）", fs(18), C["text"],
             weight=True, align="left", w=2200, h=50, anchor="left")
 p.text_cell(40, 257,
             "上传 → 解析 blocks → 结构识别 → 表格/结构/窗口三分支 → anchor → 上下文前缀 → embedding / BM25 / prompt",
@@ -349,7 +350,7 @@ phase2_edge = (
     f"labelBackgroundColor={C['night']};"
 )
 p.rect_cell(10, 136, 112, 16, C["surface"], **phase2_style,
-            value=f'<b><font color="{C["ice"]}">阶段 2 · P0-6 接入前校验</font></b><br/>'
+            value=f'<b><font color="{C["ice"]}">阶段 2（已实施）· P0-6 接入前校验</font></b><br/>'
                   f'{sub(C["body"], fs(7.5), "chunk 数 / 最大 token / 表头 / section 覆盖 / 数值多重集 → 审计 detail")}',
             size=fs(8.5), align="left", spacing_left=6)
 p.rect_cell(128, 136, 110, 16, C["surface"], **phase2_style,
@@ -359,7 +360,7 @@ p.rect_cell(128, 136, 110, 16, C["surface"], **phase2_style,
 p.edge((p.X(122), p.Y(144)), (p.X(128), p.Y(144)), phase2_edge)
 
 p.rect_cell(10, 114, 112, 16, C["surface"], **phase2_style,
-            value=f'<b><font color="{C["ice"]}">阶段 2 · P0-5 生成预算</font></b><br/>'
+            value=f'<b><font color="{C["ice"]}">阶段 2（已实施）· P0-5 生成预算</font></b><br/>'
                   f'{sub(C["body"], fs(7.5), "max_context_chars 裁剪 + 相邻重叠去重 + Citation 对齐")}',
             size=fs(8.5), align="left", spacing_left=6)
 p.rect_cell(128, 114, 110, 16, C["surface"], **phase2_style,
@@ -391,7 +392,7 @@ for x_, title_, body_ in inv:
 
 # ---------------- 验收门 ----------------
 gates = (
-    (10, "回归门", "207+新增全过 · ruff check src 0 告警"),
+    (10, "回归门", "全量 396 passed · ruff check src 0 告警"),
     (97, "语料门", "82K ≤1275/块 · 表头重复 · 数值 missing=0"),
     (184, "结构门", "DOCX 路径正确 ≥80% · PDF carry ≥60%（99.7%）"),
     (271, "性能门", "真实 10.9MB ≤2s（实测 0.29–0.55s）"),
@@ -413,12 +414,12 @@ p.edge((p.X(307), p.Y(154)), (p.X(291.5), p.Y(42)), gate_style,
        points=((p.X(291.5), p.Y(154)),))
 
 p.text_cell(430, 12,
-            "FRS-RA-003 F-02 · 源文件：core/ingest/{chunkers,headings,context,tokens,tables,windows}.py · "
-            "方案全文 reports/chunking-agent2-plan.md",
+            "FRS-RA-003 F-02 · 源文件：core/ingest/{chunkers,headings,context,tokens,tables,windows,quality}.py · "
+            "core/generation/budget.py · 方案全文 reports/chunking-agent2-plan.md",
             fs(8), C["muted"], align="right", w=2600, h=26, anchor="right")
 p.text_cell(10, 12,
             "阶段 1（必做）：P0-1 表格行组 · P0-2 上下文前缀 · P0-3 结构识别 · P0-4 token 预算；"
-            "阶段 2（虚线）：P0-5 生成预算 · P0-6 接入前校验；异步 /documents/async 与同步共用 chunker",
+            "阶段 2（已实施，虚线）：P0-5 生成预算 · P0-6 接入前校验；异步 /documents/async 与同步共用 chunker",
             fs(8), C["muted"], align="left", w=2800, h=26, anchor="left")
 
 
