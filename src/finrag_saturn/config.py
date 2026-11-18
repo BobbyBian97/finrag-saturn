@@ -68,6 +68,22 @@ _BOOL_FIELDS = frozenset({
     "stream_enable",
 })
 _STORAGE_BACKENDS = frozenset({"local", "minio"})
+_ENV_ALIASES = {
+    "prod": "prod",
+    "production": "prod",
+    "dev": "dev",
+    "development": "dev",
+}
+
+
+def _normalize_env(value: str) -> str:
+    """env 取值统一小写并折叠别名（production→prod）。
+
+    prod 分支控制 fail-closed 身份、/docs 关闭等安全行为，绝不能因
+    ``FINRAG_ENV=PROD/production`` 之类拼写差异静默退化为 dev。
+    """
+    normalized = (value or "").strip().lower()
+    return _ENV_ALIASES.get(normalized, normalized)
 
 
 def _strip_env_comment(raw_value: str) -> str:
@@ -198,6 +214,9 @@ class Settings:
     upload_temp_dir: str = ""  # 留空 {data_dir}/tmp；禁止系统临时目录
 
     def __post_init__(self) -> None:
+        normalized_env = _normalize_env(self.env)
+        if normalized_env != self.env:
+            object.__setattr__(self, "env", normalized_env)
         if self.chunk_size < 1:
             raise ValueError("FINRAG_CHUNK_SIZE 必须 ≥1")
         if self.chunk_overlap < 0 or (

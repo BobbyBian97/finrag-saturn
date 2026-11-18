@@ -27,7 +27,11 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
 def _is_secure_request(request: Request) -> bool:
-    """直连 https 或可信反代声明 X-Forwarded-Proto=https 时加 Secure。"""
+    """直连 https 或可信反代声明 X-Forwarded-Proto=https 时加 Secure。
+
+    注：该头仅影响本响应 Set-Cookie 的 Secure 属性，不参与身份/限流判定，
+    故不要求 FINRAG_TRUST_PROXY；信任边界见 deps.security_context。
+    """
     if request.url.scheme == "https":
         return True
     return request.headers.get("x-forwarded-proto", "").strip().lower() == "https"

@@ -65,6 +65,16 @@ def test_auth_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.admin_password == "Str0ng-Passw0rd!"
 
 
+def test_env_normalized_case_and_alias() -> None:
+    # prod 分支是安全开关（fail-closed 身份、/docs 关闭），拼写差异不得退化。
+    assert Settings(env="PROD").env == "prod"
+    assert Settings(env=" Production ").env == "prod"
+    assert Settings(env="DEV").env == "dev"
+    assert Settings(env="development").env == "dev"
+    assert Settings(env="prod").env == "prod"
+    assert Settings().env == "dev"
+
+
 def test_admin_password_not_in_repr() -> None:
     s = Settings(admin_password="Super-Secret-123!")
     assert "Super-Secret-123!" not in repr(s)

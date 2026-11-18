@@ -222,6 +222,13 @@ def build_container(
         rrf_k=settings.rrf_k,
         candidate_k=settings.candidate_k,
     )
+    if settings.env == "prod" and settings.refusal_min_score <= 0:
+        # 阈值缺省 0.0 时 RefusalPolicy 的分数拒答整体跳过（fail-open），
+        # prod 下必须显式标定；此告警用于发现 .env 未加载/漏配。
+        logger.warning(
+            "prod 下 FINRAG_REFUSAL_MIN_SCORE<=0：分数拒答不会触发，"
+            "请确认 .env 已加载（FINRAG_ENV_FILE）且阈值已按评估标定"
+        )
     generator = GroundedGenerator(
         chat=chat_provider,
         refusal=RefusalPolicy(settings.refusal_min_score),
