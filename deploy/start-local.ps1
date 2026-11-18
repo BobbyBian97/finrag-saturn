@@ -58,6 +58,19 @@ if (-not $listener) {
     Start-Sleep -Seconds 3
 }
 
+# Admin console (8502): start only when not already listening (idempotent).
+$adminListener = Get-NetTCPConnection -LocalPort 8502 -State Listen -ErrorAction SilentlyContinue
+if (-not $adminListener) {
+    Start-Process -FilePath $python `
+        -ArgumentList @("-m", "streamlit", "run", "src/finrag_saturn/ui/admin_app.py",
+                        "--server.address", "0.0.0.0", "--server.port", "8502",
+                        "--server.headless", "true", "--browser.gatherUsageStats", "false") `
+        -WorkingDirectory $root -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $logDir "admin.out.log") `
+        -RedirectStandardError (Join-Path $logDir "admin.err.log")
+    Start-Sleep -Seconds 2
+}
+
 # Tunnel daemon: hidden background script (survives this shell, reconnects with
 # exponential backoff, rotates data\tunnel.log). start-tunnel.ps1 exits on its
 # own when a tunnel is already running, so repeated starts are safe.
