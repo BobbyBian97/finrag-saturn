@@ -1,6 +1,10 @@
-"""问答端入口（Streamlit）：访问验证 + 会话管理 + 引用溯源 + 拒答提示。
+"""问答端入口（Streamlit）：访问验证 + 登录身份 + 会话管理 + 引用溯源 + 拒答提示。
 
 所有数据仍经 REST API 获取；本文件只负责呈现层。
+身份（T0-3）：登录经 POST /api/v1/auth/login，token 仅存
+``st.session_state``（绝不写 Cookie）；未登录以匿名身份使用无 session 的
+单轮问答（仅公开级语料），不发送任何身份请求头。最外层 FINRAG_ACCESS_TOKEN
+共享访问门保留不变。
 启动：
     python -m streamlit run src/finrag_saturn/ui/qa_app.py
 """
@@ -276,25 +280,95 @@ def _to_citations(items: list[dict]) -> list[Citation]:
 
 
 def _init_state() -> None:
-    st.session_state.setdefault("user", "admin")
     st.session_state.setdefault("sessions", [])
     st.session_state.setdefault("session_id", None)
     st.session_state.setdefault("messages", [])
 
 
+def _auth_state() -> dict:
+    """当前登录态（仅存于 st.session_state，绝不写入 Cookie）。"""
+    auth = st.session_state.get("qa_auth")
+    return auth if isinstance(auth, dict) else {}
+
+
+def _auth_token() -> str | None:
+    token = _auth_state().get("token")
+    return str(token) if token else None
+
+
+def _handle_logout(settings: Settings) -> None:
+    """退出登录：best-effort 吊销服务端会话并清空本地登录态与会话视图。"""
+    token = _auth_token()
+    if token:
+        api_request(settings, "POST", "/api/v1/auth/logout", token=token)
+    st.session_state.pop("qa_auth", None)
+    st.session_state.sessions = []
+    st.session_state.session_id = None
+    st.session_state.messages = []
+    _sync_session_param(None)
+    st.rerun()
+
+
+def _submit_login(settings: Settings, username: str, password: str) -> None:
+    """登录表单回调：token 只写入 session_state；错误按 API 返回如实展示。"""
+    name = username.strip()
+    if not name or not password:
+        st.session_state["_qa_login_error"] = "请输入用户名和密码。"
+        return
+    status, payload = api_request(
+        settings,
+        "POST",
+        "/api/v1/auth/login",
+        json={"username": name, "password": password},
+    )
+    if status == 200 and isinstance(payload, dict) and payload.get("token"):
+        if payload.get("must_change_password"):
+            st.session_state.pop("_qa_login_error", None)
+            st.session_state["_qa_login_notice"] = (
+                "该账号须先修改密码：请前往管理端完成改密后再登录问答端。"
+            )
+            return
+        user_info = payload.get("user") if isinstance(payload.get("user"), dict) else {}
+        st.session_state["qa_auth"] = {
+            "token": str(payload["token"]),
+            "username": str(user_info.get("username") or name),
+            "role": str(user_info.get("role") or ""),
+        }
+        st.session_state.pop("_qa_login_error", None)
+        st.session_state.pop("_qa_login_notice", None)
+        st.session_state.sessions = []
+        st.session_state.session_id = None
+        st.session_state.messages = []
+        _sync_session_param(None)
+        status_sessions, sessions = api_request(
+            settings, "GET", "/api/v1/qa/sessions", token=_auth_token()
+        )
+        if status_sessions == 200 and isinstance(sessions, list):
+            st.session_state.sessions = sessions
+        st.rerun()
+        return
+    st.session_state["_qa_login_error"] = (
+        api_error_message(payload) or "登录失败，请核对用户名与密码。"
+    )
+
+
 def _restore_from_query(settings: Settings) -> None:
-    """刷新后恢复当前用户与已保存会话（消息重新从 API 拉取）。"""
+    """刷新后恢复已保存会话（消息重新从 API 拉取；仅登录后可用）。"""
     if st.session_state.get("_qa_query_restored"):
         return
     st.session_state["_qa_query_restored"] = True
-    user_param = str(st.query_params.get("user") or "").strip()
-    if user_param:
-        st.session_state.user = user_param
+    # 旧版自由填写用户名的 URL 身份参数已下线，出现即清理。
+    if "user" in st.query_params:
+        del st.query_params["user"]
+    token = _auth_token()
     session_param = str(st.query_params.get("session") or "").strip()
-    if not session_param:
+    if not token or not session_param:
+        if not token and session_param:
+            _sync_session_param(None)
         return
-    user = str(st.session_state.user).strip() or "anonymous"
-    status, payload = api_request(settings, "GET", "/api/v1/qa/sessions", user=user)
+    status, payload = api_request(
+        settings, "GET", "/api/v1/qa/sessions", token=token
+    )
     if status != 200 or not isinstance(payload, list):
         st.error(api_error_message(payload))
         return
@@ -307,7 +381,7 @@ def _restore_from_query(settings: Settings) -> None:
         settings,
         "GET",
         f"/api/v1/qa/sessions/{session_param}/messages",
-        user=user,
+        token=token,
     )
     if msg_status == 200 and isinstance(messages, list):
         st.session_state.messages = messages
@@ -335,8 +409,10 @@ def _session_label(session: dict) -> str:
     return f"{_session_title(session)} · {session_id[:8]}"
 
 
-def _refresh_sessions(settings: Settings, user: str) -> None:
-    status, payload = api_request(settings, "GET", "/api/v1/qa/sessions", user=user)
+def _refresh_sessions(settings: Settings, token: str | None) -> None:
+    status, payload = api_request(
+        settings, "GET", "/api/v1/qa/sessions", token=token
+    )
     if status == 200 and isinstance(payload, list):
         st.session_state.sessions = payload
         current_id = st.session_state.session_id
@@ -349,13 +425,13 @@ def _refresh_sessions(settings: Settings, user: str) -> None:
 
 
 def _create_session(
-    settings: Settings, user: str, *, title: str = "新建会话"
+    settings: Settings, token: str | None, *, title: str = "新建会话"
 ) -> None:
     status, payload = api_request(
         settings,
         "POST",
         "/api/v1/qa/sessions",
-        user=user,
+        token=token,
         json={"title": title},
     )
     if status == 200 and isinstance(payload, dict) and payload.get("id"):
@@ -373,7 +449,7 @@ def _create_session(
         st.error(api_error_message(payload))
 
 
-def _session_picker(settings: Settings, user: str) -> None:
+def _session_picker(settings: Settings, token: str | None) -> None:
     sessions = list(st.session_state.sessions)
     labels = [_TEMP_SESSION_LABEL] + [_session_label(item) for item in sessions]
     current_id = st.session_state.session_id
@@ -405,7 +481,7 @@ def _session_picker(settings: Settings, user: str) -> None:
         settings,
         "GET",
         f"/api/v1/qa/sessions/{selected_id}/messages",
-        user=user,
+        token=token,
     )
     if status == 200 and isinstance(payload, list):
         st.session_state.messages = payload
@@ -446,7 +522,7 @@ def _render_current_session() -> None:
         )
 
 
-def _delete_session_zone(settings: Settings, user: str) -> None:
+def _delete_session_zone(settings: Settings, token: str | None) -> None:
     session_id = st.session_state.session_id
     with st.popover(
         "删除当前会话",
@@ -475,7 +551,7 @@ def _delete_session_zone(settings: Settings, user: str) -> None:
                 settings,
                 "DELETE",
                 f"/api/v1/qa/sessions/{session_id}",
-                user=user,
+                token=token,
             )
             if status == 200:
                 st.session_state.sessions = [
@@ -491,46 +567,99 @@ def _delete_session_zone(settings: Settings, user: str) -> None:
                 st.error(api_error_message(payload))
 
 
-def _render_sidebar(settings: Settings) -> str:
+def _render_login_zone(settings: Settings) -> None:
+    """未登录区块：用户名/口令登录表单 + 匿名能力说明。
+
+    token 只存 ``st.session_state``（绝不写 Cookie）；错误按 API 返回如实展示
+    （口令错误/锁定/角色不允许登录/须先改密）。
+    """
+    st.markdown('<div class="fs-side-label">登录</div>', unsafe_allow_html=True)
+    with st.form("fs_qa_login_form", border=False):
+        username = st.text_input(
+            "用户名",
+            placeholder="用户名",
+            key="fs-qa-login-username",
+            label_visibility="collapsed",
+        )
+        password = st.text_input(
+            "密码",
+            type="password",
+            placeholder="密码",
+            key="fs-qa-login-password",
+            label_visibility="collapsed",
+        )
+        submitted = st.form_submit_button("登录", type="primary", width="stretch")
+    if submitted:
+        _submit_login(settings, username, password)
+    login_error = st.session_state.get("_qa_login_error")
+    if login_error:
+        st.error(str(login_error))
+        st.session_state.pop("_qa_login_error", None)
+    login_notice = st.session_state.get("_qa_login_notice")
+    if login_notice:
+        st.warning(str(login_notice))
+    st.caption("匿名：仅公开级语料 · 单轮问答不保存历史")
+
+
+def _render_identity_zone(settings: Settings, auth: dict) -> None:
+    """登录态区块：当前用户名/角色与退出按钮（T0-3 登录 UI）。"""
+    st.markdown('<div class="fs-side-label">登录身份</div>', unsafe_allow_html=True)
+    username = str(auth.get("username") or "")
+    role = str(auth.get("role") or "")
+    st.caption(f"{username} · 角色 {role or '—'}")
+    if st.button(
+        "退出登录",
+        icon=":material/logout:",
+        type="tertiary",
+        width="stretch",
+    ):
+        _handle_logout(settings)
+
+
+def _render_sidebar(settings: Settings) -> str | None:
+    """渲染侧栏并返回当前会话令牌（未登录返回 None，即匿名单轮问答）。"""
+    auth = _auth_state()
+    token = _auth_token()
     with st.sidebar:
         brand.render_compact_brand(subtitle="金融知识问答")
-        st.session_state.user = st.text_input(
-            "用户名",
-            value=st.session_state.user,
-            help="用于会话归属与审计记录",
-        )
-        user = str(st.session_state.user).strip() or "anonymous"
-        if str(st.query_params.get("user") or "") != user:
-            st.query_params["user"] = user
+
+        if token and auth:
+            _render_identity_zone(settings, auth)
+        else:
+            _render_login_zone(settings)
 
         st.markdown(
             '<div class="fs-side-label">会话</div>', unsafe_allow_html=True
         )
-        col_new, col_refresh = st.columns(2)
-        with col_new:
-            if st.button(
-                "新建",
-                icon=":material/add:",
-                width="stretch",
-                help="创建一个可保留历史的会话",
-            ):
-                _create_session(settings, user)
-        with col_refresh:
-            if st.button(
-                "刷新",
-                icon=":material/refresh:",
-                type="tertiary",
-                width="stretch",
-                help="重新拉取会话列表",
-            ):
-                _refresh_sessions(settings, user)
-
-        if st.session_state.sessions:
-            _session_picker(settings, user)
+        if not (token and auth):
+            st.caption("登录后可保存与管理会话历史。")
+            _render_current_session()
         else:
-            st.caption("暂无历史会话 · 点击「刷新」加载，或「新建」开始")
-        _render_current_session()
-        _delete_session_zone(settings, user)
+            col_new, col_refresh = st.columns(2)
+            with col_new:
+                if st.button(
+                    "新建",
+                    icon=":material/add:",
+                    width="stretch",
+                    help="创建一个可保留历史的会话",
+                ):
+                    _create_session(settings, token)
+            with col_refresh:
+                if st.button(
+                    "刷新",
+                    icon=":material/refresh:",
+                    type="tertiary",
+                    width="stretch",
+                    help="重新拉取会话列表",
+                ):
+                    _refresh_sessions(settings, token)
+
+            if st.session_state.sessions:
+                _session_picker(settings, token)
+            else:
+                st.caption("暂无历史会话 · 点击「刷新」加载，或「新建」开始")
+            _render_current_session()
+            _delete_session_zone(settings, token)
 
         st.divider()
         st.markdown(
@@ -538,7 +667,7 @@ def _render_sidebar(settings: Settings) -> str:
             f"{html.escape(settings.api_base_url)}</div>",
             unsafe_allow_html=True,
         )
-    return user
+    return token
 
 
 # ---------------------------------------------------------------------------
@@ -640,16 +769,24 @@ def _session_title_from_prompt(prompt: str) -> str:
     return first_line[:24] or "新建会话"
 
 
-def _submit_prompt(settings: Settings, user: str, prompt: str) -> None:
-    """默认对话首次提问时自动建立可恢复会话；显式临时对话除外。"""
-    if st.session_state.get("session_id") is None and not st.session_state.get(
-        "_qs_temp_explicit"
+def _submit_prompt(settings: Settings, token: str | None, prompt: str) -> None:
+    """默认对话首次提问时自动建立可恢复会话；显式临时对话除外。
+
+    匿名（未登录）没有会话能力：一律走无 session 的单轮问答，
+    不尝试创建会话（prod 下匿名会话端点会被 401 拒绝）。
+    """
+    if (
+        token
+        and st.session_state.get("session_id") is None
+        and not st.session_state.get("_qs_temp_explicit")
     ):
-        _create_session(settings, user, title=_session_title_from_prompt(prompt))
+        _create_session(
+            settings, token, title=_session_title_from_prompt(prompt)
+        )
     _queue_prompt(prompt)
 
 
-def _resolve_pending(settings: Settings, user: str) -> None:
+def _resolve_pending(settings: Settings, token: str | None) -> None:
     """忙碌轮：调用问答 API，结束后清除待办并重绘完整对话。"""
     pending = st.session_state.get("_qa_pending")
     if isinstance(pending, dict):
@@ -667,7 +804,7 @@ def _resolve_pending(settings: Settings, user: str) -> None:
             settings,
             "POST",
             f"/api/v1/qa/sessions/{session_id}/messages",
-            user=user,
+            token=token,
             json={"question": prompt},
         )
     else:
@@ -675,7 +812,7 @@ def _resolve_pending(settings: Settings, user: str) -> None:
             settings,
             "POST",
             "/api/v1/qa/ask",
-            user=user,
+            token=token,
             json={"question": prompt},
         )
     if status != 200 or not isinstance(payload, dict):
@@ -699,7 +836,7 @@ def _resolve_pending(settings: Settings, user: str) -> None:
     st.rerun()
 
 
-def _render_empty_state(settings: Settings, user: str) -> None:
+def _render_empty_state(settings: Settings, token: str | None) -> None:
     st.markdown(
         '<div class="fs-empty">'
         '<div class="fs-empty__eyebrow">开始提问</div>'
@@ -718,7 +855,7 @@ def _render_empty_state(settings: Settings, user: str) -> None:
                     width="stretch",
                     wrap=True,
                 ):
-                    _submit_prompt(settings, user, question)
+                    _submit_prompt(settings, token, question)
 
 
 # ---------------------------------------------------------------------------
@@ -743,7 +880,7 @@ def main() -> None:
     busy = bool(st.session_state.get("_qa_pending"))
     if busy:
         _inject_busy_css()
-    user = _render_sidebar(settings)
+    token = _render_sidebar(settings)
 
     brand.render_brand_header(
         eyebrow="FINANCE · RETRIEVAL · ANSWERS",
@@ -763,7 +900,7 @@ def main() -> None:
         _render_message(message, key_prefix=f"fs-cite-msg-{index}")
 
     if not st.session_state.messages and not busy:
-        _render_empty_state(settings, user)
+        _render_empty_state(settings, token)
 
     _flush_scroll_bottom_op()
 
@@ -775,11 +912,11 @@ def main() -> None:
     )
 
     if busy:
-        _resolve_pending(settings, user)
+        _resolve_pending(settings, token)
         return
 
     if prompt:
-        _submit_prompt(settings, user, prompt)
+        _submit_prompt(settings, token, prompt)
 
 
 main()

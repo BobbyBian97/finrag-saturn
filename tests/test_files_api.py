@@ -181,6 +181,9 @@ def test_upload_success_dedupe_and_audit(api) -> None:
 
 def test_upload_requires_sysadmin(api) -> None:
     client, container, tokens = api
+    # T0-4 起 login 下发 finrag_session Cookie 且 deps 会兜底解析；
+    # 本用例验证「未认证」，先清空测试客户端 Cookie 罐以免继承登录会话。
+    client.cookies.jar.clear()
     assert _upload(client, tokens, headers={}).status_code == 401
 
     denied = _upload(client, tokens, headers=tokens["auditor"])
@@ -379,6 +382,8 @@ def test_storage_status_endpoint(api) -> None:
         client.get("/api/v1/storage/status", headers=tokens["auditor"]).status_code
         == 403
     )
+    # 未认证断言前清 Cookie 罐：避免继承本用例开头的 admin 登录会话。
+    client.cookies.jar.clear()
     assert client.get("/api/v1/storage/status").status_code == 401
 
 

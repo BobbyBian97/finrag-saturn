@@ -1087,6 +1087,42 @@ class SqliteStore:
             (grant.subject, grant.subject_type, grant.corpus_id, grant.data_level.value),
         )
 
+    def save_grant(self, grant: PermissionGrant) -> bool:
+        """幂等保存授权条目：等价条目已存在时不重复插入。
+
+        grants 表无唯一约束，无法用 ON CONFLICT 去重；这里在同一把连接锁内
+        先查后插，保证引导期幂等（T0-3 匿名公开级 grant 预置）。
+        返回是否实际新增了条目。
+        """
+        with self._lock:
+            try:
+                exists = self._conn.execute(
+                    "SELECT 1 FROM grants WHERE subject=? AND subject_type=? "
+                    "AND corpus_id=? AND data_level=? LIMIT 1",
+                    (
+                        grant.subject,
+                        grant.subject_type,
+                        grant.corpus_id,
+                        grant.data_level.value,
+                    ),
+                ).fetchone()
+                if exists:
+                    return False
+                self._conn.execute(
+                    "INSERT INTO grants (subject, subject_type, corpus_id, data_level) "
+                    "VALUES (?,?,?,?)",
+                    (
+                        grant.subject,
+                        grant.subject_type,
+                        grant.corpus_id,
+                        grant.data_level.value,
+                    ),
+                )
+                self._conn.commit()
+                return True
+            except sqlite3.Error as exc:  # pragma: no cover - 防御性包装
+                raise ProviderError(f"SQLite 操作失败：{exc}") from exc
+
     def list_grants(self) -> list[PermissionGrant]:
         return [
             PermissionGrant(

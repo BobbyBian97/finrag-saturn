@@ -6,7 +6,8 @@
     .venv\\Scripts\\python.exe tests\\client_e2e\\run.py --start-live
 
 流程：重置 e2e 数据库 → 生成确定性语料 → 播种用户/授权 → 启动隔离 API →
-执行在线冒烟 + 隔离全量用例 → 重启验证持久化 → 生成 HTML/JSON 报告。
+执行在线冒烟 + 隔离全量用例 → 重启验证持久化 → 启动 prod 通道隔离实例
+（T0-3/T0-4 fail-closed 安全用例）→ 生成 HTML/JSON 报告。
 """
 from __future__ import annotations
 
@@ -122,8 +123,18 @@ def main() -> int:
     suite.setup_notes.extend(notes)
 
     started = time.time()
+    prod_server: support.ApiServer | None = None
     try:
         cases.run_all(suite, fixtures, server)
+
+        # T0-3/T0-4 prod 通道：fail-closed 身份 + API 面安全用例（共享同一 e2e
+        # SQLite；FINRAG_E2E_ENV=prod 可整包按 prod 跑，默认仅此段走 prod）。
+        print("\n--- 安全（prod 通道）---")
+        prod_server = support.ApiServer(env="prod")
+        print(f"启动 prod 通道隔离 API …（端口 {prod_server.port}）")
+        prod_server.start()
+        notes.append(f"prod 通道隔离实例：{prod_server.base}（FINRAG_ENV=prod，共享 e2e SQLite）")
+        cases.run_security_prod(suite, prod_server.base)
     except KeyboardInterrupt:
         print("\n收到中断，停止测试并生成已完成的报告 …")
     finally:
@@ -132,8 +143,11 @@ def main() -> int:
         env["embedding"] = "disabled"
         env["rerank"] = "disabled"
         env["timeout_s"] = 120
+        env["prod_base"] = prod_server.base if prod_server else "(未启动)"
         log_tail = server.log_tail(80)
         server.stop()
+        if prod_server is not None:
+            prod_server.stop()
 
     elapsed = time.time() - started
     paths = report.write_reports(

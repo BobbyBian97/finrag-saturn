@@ -46,7 +46,7 @@ from finrag_saturn.services.ingest_service import IngestService
 from finrag_saturn.services.qa_service import QAService
 from finrag_saturn.services.session_service import SessionService
 from finrag_saturn.services.user_admin_service import UserAdminService
-from finrag_saturn.types import ChunkPolicy, User
+from finrag_saturn.types import ChunkPolicy, DataLevel, PermissionGrant, User
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,23 @@ def _seed_dev_admin(store: SqliteStore) -> None:
     """开发环境空库引导：预置 admin 账号（角色 sysadmin）。"""
     if not store.list_users():
         store.save_user(User(id="admin", username="admin", role="sysadmin"))
+
+
+def _seed_anonymous_grant(store: SqliteStore) -> None:
+    """生产环境匿名只读授权（T0-3）：匿名角色可见全语料 public 级。
+
+    仅 prod 预置（幂等）；dev 不预置，避免改变既有 e2e 授权面——dev 下
+    未登记用户保持默认拒绝。RoleBasedAuthorizer 的角色 grant 路径按
+    subject_type="role" + subject=role 匹配，无需为 anonymous 特判。
+    """
+    store.save_grant(
+        PermissionGrant(
+            subject="anonymous",
+            subject_type="role",
+            corpus_id="*",
+            data_level=DataLevel.PUBLIC,
+        )
+    )
 
 
 def _ensure_admin_password(store: SqliteStore, settings: Settings) -> None:
@@ -183,6 +200,9 @@ def build_container(
             keep_table_whole=settings.chunk_keep_table_whole,
         )
     )
+    if settings.env == "prod":
+        # 匿名公开级 grant 必须先于 authorizer 快照落库（list_grants 只读一次）。
+        _seed_anonymous_grant(store)
     authorizer = RoleBasedAuthorizer(store.list_grants(), audit_logger=store)
 
     rerank_provider = None
