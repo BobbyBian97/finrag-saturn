@@ -190,6 +190,8 @@ class MeiliIndex:
     def delete_documents(self, chunk_ids: Sequence[str]) -> None:
         """按 chunk id 删文档（PG 事实源已删的 id；引擎无该 id 则 no-op）。
 
+        index 不存在（首次 upsert 前 / 引擎全新未初始化）同样 no-op：与
+        ``delete_document``/``search`` 的 ``index_not_found`` 容忍同风格。
         SDK 0.43 无未废弃的按 id 批删路由：``ids`` 形参（/documents/delete-batch）
         虽标记 deprecated 但为唯一批删通道且对服务端 v1.15.0 实测有效；主键
         chunk_id 不在 filterableAttributes（按规格固定四字段），filter 路由
@@ -201,6 +203,10 @@ class MeiliIndex:
             task = self._index().delete_documents(ids=list(chunk_ids))
             self._wait(task, "delete_documents")
         except Exception as exc:  # noqa: BLE001
+            if self._is_index_not_found(exc):
+                # 引擎里不存在即无资源可删（PG 是唯一事实源），不得报错；
+                # 其它错误仍 fail-closed。
+                return
             raise ProviderError(f"Meilisearch 按 id 删除失败：{exc}") from exc
 
     def delete_document(self, doc_id: str) -> None:

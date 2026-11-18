@@ -100,6 +100,11 @@ class QdrantIndex:
     def _wrap(exc: Exception, what: str) -> ProviderError:
         return ProviderError(f"Qdrant {what} 失败：{exc}")
 
+    @classmethod
+    def _collection_missing(cls, exc: Exception) -> bool:
+        """集合不存在（404）：等价于空引擎，删除/检索路径容忍为 no-op。"""
+        return getattr(exc, "status_code", None) == 404
+
     def _collection_dim(self) -> int:
         """读取集合当前向量维度（named-vectors 与默认向量两种形态）。"""
         info = self._client.get_collection(self.collection)
@@ -224,7 +229,11 @@ class QdrantIndex:
         }
 
     def delete_points_by_ids(self, chunk_ids: Sequence[str]) -> None:
-        """按 chunk id 删点（PG 事实源已删的 id；引擎不存在则 no-op）。"""
+        """按 chunk id 删点（PG 事实源已删的 id；引擎不存在则 no-op）。
+
+        集合不存在（首次 upsert 前 / rebuild 空库删集合后）同样 no-op：PG 是
+        唯一事实源，「引擎里不存在」即无该资源可删，不得让删除报错。
+        """
         if not chunk_ids:
             return
         from qdrant_client import models
@@ -238,6 +247,9 @@ class QdrantIndex:
                 wait=True,
             )
         except Exception as exc:  # noqa: BLE001
+            if self._collection_missing(exc):
+                # 与 search 的 404 容忍同风格；其它错误仍 fail-closed。
+                return
             raise self._wrap(exc, "按 id 删点") from exc
 
     def delete_document(self, doc_id: str) -> None:
@@ -257,6 +269,9 @@ class QdrantIndex:
                 wait=True,
             )
         except Exception as exc:  # noqa: BLE001
+            if self._collection_missing(exc):
+                # 集合不存在：引擎无此文档的任何残留，no-op（见上）。
+                return
             raise self._wrap(exc, f"按文档删点 {doc_id}") from exc
 
     # ---- 检索 ----
@@ -300,7 +315,7 @@ class QdrantIndex:
                 timeout=self._timeout,
             )
         except Exception as exc:  # noqa: BLE001
-            if getattr(exc, "status_code", None) == 404:
+            if self._collection_missing(exc):
                 # 集合尚未创建：等价于空索引（首次 upsert 前的检索）。
                 return []
             raise self._wrap(exc, "向量检索") from exc
