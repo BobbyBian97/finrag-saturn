@@ -514,3 +514,44 @@ def test_rebuild_empty_pg_clears_collection(ctx: dict) -> None:
         embedder.embed_query("空"), top_k=5, access=_access()
     ) == []
     assert index.search_bm25("空", top_k=5, access=_access()) == []
+
+
+def test_delete_document_with_missing_engine_resources(ctx: dict) -> None:
+    """引擎端资源缺失（集合已删 / index 已删）时删除文档：no-op 不报错。
+
+    回归锚点（真实触发路径）：全新部署后删除从未索引的文档，或 rebuild
+    空库按设计删除集合后的删除——Qdrant 404 / Meili index_not_found 必须容忍
+    为 no-op（PG 是唯一事实源，引擎允许 drift），否则 PG 行已删而 API 500。
+    """
+    pg: PgStore = ctx["pg"]
+    qdrant: QdrantIndex = ctx["qdrant"]
+    meili: MeiliIndex = ctx["meili"]
+    embedder = _HashEmbedder()
+    index = _mk_index(ctx, embedder)
+
+    # 空库 rebuild：Qdrant 删除集合（只删不建）；Meili 侧彻底删 index，
+    # 构造「引擎从未初始化」状态（比 rebuild 只清文档更极端）。
+    index.rebuild("*")
+    assert not qdrant._client.collection_exists(qdrant.collection)
+    meili.delete_index()
+
+    # PG 有文档与切片行、引擎从未写入（反向 drift：removed 将非空）
+    pg.save_document(_doc("d-fresh"))
+    fresh = _chunks("d-fresh", ["评级 从未索引"])
+    pg.replace_document_chunks(
+        "d-fresh", fresh, corpus_id="research", data_level=DataLevel.INTERNAL.value
+    )
+    assert pg.count_chunks("research") == 1
+
+    # 集合/index 缺失：删除不抛错，PG 归零、统计刷新
+    index.delete_document("d-fresh")
+    assert pg.count_chunks("research") == 0
+    stats = pg.index_stats("research")
+    assert stats is not None and stats.chunk_count == 0
+    assert not qdrant._client.collection_exists(qdrant.collection)
+    # 缺失引擎上检索同样不抛错
+    assert index.search_bm25("评级", top_k=5, access=_access()) == []
+    assert index.search_vector(embedder.embed_query("评级"), top_k=5, access=_access()) == []
+
+    # 恢复 index 供后续用例与 teardown（delete_index 不幂等）
+    meili.ensure_index()

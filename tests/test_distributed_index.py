@@ -7,6 +7,7 @@
   分数保持 / oversample 截断；
 - 权限过滤语义（空集合默认拒绝不触引擎、通配、级别过滤）；
 - delete_document 删除传播与统计刷新；rebuild 全量重建路径；
+- 引擎资源缺失（集合/index 不存在）时删除容忍为 no-op（回归）；
 - 引擎适配器 fail-closed（不可达端口）；Retriever 等价物直通。
 """
 from __future__ import annotations
@@ -287,6 +288,127 @@ def test_meili_unreachable_fails_closed() -> None:
         MeiliIndex(url="http://127.0.0.1:1", api_key="", index_uid="x", timeout=2)
 
 
+def test_qdrant_delete_tolerates_missing_collection(monkeypatch) -> None:
+    """集合不存在（404）：按 id / 按文档删点为 no-op 不抛（真实适配器层）。
+
+    对应真实触发：全新部署首次 upsert 前删除，或 rebuild 空库按设计删集合
+    后删除——Qdrant 对缺失集合返回 404（UnexpectedResponse.status_code），
+    删除缺失资源是 no-op；与 search 的 404 容忍同风格。
+    """
+    pytest.importorskip("qdrant_client")
+    from finrag_saturn.adapters.stores import qdrant_index as qdmod
+
+    class NotFound404(Exception):
+        status_code = 404
+
+    class MockClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def get_collections(self):  # 构造期连通校验
+            return object()
+
+        def delete(self, **kwargs):
+            raise NotFound404("Collection not found")
+
+    monkeypatch.setattr("qdrant_client.QdrantClient", MockClient)
+    idx = qdmod.QdrantIndex(url="http://mocked", collection="finrag_x")
+    idx.delete_points_by_ids([uuid.uuid4().hex])  # 不抛：集合缺失 = no-op
+    idx.delete_document("d-fresh")  # 不抛：无此文档的任何引擎残留
+
+
+def test_qdrant_delete_other_errors_still_fail_closed(monkeypatch) -> None:
+    """非 404 的删除失败（网络/鉴权/服务端错误）仍 fail-closed 抛 ProviderError。"""
+    pytest.importorskip("qdrant_client")
+    from finrag_saturn.adapters.stores import qdrant_index as qdmod
+
+    class NetworkBoom(Exception):
+        status_code = 503
+
+    class MockClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def get_collections(self):
+            return object()
+
+        def delete(self, **kwargs):
+            raise NetworkBoom("gateway unavailable")
+
+    monkeypatch.setattr("qdrant_client.QdrantClient", MockClient)
+    idx = qdmod.QdrantIndex(url="http://mocked", collection="finrag_x")
+    with pytest.raises(ProviderError, match="按 id 删点"):
+        idx.delete_points_by_ids([uuid.uuid4().hex])
+    with pytest.raises(ProviderError, match="按文档删点"):
+        idx.delete_document("d-fresh")
+
+
+def test_meili_delete_documents_tolerates_missing_index(monkeypatch) -> None:
+    """index 不存在（index_not_found）：按 id 批删为 no-op 不抛（真实适配器层）。
+
+    ``delete_document``（按 filter）本就容忍 index_not_found，按 id 批删对齐；
+    对应全新部署 / 引擎全新未初始化时的删除路径。
+    """
+    pytest.importorskip("meilisearch")
+    from finrag_saturn.adapters.stores import meili_index as mmod
+
+    class IndexNotFound(Exception):
+        def __init__(self) -> None:
+            self.code = "index_not_found"
+            super().__init__("Index `finrag_x` not found")
+
+    class MockIndex:
+        def delete_documents(self, ids=None, filter=None):
+            raise IndexNotFound()
+
+    class MockClient:
+        def __init__(self, url, api_key=None, timeout=None) -> None:
+            pass
+
+        def version(self):  # 构造期连通+鉴权校验
+            return "mocked"
+
+        def get_index(self, uid):
+            return MockIndex()
+
+    monkeypatch.setattr("meilisearch.Client", MockClient)
+    idx = mmod.MeiliIndex(
+        url="http://mocked", api_key="", index_uid="finrag_x", timeout=2
+    )
+    idx.delete_documents(["c1"])  # 不抛：index 缺失 = no-op（本修复）
+    idx.delete_document("d-fresh")  # 不抛：既有容忍顺带锁定
+
+
+def test_meili_delete_documents_other_errors_still_fail_closed(monkeypatch) -> None:
+    """非 index_not_found 的删除失败仍 fail-closed 抛 ProviderError。"""
+    pytest.importorskip("meilisearch")
+    from finrag_saturn.adapters.stores import meili_index as mmod
+
+    class AuthBoom(Exception):
+        code = "invalid_api_key"
+
+    class MockIndex:
+        def delete_documents(self, ids=None, filter=None):
+            raise AuthBoom("bad key")
+
+    class MockClient:
+        def __init__(self, url, api_key=None, timeout=None) -> None:
+            pass
+
+        def version(self):
+            return "mocked"
+
+        def get_index(self, uid):
+            return MockIndex()
+
+    monkeypatch.setattr("meilisearch.Client", MockClient)
+    idx = mmod.MeiliIndex(
+        url="http://mocked", api_key="", index_uid="finrag_x", timeout=2
+    )
+    with pytest.raises(ProviderError, match="按 id 删除失败"):
+        idx.delete_documents(["c1"])
+
+
 # ---- upsert 调用契约 ----
 
 
@@ -546,6 +668,49 @@ def test_delete_document_with_explicit_corpus_when_row_gone() -> None:
 
     stats = store.stats_saved[-1]
     assert stats.corpus_id == "research"
+
+
+def test_delete_document_on_fresh_deployment_is_noop() -> None:
+    """全新部署删除从未索引的文档：不抛错、doc_id 兜底仍执行、统计刷新。
+
+    真实触发路径（回归锚点）：分布式模式全新部署后删除未索引文档（重解析
+    前删除/错误回滚/删除已失败文档）——引擎端无任何资源（集合/index 尚未
+    创建），「引擎里不存在」就是 no-op，PG 是唯一事实源，不得冒泡为 API 500。
+    """
+    store = FakeStore()
+    store.documents["d-fresh"] = _doc("d-fresh")
+    idx = _build(store=store)
+
+    idx.delete_document("d-fresh")
+
+    # removed 为空 → 按 id 删除不触发；doc_id 兜底删除（drift 清理）恒执行。
+    assert idx.qdrant.deleted_ids == [] and idx.meili.deleted_ids == []
+    assert idx.qdrant.deleted_docs == ["d-fresh"]
+    assert idx.meili.deleted_docs == ["d-fresh"]
+    assert store.rows == {}
+    stats = store.stats_saved[-1]
+    assert stats.corpus_id == "research" and stats.chunk_count == 0
+
+
+def test_delete_document_when_engine_never_written() -> None:
+    """PG 有切片行但引擎从未写入（反向 drift，如元数据 ETL 后未 rebuild）。
+
+    removed 非空 → 双引擎按 id 删除被调且对不存在的资源 no-op，删除仍正常
+    落地并刷新统计。
+    """
+    store = FakeStore()
+    store.documents["d-etl"] = _doc("d-etl")
+    store.rows["c1"] = (_chunk("c1", "d-etl"), "research", "internal", 1)
+    store.rows["c2"] = (_chunk("c2", "d-etl"), "research", "internal", 1)
+    idx = _build(store=store)  # 引擎点表为空：全部删除对象都不存在
+
+    idx.delete_document("d-etl")
+
+    assert sorted(idx.qdrant.deleted_ids[-1]) == ["c1", "c2"]
+    assert sorted(idx.meili.deleted_ids[-1]) == ["c1", "c2"]
+    assert idx.qdrant.deleted_docs == ["d-etl"] and idx.meili.deleted_docs == ["d-etl"]
+    stats = store.stats_saved[-1]
+    assert stats.corpus_id == "research" and stats.chunk_count == 0
 
 
 def test_rebuild_reembeds_and_recreates_engines() -> None:
