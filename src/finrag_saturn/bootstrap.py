@@ -179,6 +179,7 @@ def build_container(
         model=settings.chat_model,
         timeout=settings.timeout,
         max_retries=settings.max_retries,
+        stream_read_timeout=settings.stream_read_timeout,
     )
 
     index = HybridIndex(

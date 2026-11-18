@@ -22,6 +22,7 @@ from finrag_saturn.ui import browser_state, theme
 from finrag_saturn.ui.api_client import api_error_message, api_request
 from finrag_saturn.ui.components import brand
 from finrag_saturn.ui.components.citations import render_citations
+from finrag_saturn.ui.stream_client import stream_ask
 
 _TEMP_SESSION_LABEL = "（临时对话 · 不保存）"
 _ACCESS_COOKIE = "finrag_access_token"
@@ -712,6 +713,20 @@ def _render_refusal(message: dict) -> None:
     )
 
 
+def _answer_head_html(count: int, *, streaming: bool = False) -> str:
+    """答案头部（SATURN 标识 + 引用计数；流式期间显示生成态）。"""
+    if streaming:
+        status_text = "正在检索证据并生成…"
+    else:
+        status_text = f"已核验 <b>{count}</b> 条引用" if count else "未附引用来源"
+    return (
+        '<div class="fs-answer-head">'
+        '<span class="fs-dot" aria-hidden="true"></span>'
+        '<span class="fs-answer-head__brand">SATURN</span>'
+        f"<span>{status_text}</span></div>"
+    )
+
+
 def _render_assistant(message: dict, *, key_prefix: str) -> None:
     if message.get("error"):
         st.error(str(message.get("content") or "回答生成失败，请稍后重试。"))
@@ -720,17 +735,7 @@ def _render_assistant(message: dict, *, key_prefix: str) -> None:
         _render_refusal(message)
     else:
         citations = _to_citations(message.get("citations") or [])
-        count = len(citations)
-        status_text = (
-            f"已核验 <b>{count}</b> 条引用" if count else "未附引用来源"
-        )
-        st.markdown(
-            '<div class="fs-answer-head">'
-            '<span class="fs-dot" aria-hidden="true"></span>'
-            '<span class="fs-answer-head__brand">SATURN</span>'
-            f"<span>{status_text}</span></div>",
-            unsafe_allow_html=True,
-        )
+        st.markdown(_answer_head_html(len(citations)), unsafe_allow_html=True)
         content = str(message.get("content") or "")
         if content:
             st.markdown(content)
@@ -799,41 +804,111 @@ def _resolve_pending(settings: Settings, token: str | None) -> None:
         st.session_state.pop("_qa_pending", None)
         st.rerun()
 
-    if session_id:
-        status, payload = api_request(
-            settings,
-            "POST",
-            f"/api/v1/qa/sessions/{session_id}/messages",
-            token=token,
-            json={"question": prompt},
-        )
+    if getattr(settings, "stream_enable", True):
+        assistant_message = _stream_pending(settings, token, prompt, session_id)
     else:
-        status, payload = api_request(
-            settings,
-            "POST",
-            "/api/v1/qa/ask",
-            token=token,
-            json={"question": prompt},
-        )
-    if status != 200 or not isinstance(payload, dict):
-        assistant_message = {
-            "role": "assistant",
-            "content": f"回答生成失败：{api_error_message(payload)}",
-            "error": True,
-        }
-    else:
-        assistant_message = {
-            "role": "assistant",
-            "content": payload.get("answer", ""),
-            "citations": payload.get("citations", []),
-            "refused": payload.get("refused", False),
-            "refusal_reason": payload.get("refusal_reason"),
-            "latency_ms": payload.get("latency_ms"),
-        }
+        if session_id:
+            status, payload = api_request(
+                settings,
+                "POST",
+                f"/api/v1/qa/sessions/{session_id}/messages",
+                token=token,
+                json={"question": prompt},
+            )
+        else:
+            status, payload = api_request(
+                settings,
+                "POST",
+                "/api/v1/qa/ask",
+                token=token,
+                json={"question": prompt},
+            )
+        if status != 200 or not isinstance(payload, dict):
+            assistant_message = {
+                "role": "assistant",
+                "content": f"回答生成失败：{api_error_message(payload)}",
+                "error": True,
+            }
+        else:
+            assistant_message = {
+                "role": "assistant",
+                "content": payload.get("answer", ""),
+                "citations": payload.get("citations", []),
+                "refused": payload.get("refused", False),
+                "refusal_reason": payload.get("refusal_reason"),
+                "latency_ms": payload.get("latency_ms"),
+            }
     st.session_state.messages.append(assistant_message)
     st.session_state.pop("_qa_pending", None)
     _queue_scroll_bottom()
     st.rerun()
+
+
+def _stream_pending(
+    settings: Settings,
+    token: str | None,
+    prompt: str,
+    session_id: str | None,
+) -> dict:
+    """流式消费 /qa/stream 并即时渲染（T0-5）。
+
+    加载反馈仍落在输入框（busy CSS，本函数执行期间输入框保持禁用）；
+    正文用 ``st.write_stream`` 增量渲染，终止帧到达后补引用/拒答/时延。
+    返回待落库的 assistant 消息（由 ``_resolve_pending`` 统一入 state）。
+    """
+    holder: dict[str, object] = {}
+    key_prefix = f"fs-cite-stream-{len(st.session_state.messages)}"
+
+    def _deltas():
+        for kind, payload in stream_ask(
+            settings, prompt, session_id, token=token
+        ):
+            if kind == "delta":
+                yield str(payload)
+            elif kind == "done":
+                holder["done"] = payload
+            elif kind == "error":
+                holder["error"] = str(payload)
+
+    with st.chat_message("assistant", avatar=_ASSISTANT_AVATAR):
+        head = st.empty()
+        head.markdown(_answer_head_html(0, streaming=True), unsafe_allow_html=True)
+        streamed = str(st.write_stream(_deltas()) or "")
+        error = holder.get("error")
+        if error:
+            head.empty()
+            st.error(str(error))
+            return {"role": "assistant", "content": str(error), "error": True}
+        done = holder.get("done")
+        if not isinstance(done, dict):
+            done = {"content": streamed}
+        content = str(done.get("content") or streamed or "")
+        if not streamed and content:
+            # 回退非流式/无增量：一次性渲染完整正文。
+            st.markdown(content)
+        citations = done.get("citations") or []
+        message = {
+            "role": "assistant",
+            "content": content,
+            "citations": citations,
+            "refused": bool(done.get("refused")),
+            "refusal_reason": done.get("refusal_reason"),
+            "latency_ms": done.get("latency_ms"),
+        }
+        if message["refused"]:
+            head.empty()
+            _render_refusal(message)
+        else:
+            head.markdown(
+                _answer_head_html(len(citations)), unsafe_allow_html=True
+            )
+            render_citations(
+                _to_citations(citations), key_prefix=key_prefix
+            )
+            latency = _format_latency(message.get("latency_ms"))
+            if latency:
+                st.caption(latency)
+    return message
 
 
 def _render_empty_state(settings: Settings, token: str | None) -> None:
