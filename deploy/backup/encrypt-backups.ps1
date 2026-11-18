@@ -19,12 +19,22 @@ $ErrorActionPreference = "Stop"
 
 $ageExe   = Join-Path $DataRoot "bin\age.exe"
 $pubFile  = Join-Path $DataRoot "t1\age\age.pub"
+$keyFile  = Join-Path $DataRoot "t1\age\age.key"
 $logCsv   = Join-Path $DataRoot "t1\backup-log.csv"
 
 foreach ($p in @($ageExe, $pubFile)) {
     if (-not (Test-Path $p)) { Write-Error "missing: $p (run the age setup in deploy\backup\README.md first)"; exit 1 }
 }
 if (-not (Test-Path $Staging)) { Write-Error "staging dir not found: $Staging"; exit 1 }
+
+# Tighten the age private key to the current user only. NTFS/ACL is the real
+# permission layer on D: (drvfs ignores Unix modes); idempotent, safe to run
+# every time, and prevents the machine default inheritance from leaving the
+# only decryption key readable by other local accounts.
+if (Test-Path $keyFile) {
+    & icacls.exe $keyFile /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "icacls could not tighten $keyFile; check manually (README: 权限收紧)" }
+}
 
 # Recipient = the age1... line from age.pub (the file may carry comments).
 $recipient = (Get-Content $pubFile | Where-Object { $_ -match '^age1' } | Select-Object -First 1)

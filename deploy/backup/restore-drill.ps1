@@ -20,7 +20,10 @@ $ErrorActionPreference = "Stop"
 
 $ageExe   = Join-Path $DataRoot "bin\age.exe"
 $keyFile  = Join-Path $DataRoot "t1\age\age.key"
-$helper   = "D:\workspace\AI-RAGFinance\.wt\integration\deploy\backup\restore-drill-pg.sh"
+# Resolve the WSL helper next to THIS script: works from the live repo and
+# from any worktree checkout (the old hardcoded .wt\integration path broke
+# DR as soon as that worktree was removed).
+$helper   = Join-Path $PSScriptRoot "restore-drill-pg.sh"
 $drillDir = Join-Path $DataRoot "tmp\restore-drill"
 $reports   = Join-Path $DataRoot "t1"
 $TS = Get-Date -Format "yyyyMMdd-HHmmss"

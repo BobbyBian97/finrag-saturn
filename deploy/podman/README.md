@@ -27,8 +27,11 @@ WSL2 (Ubuntu-22.04) + rootful Podman 4.6.2 上以 Quadlet（systemd 单元）方
 
 值的存放：
 - WSL 内 `/root/finrag-secrets.env`（600，安装脚本首次随机生成 `openssl rand -hex`）；
+  这是唯一权威存储。
 - 仓库 host 副本 `data/t1/finrag-secrets.env`（`.gitignore` 的 `data/` 已整目录忽略，
-  `git check-ignore -v data/t1/finrag-secrets.env` 已验证）。
+  `git check-ignore -v data/t1/finrag-secrets.env` 已验证）。该副本位于 drvfs
+  (`/mnt/d`)，Unix 权限位不生效（`install -m 600` 后 `stat` 仍显示 644），
+  实际保护依赖仓库 data 目录的 NTFS ACL；勿将其视为第二保险库。
 
 **安全设计**：valkey 不用 `valkey-server --requirepass "$(cat ...)"`（密码会出现在
 进程参数里，容器内 `ps` 可见），而是包装脚本把密码写进 `/tmp/finrag-valkey.conf`
@@ -121,7 +124,10 @@ MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 bash -lc '<命令>'   # 从 Windows �
 - Windows 侧：`curl 127.0.0.1:6333/readyz`、`7700/health` 均 200；
   `Test-NetConnection 127.0.0.1 -Port 5432/6379` TcpTestSucceeded=True；
 - 韧性：`systemctl restart finrag-pg` 后恢复 healthy 且数据可查；valkey
-  stop/start 恢复；**WSL 冷启动后四服务随 systemd 自动拉起并 healthy**（意外实测）；
+  stop/start 恢复；**WSL 冷启动后四服务随 systemd 自动拉起并 healthy**；
+  `finrag-minio` / `maxkb`（restart=always、无 Quadlet 单元）在冷启动后由
+  `podman-restart.service` 自动恢复——T1-6 断电演练实测 +177.5s/+187.1s 自动 Up，
+  早前“需人工 podman start”的观察已推翻；
 - 内存（稳态 cgroup 口径）：valkey 2.8M + pg 4.5M + qdrant 54M + meili 6.3M
   ≈ **68MB**（目标 ≤1.0GB，maxkb/minio 不计）；
 - 落盘：镜像/卷均在 WSL ext4（`D:\wsl\ubuntu22.04\ext4.vhdx`，51GB），无 C 盘写入。
@@ -129,6 +135,8 @@ MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 bash -lc '<命令>'   # 从 Windows �
 ## 运维注意
 
 - WSL2 发行版在最后一个 wsl.exe 客户端退出后约 60s 会关停 VM（实测：强杀 wsl.exe
-  客户端 → VM 空闲关闭 → 四服务虽能随下次冷启动自愈，但 finrag-minio / maxkb
-  不会自动恢复，需人工 `podman start`）。线上演示期间请保持有常驻 wsl 会话
-  （如 Windows 侧计划任务/WMI 常驻进程），避免空闲关停；断电演练由后续 Agent 统一负责。
+  客户端 → VM 空闲关闭）。线上演示期间必须保持一个常驻 wsl 客户端：`deploy/start-local.ps1`
+  会启动隐藏的 `sleep infinity` 保活进程，防止空闲关停。冷启动恢复路径已由
+  `deploy/t1-power-drill.ps1 -Confirm` 演练验证：四核心服务随 systemd 自动拉起，
+  `finrag-minio` / `maxkb` 由 `podman-restart.service` 自动恢复（中断窗口 139.4s，
+  目标 ≤180s）；演练脚本仍保留 `podman start` 兜底以防单元退化。

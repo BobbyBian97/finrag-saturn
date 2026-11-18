@@ -46,6 +46,9 @@ data/bin/age.exe|age-keygen.exe   # age v1.2.0（Windows amd64）
 icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
 ```
 
+`encrypt-backups.ps1` 每次运行都会对 `age.key` 重放这条收紧命令（幂等），
+避免新建/恢复密钥后 ACL 回退到继承状态；失败仅告警，不阻断加密。
+
 ## 出机审批流程（.age 包离机）
 
 1. 发起人执行备份链（backup → encrypt），确认 staging 内明文已删、
