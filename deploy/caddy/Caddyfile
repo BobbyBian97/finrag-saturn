@@ -1,0 +1,56 @@
+# FinRAG Saturn edge proxy (T1).
+#
+# Plain HTTP only: public TLS terminates on the Tencent server nginx
+# (https://finrag.ai-bong.cn -> server 127.0.0.1:8501 -> reverse SSH tunnel
+# -> local :8088), so auto_https stays off and the Caddy admin API endpoint
+# is disabled to keep the surface minimal.
+#
+# Streamlit needs websocket upgrades; Caddy's reverse_proxy passes Upgrade
+# headers through by default, so no extra transport config is required.
+# No CSP header is set on purpose: none of the headers below restrict
+# script/eval, and the Streamlit bundle loads unmodified (see README.md for
+# the fallback CSP should a future Streamlit version break).
+{
+	auto_https off
+	admin off
+}
+
+# Public edge (reached via the reverse SSH tunnel): same-origin QA frontend
+# plus the /api/* routes to the FastAPI backend.
+:8088 {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+		-Via
+	}
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8010
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8501
+	}
+}
+
+# LAN-only admin edge: host/port-level separation from the public entry.
+# Binds all interfaces; exposure is the home LAN (Windows firewall + NAT,
+# same model as the 8501/8502 Streamlit listeners).
+:8089 {
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+		-Via
+	}
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8010
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8502
+	}
+}

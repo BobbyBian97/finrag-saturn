@@ -1,0 +1,27 @@
+# FinRAG-Saturn T1 - Meilisearch full-text search (rootful Quadlet unit)
+# Installed to /etc/containers/systemd/ by deploy/podman/install-quadlets.sh
+# Secret: meili_master_key, injected as an environment variable via
+# "type=env" (verified working on podman 4.6.2; no wrapper script needed).
+[Unit]
+Description=FinRAG-Saturn: Meilisearch full-text search (finrag-meili)
+
+[Container]
+Image=docker.io/getmeili/meilisearch:v1.15.0
+ContainerName=finrag-meili
+PublishPort=127.0.0.1:7700:7700
+Volume=finrag-meili-data:/meili_data
+Environment=MEILI_ENV=production
+Environment=MEILI_NO_ANALYTICS=true
+Secret=meili_master_key,type=env,target=MEILI_MASTER_KEY
+HealthCmd=curl -sf http://localhost:7700/health
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=15s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

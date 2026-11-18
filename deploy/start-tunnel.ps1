@@ -1,29 +1,34 @@
 # FinRAG Saturn tunnel daemon (T0-6): reverse SSH tunnel to the Tencent server
 # with exponential-backoff reconnect, log rotation and idempotent start.
-#
-# Started hidden by deploy\start-local.ps1 (or manually / via scheduled task):
+# T1: the LOCAL end of the forward is parameterized. Default 8088 routes the
+# public path through the Caddy edge (security headers); -TargetPort 8501
+# restores the legacy direct-to-Streamlit path (rollback):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-tunnel.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-tunnel.ps1 -TargetPort 8501
 # Log: data\tunnel.log (rotated, only recent lines are kept)
 #
 # Reconnect policy: 5s -> 10s -> 20s -> ... -> 300s cap (doubling); the backoff
 # resets to 5s once a connection has stayed up for >= 60s (stable connection).
-# Idempotent: exits cleanly when another daemon or an existing tunnel ssh is
-# already running (matches the -R forward signature used by both the new daemon
-# and the legacy data\run-tunnel.bat loop).
+# Idempotent: exits cleanly when another daemon is running or when ANY ssh
+# already owns the server-side 127.0.0.1:8501 forward, whatever its local
+# target port (prevents a stale old-target process being missed or double
+# tunnels when switching targets). Switching targets therefore requires
+# stopping the previous daemon + ssh first (see deploy\caddy\README.md).
+param([int]$TargetPort = 8088)
 $ErrorActionPreference = "Continue"
 $root = "D:\workspace\AI-RAGFinance\finrag-saturn"
 $ssh = "C:\Program Files\Git\usr\bin\ssh.exe"
 $key = Join-Path $env:USERPROFILE ".ssh\tencent_aimonitor2"
 $logDir = Join-Path $root "data"
 $log = Join-Path $logDir "tunnel.log"
-$forward = "127.0.0.1:8501:127.0.0.1:8501"
+$forward = "127.0.0.1:8501:127.0.0.1:$TargetPort"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
 # --- Idempotency: another daemon process or a live tunnel ssh wins. ---
 $dupDaemon = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
     Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like "*start-tunnel.ps1*" }
 $tunnelSsh = Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" |
-    Where-Object { $_.CommandLine -like "*-R $forward*" }
+    Where-Object { $_.CommandLine -match "-R\s+127\.0\.0\.1:8501:127\.0\.0\.1:\d+" }
 if ($dupDaemon -or $tunnelSsh) {
     Write-Host "tunnel already running (daemon=$([bool]$dupDaemon) ssh=$([bool]$tunnelSsh)); nothing to do"
     exit 0
@@ -47,10 +52,10 @@ $backoff = 5
 $maxBackoff = 300
 $stableSeconds = 60
 
-Write-TunnelLog "tunnel daemon starting (pid $PID)"
+Write-TunnelLog "tunnel daemon starting (pid $PID, local target $TargetPort)"
 
 while ($true) {
-    Write-TunnelLog "connecting"
+    Write-TunnelLog "connecting (local target $TargetPort)"
     $startedAt = Get-Date
     & $ssh -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes `
         -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes `

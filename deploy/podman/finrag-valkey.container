@@ -1,0 +1,43 @@
+# FinRAG-Saturn T1 - Valkey 8 cache/queue (rootful Quadlet unit)
+# Installed to /etc/containers/systemd/ by deploy/podman/install-quadlets.sh
+# Secret: valkey_password (file-mounted at /run/secrets/valkey_password).
+#
+# NOTE: Quadlet in podman 4.6 lacks an entrypoint override key (that landed
+# in podman 5.x), so the wrapper is passed as the container command instead;
+# the image's own docker-entrypoint.sh simply exec's it, and the wrapper
+# itself does the setpriv privilege drop to the "valkey" user.
+#
+# requirepass is materialized into a 0600 config file by the wrapper script
+# (valkey-entrypoint.sh, installed to /etc/finrag/ and bind-mounted read-only),
+# then the server is exec'd with dropped privileges. This keeps the password
+# out of process args (invisible to `ps` inside the container) - unlike
+# `valkey-server --requirepass "$(cat ...)"` which leaks it into the process
+# list. The healthcheck passes the password via the REDISCLI_AUTH env var for
+# the same reason (valkey-cli 8.x honors REDISCLI_AUTH; VALKEYCLI_AUTH is NOT
+# honored as of valkey 8.1.1 - verified experimentally).
+[Unit]
+Description=FinRAG-Saturn: Valkey 8 cache/queue (finrag-valkey)
+
+[Container]
+Image=docker.io/valkey/valkey:8.1.1
+ContainerName=finrag-valkey
+PublishPort=127.0.0.1:6379:6379
+Volume=finrag-valkey-data:/data
+Secret=valkey_password
+# Bind-mount the wrapper script read-only. NOTE: quadlet 4.6.2 panics on
+# bare "readonly"/"ro" segments in Mount= (its parser expects key=value for
+# every comma segment), so Volume= short syntax with ":ro" is used instead.
+Volume=/etc/finrag/valkey-entrypoint.sh:/usr/local/bin/finrag-valkey-entrypoint.sh:ro
+Exec=/usr/local/bin/finrag-valkey-entrypoint.sh
+HealthCmd=/bin/sh -c 'REDISCLI_AUTH=$(cat /run/secrets/valkey_password) valkey-cli ping | grep -q PONG'
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=10s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

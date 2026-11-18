@@ -1,0 +1,27 @@
+# FinRAG-Saturn T1 - Qdrant vector search (rootful Quadlet unit)
+# Installed to /etc/containers/systemd/ by deploy/podman/install-quadlets.sh
+# No secret needed (no auth on 127.0.0.1-bound port; LAN exposure is blocked
+# by publishing on loopback only).
+# The qdrant image ships /usr/bin/bash but NO curl/wget/busybox, so the
+# healthcheck probes /readyz with a minimal HTTP request over bash /dev/tcp.
+[Unit]
+Description=FinRAG-Saturn: Qdrant vector search (finrag-qdrant)
+
+[Container]
+Image=docker.io/qdrant/qdrant:v1.13.2
+ContainerName=finrag-qdrant
+PublishPort=127.0.0.1:6333:6333
+PublishPort=127.0.0.1:6334:6334
+Volume=finrag-qdrant-data:/qdrant/storage
+HealthCmd=/usr/bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf "GET /readyz HTTP/1.0\r\n\r\n" >&3 && read -r -u 3 status && case "$status" in *200*) exit 0;; *) exit 1;; esac'
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=15s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
