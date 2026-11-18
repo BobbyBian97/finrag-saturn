@@ -3,6 +3,8 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-api.ps1
 # Production channel (fail-closed identity + bge-m3 vectors):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-api.ps1 -Env prod
+# The effective env is recorded in data\api-env.txt so an idempotent re-run can
+# warn when the requested env differs from what is actually listening.
 # Logs: data\api.out.log, data\api.err.log
 param([string]$Env = $(if ($env:FINRAG_ENV) { $env:FINRAG_ENV } else { "dev" }))
 $ErrorActionPreference = "Continue"
@@ -29,9 +31,15 @@ if (-not $env:FINRAG_ENV_FILE -and (Test-Path $envFile)) {
     $env:FINRAG_ENV_FILE = $envFile
 }
 
+$marker = Join-Path $logDir "api-env.txt"
 $listener = Get-NetTCPConnection -LocalPort 8010 -State Listen -ErrorAction SilentlyContinue
 if ($listener) {
-    Write-Host "API already listening on 8010"
+    $runningEnv = if (Test-Path $marker) { (Get-Content -Path $marker -Raw).Trim() } else { "unknown" }
+    if ($runningEnv -ne "unknown" -and $runningEnv -ne $Env) {
+        Write-Host "API already listening on 8010 but running env is '$runningEnv' (requested '$Env'); NOT restarted. Stop the API process before switching env."
+    } else {
+        Write-Host "API already listening on 8010 (env: $runningEnv)"
+    }
     return
 }
 
@@ -65,4 +73,5 @@ Start-Process -FilePath $python `
     -WorkingDirectory $root -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logDir "api.out.log") `
     -RedirectStandardError (Join-Path $logDir "api.err.log")
+Set-Content -Path $marker -Value $Env -NoNewline -Encoding ascii
 Write-Host "API starting on http://127.0.0.1:8010 (env: $Env)"

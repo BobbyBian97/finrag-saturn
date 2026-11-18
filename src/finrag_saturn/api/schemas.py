@@ -22,6 +22,8 @@ class CitationOut(BaseModel):
 class AskRequest(BaseModel):
     question: str
     session_id: str | None = None
+    # 流式降级重放专用：SSE 侧已先落用户问题时置 False，避免重复落库。
+    persist_question: bool = True
 
 
 class AskResponse(BaseModel):

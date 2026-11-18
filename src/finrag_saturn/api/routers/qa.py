@@ -63,7 +63,12 @@ def ask(
     container: Container = Depends(get_container),
 ) -> AskResponse:
     """单轮问答（携带 session_id 时复用会话历史）。"""
-    answer = container.qa.ask(payload.question, user, session_id=payload.session_id)
+    answer = container.qa.ask(
+        payload.question,
+        user,
+        session_id=payload.session_id,
+        persist_question=payload.persist_question,
+    )
     return to_ask_response(
         answer,
         disclaimer=container.settings.disclaimer_text,

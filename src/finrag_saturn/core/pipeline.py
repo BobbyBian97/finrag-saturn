@@ -64,7 +64,12 @@ class QAPipeline:
         self.context_prefix_enabled = context_prefix_enabled
 
     def _prepare(
-        self, question: str, user: User, *, session_id: str | None
+        self,
+        question: str,
+        user: User,
+        *,
+        session_id: str | None,
+        persist_user_question: bool = True,
     ) -> tuple[list[ChatMessage], list[RetrievalHit]]:
         """ask/ask_stream 共用前置：会话校验与历史 → 先落用户问题 → 检索/精排/裁剪。"""
         history: list[ChatMessage] = []
@@ -75,7 +80,11 @@ class QAPipeline:
                 raise NotFoundError(f"会话不存在：{session_id}")
             history = self.session_store.history(session_id)[-self.max_history_messages :]
 
-        if session_id is not None and self.session_store is not None:
+        if (
+            persist_user_question
+            and session_id is not None
+            and self.session_store is not None
+        ):
             # 先落用户问题：即使检索/生成失败，刷新后问题仍然保留。
             self.session_store.append_message(
                 session_id, ChatMessage(role="user", content=question)
@@ -112,13 +121,29 @@ class QAPipeline:
                 detail={"question": question, "session_id": session_id},
             )
 
-    def ask(self, question: str, user: User, *, session_id: str | None = None) -> Answer:
-        """执行完整问答链路（含拒答与审计；拒答同样入审计）。"""
+    def ask(
+        self,
+        question: str,
+        user: User,
+        *,
+        session_id: str | None = None,
+        persist_question: bool = True,
+    ) -> Answer:
+        """执行完整问答链路（含拒答与审计；拒答同样入审计）。
+
+        ``persist_question=False`` 供流式降级重放使用：SSE 侧已先落用户
+        问题后连接中断时，非流式回退不得把同一问题二次落库。
+        """
         started = time.perf_counter()
         audit = AuditService(self.audit_logger) if self.audit_logger is not None else None
         self._query_audit(audit, question, user, session_id)
 
-        history, hits = self._prepare(question, user, session_id=session_id)
+        history, hits = self._prepare(
+            question,
+            user,
+            session_id=session_id,
+            persist_user_question=persist_question,
+        )
         answer = self.generator.generate(question, hits, history)
         answer.latency_ms = (time.perf_counter() - started) * 1000
 

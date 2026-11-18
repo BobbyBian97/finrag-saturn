@@ -272,3 +272,25 @@ def test_ask_stream_missing_terminal_becomes_error() -> None:
     events = _events(pipeline, "q", session_id=None)
     assert [e.kind for e in events][-1] == EVT_ERROR
     assert "未返回" in events[-1].message
+
+
+def test_ask_persist_question_false_keeps_single_assistant_message(store) -> None:
+    """流式降级重放：persist_question=False 不重复落用户问题。"""
+    chat = StreamChat(["营业收入为12.5亿元[1]。"])
+    pipeline = QAPipeline(
+        authorizer=RoleBasedAuthorizer(),
+        retriever=FakeRetriever(_hits()),
+        generator=GroundedGenerator(chat=chat),
+        reranker=RerankStage(),
+        audit_logger=store,
+        session_store=store,
+        top_k=2,
+        candidate_k=30,
+    )
+    session_id = store.create("admin", title="降级重放")
+    answer = pipeline.ask(
+        "营业收入是多少？", _admin(), session_id=session_id, persist_question=False
+    )
+    messages = store.history(session_id)
+    assert [m.role for m in messages] == ["assistant"]
+    assert messages[0].content == answer.content

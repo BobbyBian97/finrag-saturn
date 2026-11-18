@@ -1,9 +1,13 @@
 # FinRAG Saturn local runner: Streamlit + reverse SSH tunnel to the Tencent server.
 # Start detached (survives the launching shell); returns immediately:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-local.ps1
+# Production channel by default (this script is what autostart runs); the API
+# env is forwarded to start-api.ps1 so logon/reboot recovery keeps prod
+# fail-closed semantics. Dev override: -Env dev (or set FINRAG_ENV).
 # Logs: data\streamlit.out.log, data\streamlit.err.log, data\tunnel.log
 # T0-6: the tunnel moved to the background daemon deploy\start-tunnel.ps1
 # (exponential-backoff reconnect + log rotation + idempotent start).
+param([string]$Env = $(if ($env:FINRAG_ENV) { $env:FINRAG_ENV } else { "prod" }))
 $ErrorActionPreference = "Continue"
 $root = "D:\workspace\AI-RAGFinance\finrag-saturn"
 $python = Join-Path $root ".venv\Scripts\python.exe"
@@ -37,7 +41,7 @@ $env:FINRAG_ACCESS_TOKEN = (Get-Content -Path $tokenFile -Raw).Trim()
 
 # Backing services: local Ollama LLM + FinRAG API (idempotent, detached).
 & (Join-Path $root "deploy\start-ollama.ps1")
-& (Join-Path $root "deploy\start-api.ps1")
+& (Join-Path $root "deploy\start-api.ps1") -Env $Env
 
 $env:FINRAG_API_BASE_URL = "http://127.0.0.1:8010"
 $env:FINRAG_TIMEOUT = "130"
