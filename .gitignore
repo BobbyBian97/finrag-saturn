@@ -7,6 +7,5 @@ __pycache__/
 build/
 dist/
 data/
-deploy/
 *.db
 .env
