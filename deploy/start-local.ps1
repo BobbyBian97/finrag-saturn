@@ -1,0 +1,64 @@
+# FinRAG Saturn local runner: Streamlit + reverse SSH tunnel to the Tencent server.
+# Start detached (survives the launching shell); returns immediately:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-local.ps1
+# Logs: data\streamlit.out.log, data\streamlit.err.log, data\tunnel.log
+# T0-6: the tunnel moved to the background daemon deploy\start-tunnel.ps1
+# (exponential-backoff reconnect + log rotation + idempotent start).
+$ErrorActionPreference = "Continue"
+$root = "D:\workspace\AI-RAGFinance\finrag-saturn"
+$python = Join-Path $root ".venv\Scripts\python.exe"
+$logDir = Join-Path $root "data"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+# Starlette/Streamlit spool large uploads into process TEMP; keep it on D:
+# (FINRAG_UPLOAD_TEMP_DIR or <repo>\data\tmp), never the system C: drive.
+$uploadTemp = $env:FINRAG_UPLOAD_TEMP_DIR
+if (-not $uploadTemp) { $uploadTemp = Join-Path $root "data\tmp" }
+New-Item -ItemType Directory -Force -Path $uploadTemp | Out-Null
+$env:TEMP = $uploadTemp
+$env:TMP = $uploadTemp
+$env:TMPDIR = $uploadTemp
+
+# Point config at repo-root .env when present (FINRAG_ENV_FILE); explicit FINRAG_* wins.
+$envFile = Join-Path $root ".env"
+if (-not $env:FINRAG_ENV_FILE -and (Test-Path $envFile)) {
+    $env:FINRAG_ENV_FILE = $envFile
+}
+
+# LAN access token: generated once, stored in data/access_token.txt (git-ignored).
+$tokenFile = Join-Path $logDir "access_token.txt"
+if (-not (Test-Path $tokenFile)) {
+    $bytes = New-Object byte[] 18
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $token = [Convert]::ToBase64String($bytes).Replace("+", "A").Replace("/", "B").Replace("=", "")
+    Set-Content -Path $tokenFile -Value $token -NoNewline -Encoding ascii
+}
+$env:FINRAG_ACCESS_TOKEN = (Get-Content -Path $tokenFile -Raw).Trim()
+
+# Backing services: local Ollama LLM + FinRAG API (idempotent, detached).
+& (Join-Path $root "deploy\start-ollama.ps1")
+& (Join-Path $root "deploy\start-api.ps1")
+
+$env:FINRAG_API_BASE_URL = "http://127.0.0.1:8010"
+$env:FINRAG_TIMEOUT = "130"
+
+$listener = Get-NetTCPConnection -LocalPort 8501 -State Listen -ErrorAction SilentlyContinue
+if (-not $listener) {
+    Start-Process -FilePath $python `
+        -ArgumentList @("-m", "streamlit", "run", "src/finrag_saturn/ui/qa_app.py",
+                        "--server.address", "0.0.0.0", "--server.port", "8501",
+                        "--server.headless", "true", "--browser.gatherUsageStats", "false") `
+        -WorkingDirectory $root -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $logDir "streamlit.out.log") `
+        -RedirectStandardError (Join-Path $logDir "streamlit.err.log")
+    Start-Sleep -Seconds 3
+}
+
+# Tunnel daemon: hidden background script (survives this shell, reconnects with
+# exponential backoff, rotates data\tunnel.log). start-tunnel.ps1 exits on its
+# own when a tunnel is already running, so repeated starts are safe.
+Start-Process -FilePath "powershell.exe" `
+    -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", (Join-Path $root "deploy\start-tunnel.ps1")) `
+    -WorkingDirectory $root -WindowStyle Hidden
+Write-Host "Tunnel daemon started (deploy\start-tunnel.ps1); log: data\tunnel.log"
