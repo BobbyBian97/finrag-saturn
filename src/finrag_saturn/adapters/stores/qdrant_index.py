@@ -6,9 +6,11 @@
   section_path（list，可空）、clause（可空）、is_table、seq；为 corpus_id /
   data_level / doc_version / doc_id 建 keyword/integer payload 索引支撑过滤与
   按文档删除。
-- 点 id 陷阱：本项目 chunk id 为 ``uuid.uuid4().hex``（32 位无连字符），Qdrant
-  点 id 需 UUID 字符串或整数 → ``str(uuid.UUID(chunk_id))`` 转换，原始 id 存
-  payload（``chunk_id``）。
+- 点 id 陷阱：本项目 chunk id 并非 UUID，而是 ``{doc_id}-{seq:04d}``
+  （``core.ingest.chunkers`` 产物，doc_id 为 uuid4().hex，如
+  ``2bcc…-0000``）；Qdrant 点 id 需 UUID → ``_point_id`` 先直解（兼容历史
+  纯 hex / 带连字符形态），复合 id 走 uuid5 固定命名空间确定性派生——写入
+  与删除必须共享同一映射，否则删除漏删；原始 id 存 payload（``chunk_id``）。
 - 权限过滤在引擎侧前置（corpus_id/data_level payload 过滤），score 即余弦
   相似度（distance=Cosine，有界 [-1, 1]）。
 
@@ -40,19 +42,33 @@ _PAYLOAD_INDEXES: tuple[tuple[str, str], ...] = (
     ("doc_id", "keyword"),
 )
 
+# uuid5 派生命名空间（固定值，一经选定绝不更换）：点 id 必须跨进程/跨重启
+# 稳定——upsert 与 delete_points_by_ids 必须由同一 chunk id 派生同一点 id，
+# 映射漂移即删除漏删、引擎残留（drift）。若更换此常量须同步执行引擎全量重建。
+_POINT_NAMESPACE = uuid.UUID("7f3c2a58-1e94-4b6d-9c0f-8a2b5d4e6f10")
+
 
 def _point_id(chunk_id: str) -> str:
-    """chunk id（uuid4().hex）→ Qdrant 点 id（带连字符 UUID 字符串）。
+    """chunk id → Qdrant 点 id（UUID 字符串，确定性派生）。
 
-    非法 id（既非 32 位 hex 也非 UUID 串）直接报错：静默跳过会造成「PG 有、
-    引擎无」的隐性 drift，宁可 fail-closed。
+    真实 chunk id 为 ``{doc_id}-{seq:04d}``（chunkers.py 产物，doc_id 为
+    uuid4().hex），本身不是合法 UUID：先按 UUID 直解（兼容历史纯 hex /
+    带连字符形态，行为与旧版一致），解析失败则用固定命名空间 uuid5 确定性
+    派生——同一 chunk id 永远映射到同一点 id，写入与删除共享该映射；原始
+    chunk id 存 payload（``chunk_id``），DistributedIndex 检索回源不依赖点 id。
+
+    空 / None / 非字符串直接报错：静默跳过会造成「PG 有、引擎无」的隐性
+    drift，宁可 fail-closed。
     """
-    try:
-        return str(uuid.UUID(str(chunk_id)))
-    except (ValueError, AttributeError, TypeError):
+    if not isinstance(chunk_id, str) or not chunk_id:
         raise ProviderError(
-            f"chunk id 不是合法 UUID：{chunk_id!r}；分布式索引的切片 id 必须为 uuid4().hex"
-        ) from None
+            f"chunk id 不得为空或非字符串：{chunk_id!r}；"
+            "分布式索引的点 id 派生依赖非空 chunk id"
+        )
+    try:
+        return str(uuid.UUID(chunk_id))
+    except ValueError:
+        return str(uuid.uuid5(_POINT_NAMESPACE, chunk_id))
 
 
 class QdrantIndex:
