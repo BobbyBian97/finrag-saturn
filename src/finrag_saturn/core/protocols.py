@@ -20,8 +20,11 @@ from finrag_saturn.types import (
     ChunkPolicy,
     Document,
     IndexStats,
+    ParseStatus,
+    PermissionGrant,
     RetrievalHit,
     Session,
+    StoredFile,
     User,
 )
 
@@ -195,9 +198,21 @@ class AuditLogger(Protocol):
 
 @runtime_checkable
 class AuthStore(Protocol):
-    """认证与账号安全字段持久化（等保三级：会话、口令历史、锁定状态）。"""
+    """认证与账号安全字段持久化（等保三级：会话、口令历史、锁定状态）。
+
+    T2a 细化：并入用户登记/检索（UserAdminService 与组合根引导依赖）。
+    """
+
+    def save_user(self, user: User) -> None:
+        ...
 
     def get_user_by_id(self, user_id: str) -> User | None:
+        ...
+
+    def get_user_by_username(self, username: str) -> User | None:
+        ...
+
+    def list_users(self) -> list[User]:
         ...
 
     def get_user_security(self, user_id: str) -> dict[str, Any] | None:
@@ -279,3 +294,154 @@ class SessionStore(Protocol):
 
     def history(self, session_id: str) -> list[ChatMessage]:
         ...
+
+
+# ---- T2a 存储角色拆分（R3 §5.3）------------------------------------------
+# 方法签名与既有 SqliteStore 行为逐一对齐；SqliteStore / PgStore 双实现均满足。
+# 服务层类型标注可改用角色协议（按需渐进，不做大规模重构）。
+
+
+@runtime_checkable
+class DocumentStore(Protocol):
+    """文档元数据与接入状态机持久化（F-09）。"""
+
+    def save_document(self, doc: Document) -> None:
+        """UPSERT：仅供首次登记等有意插入场景。"""
+        ...
+
+    def update_document_if_exists(self, doc: Document) -> bool:
+        """行已存在才更新；不存在返回 False，绝不插入（防已删文档复活）。"""
+        ...
+
+    def get_document(self, document_id: str) -> Document | None:
+        ...
+
+    def find_document_by_source(self, corpus_id: str, source_uri: str) -> Document | None:
+        ...
+
+    def list_documents(self, *, corpus_id: str | None = None) -> list[Document]:
+        ...
+
+    def delete_document(self, document_id: str) -> None:
+        ...
+
+    def delete_document_if_terminal(self, document_id: str) -> bool:
+        """仅 indexed/failed 可删；单语句完成状态判断 + 删除。"""
+        ...
+
+    def update_parse_status(
+        self,
+        document_id: str,
+        status: str | ParseStatus,
+        *,
+        error: str | None = None,
+        error_type: str | None = None,
+    ) -> None:
+        ...
+
+    def count_documents(self, corpus_id: str | None = None) -> int:
+        ...
+
+
+@runtime_checkable
+class FileStore(Protocol):
+    """文件存储记录（文件身份 = 内容 SHA-256，F-09）。"""
+
+    def save_file(self, record: StoredFile) -> bool:
+        """按 (sha256, backend) 去重；返回是否真正新建记录。"""
+        ...
+
+    def get_file(self, file_id: str) -> StoredFile | None:
+        ...
+
+    def get_file_by_sha(self, sha256: str, backend: str) -> StoredFile | None:
+        ...
+
+    def delete_file(self, file_id: str) -> None:
+        ...
+
+    def count_documents_by_file(self, file_id: str) -> int:
+        ...
+
+
+@runtime_checkable
+class ChunkStore(Protocol):
+    """切片与索引状态持久化（F-03）。
+
+    T2b 专用的 ``replace_document_chunks`` / ``get_chunks_by_ids``（含
+    doc version 快照）为 PgStore 扩展面，不纳入本协议：SQLite 默认路径
+    不引入写时版本语义。
+    """
+
+    def save_chunks(
+        self,
+        chunks: Sequence[Chunk],
+        *,
+        corpus_id: str,
+        data_level: str,
+    ) -> None:
+        ...
+
+    def load_chunks(self) -> list[tuple[Chunk, str, str]]:
+        ...
+
+    def delete_chunks(self, document_id: str) -> list[str]:
+        ...
+
+    def count_chunks(self, corpus_id: str | None = None) -> int:
+        ...
+
+    def save_index_stats(self, stats: IndexStats) -> None:
+        ...
+
+    def index_stats(self, corpus_id: str) -> IndexStats | None:
+        ...
+
+    def list_index_stats(self) -> list[IndexStats]:
+        ...
+
+
+@runtime_checkable
+class GrantStore(Protocol):
+    """授权矩阵条目持久化（F-10）。"""
+
+    def add_grant(self, grant: PermissionGrant) -> None:
+        ...
+
+    def save_grant(self, grant: PermissionGrant) -> bool:
+        """幂等保存：等价条目已存在时不重复插入。"""
+        ...
+
+    def list_grants(self) -> list[PermissionGrant]:
+        ...
+
+
+@runtime_checkable
+class AuditChainStore(AuditLogger, Protocol):
+    """审计哈希链持久化（F-11）：写入、校验、留存清理。"""
+
+    def verify_audit_chain(self) -> bool:
+        ...
+
+    def audit_chain_status(self) -> tuple[bool, str]:
+        ...
+
+    def prune_audit(self, retention_days: int) -> int:
+        ...
+
+
+@runtime_checkable
+class PersistentStore(
+    DocumentStore,
+    FileStore,
+    ChunkStore,
+    GrantStore,
+    AuditChainStore,
+    AuthStore,
+    SessionStore,
+    Protocol,
+):
+    """T2a 组合根装配用聚合协议：覆盖全部持久化角色。
+
+    SqliteStore（默认）与 PgStore 均满足；运行时行为不因类型标注改变。
+    """

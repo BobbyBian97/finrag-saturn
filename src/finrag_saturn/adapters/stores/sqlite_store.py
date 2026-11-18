@@ -4,7 +4,6 @@ WAL 模式 + 单连接互斥锁；NF-02 并发或写入争用超限时，按同 
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import threading
@@ -16,6 +15,12 @@ from pathlib import Path
 from typing import Any
 
 from finrag_saturn.core.exceptions import NotFoundError, ProviderError
+from finrag_saturn.core.security.audit_chain import (
+    audit_hash as _audit_hash,
+)
+from finrag_saturn.core.security.audit_chain import (
+    parse_audit_detail,
+)
 from finrag_saturn.types import (
     AuditEvent,
     AuthSession,
@@ -184,59 +189,6 @@ def _dumps(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _canonical_audit_payload(
-    *,
-    event_id: str,
-    ts: str,
-    user_id: str,
-    action: str,
-    resource: str,
-    detail: Any,
-    outcome: str,
-    prev_hash: str,
-) -> str:
-    """审计哈希链的规范化 JSON（sort_keys，保证跨进程可复算）。"""
-    return json.dumps(
-        {
-            "id": event_id,
-            "ts": ts,
-            "user_id": user_id,
-            "action": action,
-            "resource": resource,
-            "detail": detail,
-            "outcome": outcome,
-            "prev_hash": prev_hash,
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-
-
-def _audit_hash(
-    *,
-    event_id: str,
-    ts: str,
-    user_id: str,
-    action: str,
-    resource: str,
-    detail: Any,
-    outcome: str,
-    prev_hash: str,
-) -> str:
-    payload = _canonical_audit_payload(
-        event_id=event_id,
-        ts=ts,
-        user_id=user_id,
-        action=action,
-        resource=resource,
-        detail=detail,
-        outcome=outcome,
-        prev_hash=prev_hash,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 class SqliteStore:
     """SessionStore / AuditLogger / 文档元数据与索引持久化的 SQLite 实现。"""
 
@@ -342,17 +294,13 @@ class SqliteStore:
             if row["hash"]:
                 prev = row["hash"]
                 continue
-            try:
-                detail = json.loads(row["detail"] or "{}")
-            except json.JSONDecodeError:
-                detail = row["detail"]
             digest = _audit_hash(
                 event_id=row["id"],
                 ts=row["ts"],
                 user_id=row["user_id"],
                 action=row["action"],
                 resource=row["resource"],
-                detail=detail,
+                detail=parse_audit_detail(row["detail"]),
                 outcome=row["outcome"],
                 prev_hash=prev,
             )
@@ -1207,17 +1155,13 @@ class SqliteStore:
         for index, row in enumerate(rows):
             if index > 0 and row["prev_hash"] != prev_hash:
                 return False, f"审计链断裂：事件 {row['id']} 的 prev_hash 不匹配"
-            try:
-                detail = json.loads(row["detail"] or "{}")
-            except json.JSONDecodeError:
-                detail = row["detail"]
             expected = _audit_hash(
                 event_id=row["id"],
                 ts=row["ts"],
                 user_id=row["user_id"],
                 action=row["action"],
                 resource=row["resource"],
-                detail=detail,
+                detail=parse_audit_detail(row["detail"]),
                 outcome=row["outcome"],
                 prev_hash=row["prev_hash"],
             )

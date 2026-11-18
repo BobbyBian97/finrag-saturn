@@ -27,12 +27,18 @@ from finrag_saturn.adapters.stores.hybrid_index import (
 )
 from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.config import Settings, load_app_settings
+from finrag_saturn.core.exceptions import ProviderError
 from finrag_saturn.core.generation.answer import GroundedGenerator
 from finrag_saturn.core.generation.refusal import RefusalPolicy
 from finrag_saturn.core.ingest.chunkers import FixedWindowChunker
 from finrag_saturn.core.ingest.loaders import LoaderRegistry
 from finrag_saturn.core.pipeline import QAPipeline
-from finrag_saturn.core.protocols import ChatProvider, EmbeddingProvider, StorageProvider
+from finrag_saturn.core.protocols import (
+    ChatProvider,
+    EmbeddingProvider,
+    PersistentStore,
+    StorageProvider,
+)
 from finrag_saturn.core.retrieval.hybrid import HybridRetriever
 from finrag_saturn.core.retrieval.rerank import RerankStage
 from finrag_saturn.core.security.authz import RoleBasedAuthorizer
@@ -56,7 +62,7 @@ class Container:
     """装配结果：API/UI 经此取用全部单例。"""
 
     settings: Settings
-    store: SqliteStore
+    store: PersistentStore  # T2a：SqliteStore | PgStore 双实现
     index: HybridIndex
     storage: StorageProvider
     authorizer: RoleBasedAuthorizer
@@ -85,13 +91,13 @@ def _build_loaders() -> LoaderRegistry:
     return registry
 
 
-def _seed_dev_admin(store: SqliteStore) -> None:
+def _seed_dev_admin(store: PersistentStore) -> None:
     """开发环境空库引导：预置 admin 账号（角色 sysadmin）。"""
     if not store.list_users():
         store.save_user(User(id="admin", username="admin", role="sysadmin"))
 
 
-def _seed_anonymous_grant(store: SqliteStore) -> None:
+def _seed_anonymous_grant(store: PersistentStore) -> None:
     """生产环境匿名只读授权（T0-3）：匿名角色可见全语料 public 级。
 
     仅 prod 预置（幂等）；dev 不预置，避免改变既有 e2e 授权面——dev 下
@@ -108,7 +114,7 @@ def _seed_anonymous_grant(store: SqliteStore) -> None:
     )
 
 
-def _ensure_admin_password(store: SqliteStore, settings: Settings) -> None:
+def _ensure_admin_password(store: PersistentStore, settings: Settings) -> None:
     """FINRAG_ADMIN_PASSWORD 仅用于 admin 账号首次设密：已有哈希绝不覆盖。"""
     if not settings.admin_password:
         return
@@ -151,6 +157,28 @@ def _build_storage(settings: Settings) -> StorageProvider:
     return LocalStorage(root)
 
 
+def _build_store(settings: Settings) -> PersistentStore:
+    """T2a 存储后端装配：默认 sqlite；postgres 按 DSN 构造 PgStore。
+
+    fail-closed：postgres 模式下依赖缺失或连接失败直接抛 ProviderError，
+    绝不静默降级回 sqlite。schema 由 Alembic 管理（PgStore 初始化仅校验）。
+    """
+    if settings.store_backend == "postgres":
+        try:
+            from finrag_saturn.adapters.stores.pg_store import PgStore
+        except ImportError as exc:
+            raise ProviderError(
+                "FINRAG_STORE_BACKEND=postgres 但缺少 PG 依赖；"
+                '请安装 pip install -e ".[pg]" 后重启'
+            ) from exc
+        return PgStore(
+            settings.pg_dsn,
+            pool_min=settings.pg_pool_min,
+            pool_max=settings.pg_pool_max,
+        )
+    return SqliteStore(settings.db_path)
+
+
 def build_container(
     settings: Settings | None = None,
     *,
@@ -160,7 +188,7 @@ def build_container(
 ) -> Container:
     """构建完整依赖图；chat/embedder/storage 可注入（测试或本地替身）。"""
     settings = settings or load_app_settings()
-    store = SqliteStore(settings.db_path)
+    store = _build_store(settings)
     storage = storage or _build_storage(settings)
     temp_dir = settings.upload_temp_dir or str(Path(settings.data_dir) / "tmp")
 

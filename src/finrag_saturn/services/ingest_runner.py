@@ -11,8 +11,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.core.exceptions import IngestError, ValidationError
+from finrag_saturn.core.protocols import PersistentStore
 from finrag_saturn.services.ingest_service import IngestService
 from finrag_saturn.types import DataLevel, ParseStatus
 
@@ -34,7 +34,7 @@ class IngestRunner:
     """queue.Queue + 单 daemon worker；首次入队时懒启动线程。"""
 
     def __init__(
-        self, ingest: IngestService, *, store: SqliteStore | None = None
+        self, ingest: IngestService, *, store: PersistentStore | None = None
     ) -> None:
         self.ingest = ingest
         self.store = store or ingest.store
