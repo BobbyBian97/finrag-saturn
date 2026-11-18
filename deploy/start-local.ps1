@@ -46,6 +46,26 @@ $env:FINRAG_ACCESS_TOKEN = (Get-Content -Path $tokenFile -Raw).Trim()
 & (Join-Path $root "deploy\start-ollama.ps1")
 & (Join-Path $root "deploy\start-api.ps1") -Env $Env
 
+# T2c: arq ingest worker — started ONLY when the queue backend is arq
+# (explicit FINRAG_QUEUE_BACKEND env wins; else the repo .env line is checked).
+# local mode keeps the in-process IngestRunner and starts nothing extra.
+$queueBackend = $env:FINRAG_QUEUE_BACKEND
+if (-not $queueBackend -and (Test-Path $envFile)) {
+    $line = Select-String -Path $envFile -Pattern '^\s*FINRAG_QUEUE_BACKEND\s*=\s*arq\s*(#|$)' -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($line) { $queueBackend = "arq" }
+}
+if ($queueBackend -eq "arq") {
+    $startWorker = Join-Path $root "deploy\start-worker.ps1"
+    if (Test-Path $startWorker) {
+        & $startWorker
+    } else {
+        Write-Host "deploy\start-worker.ps1 missing; arq worker not started"
+    }
+} else {
+    Write-Host "Queue backend is local; in-process ingest runner (no worker started)"
+}
+
 $env:FINRAG_API_BASE_URL = "http://127.0.0.1:8010"
 $env:FINRAG_TIMEOUT = "130"
 

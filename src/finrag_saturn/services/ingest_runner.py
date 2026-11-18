@@ -2,6 +2,8 @@
 
 约束：单进程、单 worker。多 uvicorn worker 或多实例部署时，同一来源可能被
 不同进程重复解析；生产部署须保持单进程（或后续引入外部分布式队列）。
+T2c：``FINRAG_QUEUE_BACKEND=arq`` 时改用 ``ArqIngestRunner``（Valkey 持久
+队列 + 独立 worker 进程），二者共同满足 :class:`IngestRunnerProtocol`。
 """
 from __future__ import annotations
 
@@ -9,7 +11,7 @@ import logging
 import queue
 import threading
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from finrag_saturn.core.exceptions import IngestError, ValidationError
 from finrag_saturn.core.protocols import PersistentStore
@@ -19,6 +21,59 @@ from finrag_saturn.types import DataLevel, ParseStatus
 logger = logging.getLogger(__name__)
 
 _TERMINAL_STATES = frozenset({ParseStatus.INDEXED, ParseStatus.FAILED})
+
+
+class IngestRunnerProtocol(Protocol):
+    """API 侧接入执行器契约（IngestRunner / ArqIngestRunner 鸭子类型共用）。
+
+    ``Container.ingest_runner`` 以本协议注解；documents 路由只依赖这五个
+    方法，实现可替换（local 单进程 / arq 多进程队列）。
+    """
+
+    def enqueue(
+        self,
+        source: str | None = None,
+        *,
+        file_id: str | None = None,
+        corpus_id: str,
+        title: str | None = None,
+        data_level: str | DataLevel = DataLevel.INTERNAL,
+        created_by: str = "",
+        effective_date: str | None = None,
+        expiry_date: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> tuple[str, bool]:
+        """prepare 落 PENDING 行并入队；返回 (document_id, deduplicated)。"""
+        ...  # pragma: no cover - 协议注解
+
+    def run_sync(
+        self,
+        source: str | None = None,
+        *,
+        file_id: str | None = None,
+        corpus_id: str,
+        title: str | None = None,
+        data_level: str | DataLevel = DataLevel.INTERNAL,
+        created_by: str = "",
+        effective_date: str | None = None,
+        expiry_date: str | None = None,
+        meta: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> str:
+        """同步接入：入队后等待终态；失败抛 IngestError。"""
+        ...  # pragma: no cover - 协议注解
+
+    def recover(self) -> list[str]:
+        """启动恢复：PENDING 重投，中断状态裁决；返回重新入队的 document_id。"""
+        ...  # pragma: no cover - 协议注解
+
+    def wait(self, document_id: str, timeout: float | None = None) -> bool:
+        """等待文档终态；超时返回 False。"""
+        ...  # pragma: no cover - 协议注解
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """停止执行器（进程内 worker / 连接池），可选。"""
+        ...  # pragma: no cover - 协议注解
 
 
 @dataclass
