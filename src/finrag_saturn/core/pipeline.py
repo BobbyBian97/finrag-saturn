@@ -2,13 +2,25 @@
 
 QAService.ask → Authorizer → Retriever → [Reranker] → Generator(拒答+引用)
 → SessionStore → AuditLogger。
+
+ask_stream（T0-5）：同一链路的流式形态——审计 QUERY（开始）→ 检索/精排/裁剪
+→ generate_stream → 终止事件落 session 消息与 ANSWER/REFUSAL 审计；任何异常
+路径同样审计并在事件层转 error（不向消费方泄漏堆栈）。
 """
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 
-from finrag_saturn.core.exceptions import NotFoundError
+from finrag_saturn.core.exceptions import FinragError, NotFoundError
 from finrag_saturn.core.generation.budget import fit_hits
+from finrag_saturn.core.generation.streaming import (
+    EVT_DELTA,
+    EVT_DONE,
+    EVT_ERROR,
+    EVT_REFUSAL,
+    StreamEvent,
+)
 from finrag_saturn.core.protocols import (
     AuditLogger,
     Authorizer,
@@ -18,7 +30,7 @@ from finrag_saturn.core.protocols import (
     SessionStore,
 )
 from finrag_saturn.core.security.audit import AuditAction, AuditService
-from finrag_saturn.types import Answer, ChatMessage, User
+from finrag_saturn.types import Answer, ChatMessage, RetrievalHit, User
 
 
 class QAPipeline:
@@ -51,19 +63,10 @@ class QAPipeline:
         self.max_context_chars = max_context_chars
         self.context_prefix_enabled = context_prefix_enabled
 
-    def ask(self, question: str, user: User, *, session_id: str | None = None) -> Answer:
-        """执行完整问答链路（含拒答与审计；拒答同样入审计）。"""
-        started = time.perf_counter()
-        audit = AuditService(self.audit_logger) if self.audit_logger is not None else None
-
-        if audit is not None:
-            audit.record(
-                user_id=user.id,
-                action=AuditAction.QUERY,
-                resource="qa",
-                detail={"question": question, "session_id": session_id},
-            )
-
+    def _prepare(
+        self, question: str, user: User, *, session_id: str | None
+    ) -> tuple[list[ChatMessage], list[RetrievalHit]]:
+        """ask/ask_stream 共用前置：会话校验与历史 → 先落用户问题 → 检索/精排/裁剪。"""
         history: list[ChatMessage] = []
         if session_id is not None:
             if self.session_store is None:
@@ -92,6 +95,30 @@ class QAPipeline:
             max_chars=self.max_context_chars,
             prefix_enabled=self.context_prefix_enabled,
         )
+        return history, list(hits)
+
+    def _query_audit(
+        self,
+        audit: AuditService | None,
+        question: str,
+        user: User,
+        session_id: str | None,
+    ) -> None:
+        if audit is not None:
+            audit.record(
+                user_id=user.id,
+                action=AuditAction.QUERY,
+                resource="qa",
+                detail={"question": question, "session_id": session_id},
+            )
+
+    def ask(self, question: str, user: User, *, session_id: str | None = None) -> Answer:
+        """执行完整问答链路（含拒答与审计；拒答同样入审计）。"""
+        started = time.perf_counter()
+        audit = AuditService(self.audit_logger) if self.audit_logger is not None else None
+        self._query_audit(audit, question, user, session_id)
+
+        history, hits = self._prepare(question, user, session_id=session_id)
         answer = self.generator.generate(question, hits, history)
         answer.latency_ms = (time.perf_counter() - started) * 1000
 
@@ -120,3 +147,105 @@ class QAPipeline:
                 },
             )
         return answer
+
+    def ask_stream(
+        self, question: str, user: User, *, session_id: str | None = None
+    ) -> Iterator[StreamEvent]:
+        """流式问答链路（T0-5）：delta* → refusal | done；异常转 error 事件。
+
+        终止事件（refusal/done）在产出给消费方之前先完成 session 落库与
+        ANSWER/REFUSAL 审计，客户端中途断开不影响留痕。
+        """
+        started = time.perf_counter()
+        audit = AuditService(self.audit_logger) if self.audit_logger is not None else None
+        self._query_audit(audit, question, user, session_id)
+
+        terminal: StreamEvent | None = None
+        try:
+            history, hits = self._prepare(question, user, session_id=session_id)
+            generate_stream = getattr(self.generator, "generate_stream", None)
+            if generate_stream is None:
+                # Generator 仅实现非流式契约（protocols.Generator 最小集）：
+                # 降级为一次性 delta + 终止事件，链路语义不变。
+                events: Iterator[StreamEvent] = self._single_shot_events(
+                    question, hits, history
+                )
+            else:
+                events = generate_stream(question, hits, history)
+            for event in events:
+                if event.kind == EVT_DELTA:
+                    yield event
+                else:
+                    terminal = event
+        except Exception as exc:
+            # 异常路径同样审计；对外事件不泄漏内部细节与堆栈。
+            if audit is not None:
+                audit.record(
+                    user_id=user.id,
+                    action=AuditAction.ANSWER,
+                    resource="qa",
+                    detail={
+                        "session_id": session_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                    outcome="error",
+                )
+            yield StreamEvent(kind=EVT_ERROR, message=self._client_message(exc))
+            return
+
+        if terminal is None or terminal.answer is None:
+            if audit is not None:
+                audit.record(
+                    user_id=user.id,
+                    action=AuditAction.ANSWER,
+                    resource="qa",
+                    detail={"session_id": session_id, "error": "生成器未返回终止事件"},
+                    outcome="error",
+                )
+            yield StreamEvent(kind=EVT_ERROR, message="生成器未返回结果")
+            return
+
+        answer = terminal.answer
+        answer.latency_ms = (time.perf_counter() - started) * 1000
+        if session_id is not None and self.session_store is not None:
+            self.session_store.append_message(
+                session_id,
+                ChatMessage(
+                    role="assistant",
+                    content=answer.content,
+                    citations=answer.citations,
+                    refused=answer.refused,
+                    latency_ms=answer.latency_ms,
+                ),
+            )
+        if audit is not None:
+            audit.record(
+                user_id=user.id,
+                action=AuditAction.REFUSAL if answer.refused else AuditAction.ANSWER,
+                resource="qa",
+                detail={
+                    "session_id": session_id,
+                    "citation_doc_ids": [c.doc_id for c in answer.citations],
+                    "refusal_reason": answer.refusal_reason,
+                    "latency_ms": answer.latency_ms,
+                },
+            )
+        yield terminal
+
+    def _single_shot_events(
+        self, question: str, hits: list[RetrievalHit], history: list[ChatMessage]
+    ) -> Iterator[StreamEvent]:
+        """无 generate_stream 的 Generator 降级路径：完整生成后一次性产出。"""
+        answer = self.generator.generate(question, hits, history)
+        if answer.content and not answer.refused:
+            yield StreamEvent(kind=EVT_DELTA, text=answer.content)
+        yield StreamEvent(
+            kind=EVT_REFUSAL if answer.refused else EVT_DONE, answer=answer
+        )
+
+    @staticmethod
+    def _client_message(exc: Exception) -> str:
+        """SSE 对外错误消息：业务异常透传文案，其余异常隐藏内部细节。"""
+        if isinstance(exc, FinragError):
+            return str(exc)
+        return "服务内部错误，请稍后重试"

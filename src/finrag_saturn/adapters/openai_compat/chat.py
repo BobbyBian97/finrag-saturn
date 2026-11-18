@@ -13,7 +13,13 @@ from finrag_saturn.types import ChatMessage
 
 
 class OpenAICompatChatProvider(ChatProvider):
-    """支持流式（stream=True 返回增量迭代器）与指数退避重试。"""
+    """支持流式（stream=True 返回增量迭代器）与指数退避重试。
+
+    超时口径（T0-5）：非流式维持总 ``timeout``；流式按阶段分立——
+    ``connect=5 / read=stream_read_timeout / write=10 / pool=5``，
+    read 超时即"无 >30s 静默请求"静默门（默认 30s，经
+    FINRAG_STREAM_READ_TIMEOUT 配置、由编排器接线）。
+    """
 
     def __init__(
         self,
@@ -23,12 +29,14 @@ class OpenAICompatChatProvider(ChatProvider):
         model: str,
         timeout: float = 60.0,
         max_retries: int = 3,
+        stream_read_timeout: float = 30.0,
     ) -> None:
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
         self.max_retries = max(1, max_retries)
+        self.stream_read_timeout = stream_read_timeout
 
     def _url(self) -> str:
         return f"{self.base_url.rstrip('/')}/chat/completions"
@@ -71,13 +79,21 @@ class OpenAICompatChatProvider(ChatProvider):
         raise ProviderError(f"Chat 调用失败：{last_error}")
 
     def _stream(self, payload: dict) -> Iterator[str]:
+        # 流式分立超时：read 静默门 stream_read_timeout；超时（含连接失败）
+        # 统一抛 ProviderError。
+        timeout = httpx.Timeout(
+            connect=5.0,
+            read=self.stream_read_timeout,
+            write=10.0,
+            pool=5.0,
+        )
         try:
             with httpx.stream(
                 "POST",
                 self._url(),
                 json=payload,
                 headers=self._headers(),
-                timeout=self.timeout,
+                timeout=timeout,
             ) as response:
                 response.raise_for_status()
                 for line in response.iter_lines():

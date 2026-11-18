@@ -1,8 +1,12 @@
-"""受控生成（F-06/F-08）：拒答判定 → 提示词构建 → 生成 → 引用对齐。"""
+"""受控生成（F-06/F-08）：拒答判定 → 提示词构建 → 生成 → 引用对齐。
+
+非流式 ``generate`` 与流式 ``generate_stream``（T0-5）共用拒答/提示词/引用
+逻辑，仅生成消费方式不同。
+"""
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 from finrag_saturn.core.generation.budget import fit_context
 from finrag_saturn.core.generation.citations import CitationBuilder
@@ -12,6 +16,13 @@ from finrag_saturn.core.generation.refusal import (
     REASON_NO_BASIS,
     RefusalPolicy,
     build_refusal_message,
+)
+from finrag_saturn.core.generation.streaming import (
+    EVT_DELTA,
+    EVT_DONE,
+    EVT_REFUSAL,
+    MarkerStreamScanner,
+    StreamEvent,
 )
 from finrag_saturn.core.protocols import ChatProvider, Generator
 from finrag_saturn.types import Answer, ChatMessage, RetrievalHit
@@ -79,6 +90,104 @@ class GroundedGenerator(Generator):
             evidence=list(hits),
             latency_ms=(time.perf_counter() - started) * 1000,
         )
+
+    def generate_stream(
+        self,
+        question: str,
+        hits: Sequence[RetrievalHit],
+        history: Sequence[ChatMessage] | None = None,
+    ) -> Iterator[StreamEvent]:
+        """流式受控生成（T0-5）。
+
+        事件序列：``delta*`` → ``refusal`` 或 ``done``（二者其一为终止事件）。
+        - 分数阈值拒答（should_refuse）在首个分片前完成，不触发生成；
+        - 生成端 [[NO_EVIDENCE]] 跨分片检测：标记先于任何实质内容出现时
+          立即中止底层流并返回拒答（不泄露半截标记）；正文已流出后出现
+          标记仅剥除、保留答案（与非流式 should_refuse_answer 对齐）；
+        - 结束后用 CitationBuilder.align 对齐引用，组装 Answer
+          （evidence 取前 3）。
+        """
+        started = time.perf_counter()
+        fitted = fit_context(
+            hits,
+            max_chars=self.max_context_chars,
+            prefix_enabled=self.prefix_enabled,
+        )
+        hits = fitted.hits
+        # 拒答判定基于检索原始分（T0-2 口径：本分支沿用 score 字段语义）。
+        refused, reason = self.refusal.should_refuse(question, hits)
+        if refused:
+            yield StreamEvent(
+                kind=EVT_REFUSAL, answer=self._refuse(hits, reason, started)
+            )
+            return
+
+        messages = build_qa_prompt(
+            question,
+            hits,
+            history,
+            disclaimer=self.disclaimer,
+            prefix_enabled=self.prefix_enabled,
+            material_texts=fitted.render_texts,
+        )
+        stream = self.chat.chat(messages, stream=True)
+        if isinstance(stream, str):
+            # 防御：Provider 忽略 stream 标志返回完整文本（测试替身/降级态）。
+            stream = iter([stream])
+
+        scanner = MarkerStreamScanner()
+        emitted: list[str] = []
+        aborted = False
+        try:
+            for piece in stream:
+                result = scanner.feed(piece if isinstance(piece, str) else str(piece))
+                if result.marker_hit and not scanner.has_substantive():
+                    # 标记先于任何实质内容：立即中止生成，半截标记未放行。
+                    aborted = True
+                    break
+                if result.text:
+                    emitted.append(result.text)
+                    yield StreamEvent(kind=EVT_DELTA, text=result.text)
+            if not aborted:
+                rest = scanner.flush()
+                if rest:
+                    emitted.append(rest)
+                    yield StreamEvent(kind=EVT_DELTA, text=rest)
+        finally:
+            # 正常结束、拒答中止、异常与消费方提前关闭（GeneratorExit）
+            # 都要立即释放底层迭代器/连接。
+            GroundedGenerator._close(stream)
+
+        if aborted:
+            yield StreamEvent(
+                kind=EVT_REFUSAL,
+                answer=self._refuse(hits, REASON_NO_BASIS, started),
+            )
+            return
+
+        content = "".join(emitted)
+        content, citations = self.citations.align(content, hits)
+        yield StreamEvent(
+            kind=EVT_DONE,
+            answer=Answer(
+                content=content.strip(),
+                citations=citations,
+                refused=False,
+                evidence=list(hits)[:3],
+                latency_ms=(time.perf_counter() - started) * 1000,
+            ),
+        )
+
+    @staticmethod
+    def _close(stream: object) -> None:
+        close = getattr(stream, "close", None)
+        if close is None:
+            return
+        try:
+            close()
+        except Exception:
+            # 关闭失败不影响主流程（连接由 httpx 上下文兜底回收）。
+            pass
 
     def _refuse(
         self, hits: Sequence[RetrievalHit], reason: str, started: float
