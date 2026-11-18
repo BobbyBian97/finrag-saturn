@@ -16,10 +16,8 @@ if ($listener) {
 
 $env:OLLAMA_MODELS = "D:\ollama\models"
 $env:OLLAMA_KEEP_ALIVE = "-1"
-# T0-5 首 token：问答链路每问先调 bge-m3 嵌入、再调 qwen 生成。默认单模型
-# 驻留会让两次调用互相换出（每次换载 6-10s）。保持两模型同时驻留，代价是
-# 6GB 显存下 qwen 略降 GPU 占比，但消除换载等待。
-$env:OLLAMA_MAX_LOADED_MODELS = "2"
+# 注（T0-5 实测）：6GB 显存下不要设置 OLLAMA_MAX_LOADED_MODELS=2——双模型
+# 同时驻留会把 qwen 挤成纯 CPU（实测 105s/次），比单模型换载（~20s）更差。
 
 Start-Process -FilePath $ollama -ArgumentList @("serve") `
     -WorkingDirectory $root -WindowStyle Hidden `
