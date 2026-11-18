@@ -16,6 +16,8 @@ def test_defaults() -> None:
     assert s.rerank_enable is False
     assert s.auth_mode == "local"
     assert s.audit_retention_days == 180
+    assert s.max_context_chars == 8000
+    assert s.chunk_keep_table_whole is True
 
 
 def test_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -23,11 +25,15 @@ def test_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FINRAG_EMBEDDING_ENABLE", "false")
     monkeypatch.setenv("FINRAG_REFUSAL_MIN_SCORE", "0.35")
     monkeypatch.setenv("FINRAG_DISCLAIMER_TEXT", "测试声明")
+    monkeypatch.setenv("FINRAG_MAX_CONTEXT_CHARS", "4000")
+    monkeypatch.setenv("FINRAG_CHUNK_KEEP_TABLE_WHOLE", "false")
     s = Settings.from_env()
     assert s.top_k == 7
     assert s.embedding_enable is False
     assert s.refusal_min_score == 0.35
     assert s.disclaimer_text == "测试声明"
+    assert s.max_context_chars == 4000
+    assert s.chunk_keep_table_whole is False
 
 
 def test_auth_defaults() -> None:
@@ -298,3 +304,55 @@ def test_storage_timeout_and_retries_defaults_env_and_validation(
         Settings(storage_timeout=0)
     with pytest.raises(ValueError, match="FINRAG_STORAGE_MAX_RETRIES"):
         Settings(storage_max_retries=-1)
+
+
+@pytest.mark.parametrize(
+    "kwargs,field",
+    [
+        ({"chunk_max_tokens": 63}, "FINRAG_CHUNK_MAX_TOKENS"),
+        ({"chunk_table_max_tokens": 63}, "FINRAG_CHUNK_TABLE_MAX_TOKENS"),
+        # 前缀开启：预算下限 103（前缀+包装）+ 64 = 167。
+        ({"chunk_max_tokens": 160}, "FINRAG_CHUNK_MAX_TOKENS"),
+        ({"chunk_table_max_tokens": 160}, "FINRAG_CHUNK_TABLE_MAX_TOKENS"),
+        ({"chunk_max_tokens": 166}, "FINRAG_CHUNK_MAX_TOKENS"),
+        ({"chunk_table_max_rows": 0}, "FINRAG_CHUNK_TABLE_MAX_ROWS"),
+        ({"chunk_token_safety": 0.4}, "FINRAG_CHUNK_TOKEN_SAFETY"),
+        ({"chunk_chars_per_token": 4.5}, "FINRAG_CHUNK_CHARS_PER_TOKEN"),
+        ({"chunk_size": 100, "chunk_overlap": 51}, "FINRAG_CHUNK_OVERLAP"),
+        ({"max_context_chars": 0}, "FINRAG_MAX_CONTEXT_CHARS"),
+    ],
+)
+def test_chunk_settings_reject_invalid(kwargs: dict, field: str) -> None:
+    with pytest.raises(ValueError, match=field):
+        Settings(**kwargs)
+
+
+def test_chunk_prefix_budget_error_mentions_fields_and_reserve() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        Settings(chunk_max_tokens=160)
+    message = str(exc_info.value)
+    assert "FINRAG_CHUNK_MAX_TOKENS" in message
+    assert "FINRAG_CHUNK_CHARS_PER_TOKEN" in message
+    assert "167" in message
+    assert "103" in message
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # 前缀关闭时只需 64；160 是合法边界（复核报告 m-08 指定用例）。
+        {"chunk_max_tokens": 160, "chunk_context_prefix_enable": False},
+        # 前缀开启时 167 恰为下限（103 + 64）。
+        {"chunk_max_tokens": 167},
+        {"chunk_table_max_tokens": 167},
+        {
+            "chunk_max_tokens": 64,
+            "chunk_table_max_tokens": 64,
+            "chunk_context_prefix_enable": False,
+        },
+    ],
+)
+def test_chunk_settings_accept_valid_boundaries(kwargs: dict) -> None:
+    s = Settings(**kwargs)
+    assert s.chunk_max_tokens >= 64
+    assert s.chunk_table_max_tokens >= 64

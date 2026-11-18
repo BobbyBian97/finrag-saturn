@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 
 from finrag_saturn.adapters.parsers.csv import CsvLoader
+from finrag_saturn.adapters.parsers.docx import DocxLoader
+from finrag_saturn.adapters.parsers.excel import ExcelLoader
 from finrag_saturn.adapters.parsers.html import HtmlLoader
 from finrag_saturn.adapters.parsers.ofd import OfdLoader
 from finrag_saturn.adapters.parsers.text import TextLoader
@@ -112,6 +114,75 @@ def test_html_loader_extracts_title_and_tables(tmp_path) -> None:
     blocks = doc.meta["blocks"]
     assert any(block["is_table"] for block in blocks)
     assert any("营业收入增长" in block["text"] for block in blocks)
+
+
+def test_html_layout_table_heading_and_metadata(tmp_path) -> None:
+    path = tmp_path / "公告.html"
+    path.write_text(
+        "<html><head><title>公告</title></head><body>"
+        "<table><tr><td><h2>关于推进普惠金融的通知</h2></td></tr></table>"
+        "<table><tr><td><p>一、总体要求</p><p>正文内容。</p></td></tr></table>"
+        "<h2>索 引 号：</h2><p>000014349/2023</p>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+    doc = HtmlLoader().load(str(path))
+    assert any(
+        block.get("section_path", [])[-1:] == ["关于推进普惠金融的通知"]
+        for block in doc.meta["blocks"]
+    )
+    assert all(
+        "索引" not in "".join(block.get("section_path", []))
+        for block in doc.meta["blocks"]
+    )
+    chunks = FixedWindowChunker(ChunkPolicy(min_chunk_chars=0)).chunk(doc)
+    assert any(chunk.anchor.get("section_path") for chunk in chunks)
+
+
+def test_docx_toc_exit_keeps_short_body(tmp_path) -> None:
+    import docx
+
+    path = tmp_path / "规则.docx"
+    document = docx.Document()
+    document.add_paragraph("目   录")
+    document.add_paragraph("第一章 总则 6")
+    document.add_paragraph("本办法自发布之日起施行")
+    document.add_paragraph("第一章 总则")
+    document.add_paragraph("第一条 为规范公司行为，制定本办法。")
+    document.save(str(path))
+
+    doc = DocxLoader().load(str(path))
+    texts = "\n".join(block["text"] for block in doc.meta["blocks"])
+    assert "本办法自发布之日起施行" in texts
+    assert doc.meta.get("skipped_toc_lines") == 2
+    chunks = FixedWindowChunker(ChunkPolicy(min_chunk_chars=0)).chunk(doc)
+    assert any(
+        chunk.anchor.get("section_path") == ["第一章 总则"] for chunk in chunks
+    )
+    assert all(
+        not (
+            len(path_) >= 2 and path_[-1] == path_[-2]
+        )
+        for chunk in chunks
+        for path_ in [chunk.anchor.get("section_path", [])]
+    )
+
+
+def test_excel_loader_writes_sheet(tmp_path) -> None:
+    from openpyxl import Workbook
+
+    path = tmp_path / "净值.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "资产"
+    sheet.append(["科目", "金额"])
+    sheet.append(["货币资金", 100])
+    workbook.save(str(path))
+
+    doc = ExcelLoader().load(str(path))
+    assert doc.meta["blocks"][0]["sheet"] == "资产"
+    chunks = FixedWindowChunker(ChunkPolicy(min_chunk_chars=0)).chunk(doc)
+    assert any(chunk.anchor.get("sheet") == "资产" for chunk in chunks)
 
 
 def test_registry_rejects_unknown_format() -> None:

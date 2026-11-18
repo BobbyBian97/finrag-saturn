@@ -18,6 +18,7 @@ from typing import Any
 
 from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.core.exceptions import (
+    ChunkAuditError,
     ConflictError,
     IngestError,
     NotFoundError,
@@ -27,9 +28,11 @@ from finrag_saturn.core.exceptions import (
 from finrag_saturn.core.ingest.chunkers import FixedWindowChunker
 from finrag_saturn.core.ingest.formats import filename_extension
 from finrag_saturn.core.ingest.loaders import LoaderRegistry
+from finrag_saturn.core.ingest.quality import ChunkAudit, audit_chunks
 from finrag_saturn.core.protocols import AuditLogger, Indexer, Loader, StorageProvider
 from finrag_saturn.core.security.audit import AuditAction, AuditService
 from finrag_saturn.types import (
+    Chunk,
     ChunkPolicy,
     DataLevel,
     Document,
@@ -54,6 +57,10 @@ _PARSE_ARTIFACT_KEYS = frozenset(
         "sheet_count",
         "char_count",
         "warning",
+        # DOCX 仅在新解析跳过 TOC 行数 >0 时写该键；重提无 TOC 时必须清理旧值。
+        "skipped_toc_lines",
+        # P0-6 切片审计结果：新版本失败时不得沿用旧版本的质量指标。
+        "chunk_audit",
     }
 )
 
@@ -296,9 +303,12 @@ class IngestService:
         - 解析+切片失败：重提恢复 attempt.base_status（通常 indexed），版本、
           标题、旧切片与旧解析产物保持不变；首次接入仍置 failed。错误写入
           error/error_type，attempt.status=failed，供状态查询与同步调用方判定。
-        - 提交阶段（删旧切片→写新索引）：版本 = base_version + 1，应用标题优先级
-          后进入 committing；此阶段失败只能置 failed，并 best-effort 清理该文档
-          可能已写入的切片与统计，确保 failed 内容不再被问答端检索。
+        - 提交阶段（快照旧切片→删旧切片→写新索引）：版本 = base_version + 1，
+          应用标题优先级后进入 committing。重提在删除旧切片前快照旧版本；提交
+          任一步失败时先清理可能半写入的新切片，再用快照恢复旧版本，文档回到
+          indexed + 基准版本/标题并记录 error（失败审计）。无法恢复（首次接入/
+          旧版本无切片/行已删除）或恢复本身失败时置 failed，并 best-effort 清理
+          该文档切片与统计，确保 failed 内容不再被问答端检索。
         - 所有「行已存在后」的写回（parsing/indexing/indexed/失败）均使用
           ``update_document_if_exists`` 条件写：在飞期间被绕过守卫直接删除时，
           任何阶段都不得把已删行复活；最终保存失败与提交失败（含行已删）都会
@@ -332,6 +342,7 @@ class IngestService:
         }
         file_record: StoredFile | None = None
         chunks = []
+        audit: ChunkAudit | None = None
 
         try:
             if pending.file_id:
@@ -385,20 +396,45 @@ class IngestService:
             chunks = self.chunker.chunk(loaded, policy=self.policy)
             if not chunks:
                 raise IngestError("未提取到可索引文本（可能为扫描件或空文档）")
+            # P0-6：删除旧切片/写新索引之前先审计数值完整性与结构指标。
+            # 数值缺失时抛 ChunkAuditError，重提旧版本切片保持不动。
+            audit = audit_chunks(
+                loaded,
+                chunks,
+                policy=self.policy or self.chunker.policy,
+            )
             # 切片数随文档视图返回（管理端完成卡与文档详情需要）；
             # 同时列入 _PARSE_ARTIFACT_KEYS，重提时不会沿用旧值。
             loaded.meta["chunk_count"] = len(chunks)
+            loaded.meta["chunk_audit"] = audit.as_dict()
+            if not audit.numeric_multiset_ok:
+                sample = (
+                    f"（样例：{', '.join(audit.missing_numeric[:5])}）"
+                    if audit.missing_numeric
+                    else ""
+                )
+                raise ChunkAuditError(
+                    "切片数值完整性校验失败：缺失 "
+                    f"{audit.numeric_missing_count} 个数值{sample}"
+                )
         except Exception as exc:  # noqa: BLE001 - 失败须落状态后统一抛 IngestError
             logger.exception("文档解析失败：%s", document_id)
             self._record_parse_failure(pending, internal, attempt, exc)
             raise IngestError(self._error_text(exc)) from exc
 
+        # 重提提交会先删旧切片再写新切片：删除前先快照旧版本，任一提交步骤失败
+        # 都以此恢复，避免瞬时 embedding/数据库错误让原本可检索的旧版本丢失。
+        # 快照失败时索引尚未改动，只需回滚文档行（见 _record_commit_failure）。
+        restore_chunks: list[Chunk] | None = None
+        index_cleared = False
         try:
             base_version = pending.version
             if attempt is not None:
                 base_version = int(attempt.get("base_version", pending.version))
                 attempt["status"] = "committing"
                 internal["attempt"] = attempt
+                if self._base_status(attempt.get("base_status")) is ParseStatus.INDEXED:
+                    restore_chunks = self._snapshot_document_chunks(loaded.id)
             loaded.version = base_version + 1 if attempt is not None else 1
             loaded.meta[_INTERNAL_META] = internal
             loaded.parse_status = ParseStatus.INDEXING
@@ -407,6 +443,7 @@ class IngestService:
                 raise IngestError("文档已被删除，放弃本次接入")
 
             if attempt is not None:
+                index_cleared = True
                 self.indexer.delete_document(loaded.id)
             stats = self.indexer.upsert(chunks)
             self.store.save_index_stats(stats)
@@ -435,10 +472,15 @@ class IngestService:
                 except Exception:  # pragma: no cover - 尽力清理，失败不影响抛错
                     logger.exception("清理已删除文档的索引失败：%s", document_id)
                 raise IngestError("文档已被删除，放弃本次接入")
-        except Exception as exc:  # noqa: BLE001 - 提交失败只能置 failed
+        except Exception as exc:  # noqa: BLE001 - 提交失败须恢复或置 failed
             logger.exception("文档提交索引失败：%s", document_id)
             self._record_commit_failure(
-                document_id, internal, exc, corpus_id=loaded.corpus_id
+                document_id,
+                internal,
+                exc,
+                corpus_id=loaded.corpus_id,
+                restore_chunks=restore_chunks,
+                index_cleared=index_cleared,
             )
             raise IngestError(self._error_text(exc)) from exc
 
@@ -454,6 +496,8 @@ class IngestService:
             if file_record is not None:
                 detail["file_id"] = file_record.id
                 detail["sha256"] = file_record.sha256
+            if audit is not None:
+                detail["chunk_audit"] = audit.as_dict()
             try:
                 self._audit.record(
                     user_id=loaded.created_by or "system",
@@ -613,6 +657,18 @@ class IngestService:
         # 条件写：解析期间行已删除则静默跳过，失败写回不得复活已删行。
         self.store.update_document_if_exists(pending)
 
+    def _snapshot_document_chunks(self, document_id: str) -> list[Chunk]:
+        """读取文档当前版本切片，作为重提提交失败时的恢复快照。
+
+        仅作内存快照、不写入任何持久化状态；SqliteStore 没有按文档读取切片的
+        公开方法，只能全量读取后过滤（该开销只发生在重提提交前）。
+        """
+        return [
+            chunk
+            for chunk, _, _ in self.store.load_chunks()
+            if chunk.doc_id == document_id
+        ]
+
     def _record_commit_failure(
         self,
         document_id: str,
@@ -620,30 +676,95 @@ class IngestService:
         exc: Exception,
         *,
         corpus_id: str | None = None,
+        restore_chunks: list[Chunk] | None = None,
+        index_cleared: bool = False,
     ) -> None:
-        """提交阶段失败：行尽力置 failed，并清理该文档可能已写入的切片。
+        """提交阶段失败：优先恢复旧版本；无法恢复时置 failed 并清理切片。
 
-        提交阶段已删旧切片且可能已写入部分新切片；无论行是否存在都 best-effort
-        调用 ``indexer.delete_document``，确保 failed 内容不再被检索、统计归零。
-        行已删时不复活（条件写返回 False 只跳过置 failed，清理照常执行）。
+        重提（base_status=indexed）在删旧切片前已快照 ``restore_chunks``。
+        失败时：索引尚未改动 → 只回滚文档行；已删旧切片且有快照 → 先删除可能
+        半写入的新切片（DB/内存/统计），再用快照 ``indexer.upsert`` 重建旧版本
+        （含重新生成向量）。恢复成功后文档回到 indexed + 基准版本/标题，仅记录
+        error/error_type 与 attempt.status=failed 作为失败审计。
+
+        无法恢复（首次接入、旧版本无切片、行已删除）或恢复本身失败时置 failed，
+        并 best-effort 清理该文档切片与统计，确保 failed 内容不可检索；恢复失败
+        额外写 meta.restore_error 并记 error 日志，不得静默。行已删时不复活
+        （条件写返回 False 只跳过置 failed，清理照常执行）。
         """
         doc = self.store.get_document(document_id)
-        if doc is not None:
-            attempt = internal.get("attempt")
-            if isinstance(attempt, dict):
-                attempt["status"] = "failed"
-                internal["attempt"] = attempt
-            doc.parse_status = ParseStatus.FAILED
+        attempt = internal.get("attempt")
+        attempt = dict(attempt) if isinstance(attempt, dict) else None
+        if attempt is not None:
+            attempt["status"] = "failed"
+            internal["attempt"] = attempt
+
+        base_indexed = (
+            doc is not None
+            and attempt is not None
+            and self._base_status(attempt.get("base_status")) is ParseStatus.INDEXED
+        )
+        restored = False
+        restore_error: Exception | None = None
+        if base_indexed and not index_cleared:
+            # 提交在删旧切片前失败：旧索引完好，只需回滚文档行。
+            restored = True
+        elif base_indexed and restore_chunks:
+            try:
+                # 删除半写入的新切片（含内存与统计），再重建快照旧版本。
+                self.indexer.delete_document(document_id)
+                self.indexer.upsert(restore_chunks)
+                restored = True
+            except Exception as restore_exc:  # noqa: BLE001 - 恢复失败须显式落状态
+                restore_error = restore_exc
+                logger.exception(
+                    "恢复旧版本索引失败，文档将置 failed：%s", document_id
+                )
+
+        if restored and doc is not None and attempt is not None:
+            doc.parse_status = ParseStatus.INDEXED
+            doc.version = int(attempt.get("base_version", doc.version))
+            base_title = attempt.get("base_title")
+            if base_title:
+                doc.title = str(base_title)
+            base_title_mode = attempt.get("base_title_mode")
+            if base_title_mode in {"explicit", "auto"}:
+                internal["title_mode"] = base_title_mode
             doc.meta["error"] = self._error_text(exc)
+            doc.meta["error_type"] = type(exc).__name__
+            doc.meta.pop("restore_error", None)
+            doc.meta[_INTERNAL_META] = internal
+            # 条件写：恢复期间行被删除时清理刚恢复的切片，不复活已删行。
+            if not self.store.update_document_if_exists(doc):
+                self._cleanup_failed_index(document_id, corpus_id or doc.corpus_id)
+            return
+
+        if doc is not None:
+            doc.parse_status = ParseStatus.FAILED
+            error_text = self._error_text(exc)
+            if restore_error is not None:
+                # 恢复失败必须可见：状态 + meta + error 日志，不得静默降级。
+                doc.meta["restore_error"] = self._error_text(restore_error)
+                error_text = (
+                    f"{error_text}；旧版本恢复失败：{self._error_text(restore_error)}"
+                )
+            doc.meta["error"] = error_text
             doc.meta["error_type"] = type(exc).__name__
             doc.meta[_INTERNAL_META] = internal
             # 条件写：get 之后行被删除时返回 False，绝不重新插入。
             self.store.update_document_if_exists(doc)
+        # failed 内容不得可检索：无论行是否存在都 best-effort 清理切片与统计。
+        self._cleanup_failed_index(
+            document_id,
+            corpus_id or (doc.corpus_id if doc is not None else None),
+        )
+
+    def _cleanup_failed_index(
+        self, document_id: str, corpus_id: str | None = None
+    ) -> None:
+        """best-effort 清理失败文档的切片与统计；清理失败只记日志不抛出。"""
         try:
-            self.indexer.delete_document(
-                document_id,
-                corpus_id=corpus_id or (doc.corpus_id if doc is not None else None),
-            )
+            self.indexer.delete_document(document_id, corpus_id=corpus_id)
         except Exception:  # pragma: no cover - 尽力清理，失败不影响抛错
             logger.exception("清理提交失败文档的索引失败：%s", document_id)
 

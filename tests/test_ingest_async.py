@@ -21,7 +21,7 @@ from finrag_saturn.api.app import create_app
 from finrag_saturn.api.deps import get_container
 from finrag_saturn.bootstrap import build_container
 from finrag_saturn.config import Settings
-from finrag_saturn.core.exceptions import IngestError
+from finrag_saturn.core.exceptions import IngestError, ProviderError
 from finrag_saturn.core.ingest.chunkers import FixedWindowChunker
 from finrag_saturn.core.ingest.loaders import LoaderRegistry
 from finrag_saturn.core.security.passwords import hash_password
@@ -105,6 +105,23 @@ class FailingLoader(FastLoader):
     def load(self, source, *, meta: dict | None = None) -> Document:
         self.calls += 1
         raise RuntimeError("模拟解析失败")
+
+
+class TocMetaLoader(FastLoader):
+    """可按次写 skipped_toc_lines 的 Loader：验证重提清理陈旧解析产物。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.skip_toc = 0
+        self.last_meta: dict | None = None
+
+    def load(self, source, *, meta: dict | None = None) -> Document:
+        self.calls += 1
+        self.last_meta = dict(meta or {})
+        doc = _fake_document(source, meta)
+        if self.skip_toc:
+            doc.meta["skipped_toc_lines"] = self.skip_toc
+        return doc
 
 
 class ToggleLoader(FastLoader):
@@ -688,6 +705,105 @@ def test_sync_resubmit_failure_returns_400_and_keeps_indexed(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 提交阶段失败：重提旧版本快照恢复（提交非原子的补偿）
+# ---------------------------------------------------------------------------
+def test_resubmit_commit_failure_restores_old_version(tmp_path, monkeypatch) -> None:
+    loader = FastLoader()
+    with _api(tmp_path, loader) as (client, container, runner, headers):
+        path = tmp_path / "三季报.txt"
+        path.write_text(_TEXT, encoding="utf-8")
+        first = _post_async(client, headers, path).json()
+        assert _wait_terminal(client, headers, runner, first["id"])[
+            "parse_status"
+        ] == "indexed"
+        old_chunks = {
+            chunk.id: chunk.text for chunk in _chunks_of(container, first["id"])
+        }
+        assert old_chunks
+        old_count = container.store.count_chunks("research")
+
+        # 新版本正文与旧版本完全不同，便于校验恢复与替换两个方向。
+        path.write_text("风险提示：公司新增银行授信额度五亿元。", encoding="utf-8")
+        original_upsert = container.index.upsert
+        calls = {"n": 0}
+
+        def _fail_once(chunks):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ProviderError("模拟提交写入失败")
+            return original_upsert(chunks)
+
+        monkeypatch.setattr(container.index, "upsert", _fail_once)
+
+        _post_async(client, headers, path)
+        failed = _wait_terminal(client, headers, runner, first["id"])
+        # 提交失败：旧版本恢复并可检索，文档回到 INDEXED + 基准版本，错误可查。
+        assert failed["parse_status"] == "indexed"
+        assert failed["version"] == 1
+        assert failed["error_type"] == "ProviderError"
+        assert "模拟提交写入失败" in failed["error"]
+        doc = container.store.get_document(first["id"])
+        assert doc is not None
+        assert doc.meta["_ingest"]["attempt"]["status"] == "failed"
+        assert container.store.count_chunks("research") == old_count
+        restored = {
+            chunk.id: chunk.text for chunk in _chunks_of(container, first["id"])
+        }
+        assert restored == old_chunks
+        assert _bm25_hits(container, "营业收入")
+        assert _bm25_hits(container, "授信额度") == []
+
+        # 再成功重提：版本 +1，索引替换为新版本，旧正文不再可检索。
+        _post_async(client, headers, path)
+        done = _wait_terminal(client, headers, runner, first["id"])
+        assert done["parse_status"] == "indexed"
+        assert done["version"] == 2
+        assert done["error"] is None and done["error_type"] is None
+        assert calls["n"] == 3  # 1 次失败提交 + 1 次快照恢复 + 1 次成功提交
+        new_chunks = _chunks_of(container, first["id"])
+        assert new_chunks and all("授信额度" in c.text for c in new_chunks)
+        assert not any("营业收入" in c.text for c in new_chunks)
+        assert _bm25_hits(container, "授信额度")
+        assert _bm25_hits(container, "营业收入") == []
+
+
+def test_resubmit_commit_and_restore_failure_marks_failed(
+    tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    loader = FastLoader()
+    with _api(tmp_path, loader) as (client, container, runner, headers):
+        path = tmp_path / "三季报.txt"
+        path.write_text(_TEXT, encoding="utf-8")
+        first = _post_async(client, headers, path).json()
+        assert _wait_terminal(client, headers, runner, first["id"])["version"] == 1
+
+        def _always_fail(chunks):
+            raise ProviderError("模拟提交与恢复均失败")
+
+        monkeypatch.setattr(container.index, "upsert", _always_fail)
+        path.write_text("风险提示：公司新增银行授信额度五亿元。", encoding="utf-8")
+        with caplog.at_level(
+            logging.ERROR, logger="finrag_saturn.services.ingest_service"
+        ):
+            _post_async(client, headers, path)
+            failed = _wait_terminal(client, headers, runner, first["id"])
+        # 恢复本身失败必须显式：FAILED + restore_error + error 日志，不静默。
+        assert failed["parse_status"] == "failed"
+        assert failed["error_type"] == "ProviderError"
+        assert "旧版本恢复失败" in failed["error"]
+        assert "恢复旧版本索引失败" in caplog.text
+        doc = container.store.get_document(first["id"])
+        assert doc is not None
+        assert doc.meta["restore_error"] == "模拟提交与恢复均失败"
+        assert doc.meta["_ingest"]["attempt"]["status"] == "failed"
+        # 恢复失败后不得留下半恢复切片：FAILED 状态与空索引保持一致。
+        assert container.store.count_chunks("research") == 0
+        assert _bm25_hits(container, "营业收入") == []
+        stats = container.store.index_stats("research")
+        assert stats is not None and stats.chunk_count == 0
+
+
+# ---------------------------------------------------------------------------
 # 在飞删除守卫与提交阶段防复活
 # ---------------------------------------------------------------------------
 def test_delete_inflight_document_returns_409_then_ok_after_indexed(tmp_path) -> None:
@@ -856,6 +972,31 @@ def test_failed_resubmit_keeps_old_parse_artifacts(tmp_path) -> None:
         assert loader.last_meta is not None
         for key in ("text", "blocks", "error", "error_type"):
             assert key not in loader.last_meta
+
+
+def test_resubmit_clears_stale_skipped_toc_lines(tmp_path) -> None:
+    """DOCX 仅在新解析跳过 TOC 行数 >0 时写该 meta：重提无 TOC 须清旧值。"""
+    loader = TocMetaLoader()
+    loader.skip_toc = 3
+    with _api(tmp_path, loader) as (client, container, runner, headers):
+        path = tmp_path / "规则.txt"
+        path.write_text(_TEXT, encoding="utf-8")
+        first = _post_async(client, headers, path).json()
+        assert _wait_terminal(client, headers, runner, first["id"])[
+            "parse_status"
+        ] == "indexed"
+        doc = container.store.get_document(first["id"])
+        assert doc is not None and doc.meta["skipped_toc_lines"] == 3
+
+        # 新解析无 TOC：旧计数不得经 loader_meta 残留到新版本。
+        loader.skip_toc = 0
+        _post_async(client, headers, path)
+        done = _wait_terminal(client, headers, runner, first["id"])
+        assert done["parse_status"] == "indexed" and done["version"] == 2
+        assert loader.last_meta is not None
+        assert "skipped_toc_lines" not in loader.last_meta
+        doc = container.store.get_document(first["id"])
+        assert doc is not None and "skipped_toc_lines" not in doc.meta
 
 
 # ---------------------------------------------------------------------------
@@ -1036,3 +1177,66 @@ def test_recover_logs_missing_document_as_info_not_failed(
     finally:
         runner.shutdown()
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 切片 anchor 契约与跨文档隔离（T-INT-06 / T-CHK-09）
+# ---------------------------------------------------------------------------
+def _chunks_of(container, document_id: str):
+    return [
+        chunk
+        for chunk, _, _ in container.store.load_chunks()
+        if chunk.doc_id == document_id
+    ]
+
+
+def test_async_chunks_carry_anchor_contract(tmp_path) -> None:
+    loader = FastLoader()
+    with _api(tmp_path, loader) as (client, container, runner, headers):
+        path = tmp_path / "三季报.txt"
+        path.write_text(_TEXT, encoding="utf-8")
+
+        body = _post_async(client, headers, path).json()
+        final = _wait_terminal(client, headers, runner, body["id"])
+        assert final["parse_status"] == "indexed"
+
+        chunks = _chunks_of(container, body["id"])
+        assert chunks
+        for chunk in chunks:
+            anchor = chunk.anchor
+            assert anchor["strategy_version"] == 2
+            assert anchor["block_index"] == 0
+            assert len(anchor.get("warnings", [])) <= 3
+            assert anchor["char_exact"] is True
+            source = _TEXT
+            assert (
+                source[anchor["char_start"] : anchor["char_end"]].strip()
+                == chunk.text
+            )
+
+
+def test_async_running_state_not_shared_between_documents(tmp_path) -> None:
+    loader = FastLoader()
+    with _api(tmp_path, loader) as (client, container, runner, headers):
+        first_path = tmp_path / "法规A.txt"
+        first_path.write_text(
+            "第一章 总则\n第一条 正文内容。\n第三章 业务规则",
+            encoding="utf-8",
+        )
+        second_path = tmp_path / "事项B.txt"
+        second_path.write_text("本文件仅描述风险事项。", encoding="utf-8")
+
+        first = _post_async(client, headers, first_path).json()
+        assert _wait_terminal(client, headers, runner, first["id"])[
+            "parse_status"
+        ] == "indexed"
+        second = _post_async(client, headers, second_path).json()
+        assert _wait_terminal(client, headers, runner, second["id"])[
+            "parse_status"
+        ] == "indexed"
+
+        chunks_b = _chunks_of(container, second["id"])
+        assert chunks_b
+        assert all(
+            chunk.anchor.get("section_path", []) == [] for chunk in chunks_b
+        )

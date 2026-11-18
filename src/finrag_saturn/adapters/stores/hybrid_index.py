@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.adapters.stores.vector_numpy import NumpyVectorIndex
 from finrag_saturn.core.exceptions import ProviderError
+from finrag_saturn.core.ingest.context import index_text
 from finrag_saturn.core.protocols import EmbeddingProvider, Indexer, Retriever
 from finrag_saturn.core.retrieval.bm25 import Bm25Index
 from finrag_saturn.types import (
@@ -27,10 +28,17 @@ class HybridIndex(Indexer):
     """单一索引门面：chunks/vectors 落 SQLite，内存维护 BM25 与向量结构。"""
 
     def __init__(
-        self, *, store: SqliteStore, embedder: EmbeddingProvider | None = None
+        self,
+        *,
+        store: SqliteStore,
+        embedder: EmbeddingProvider | None = None,
+        prefix_enabled: bool = True,
     ) -> None:
         self.store = store
         self.embedder = embedder
+        # 运行期开关（P0-5）：BM25/embedding 共用 context.index_text；关闭时
+        # 即使 anchor 带 context_version=1 也退回原文。
+        self._prefix_enabled = prefix_enabled
         # 写串行化：upsert/delete/rebuild 的 store 写入与内存应用必须作为整体
         # 原子执行，防止 delete 在 upsert 中途穿插后留下幽灵切片。锁顺序固定为
         # _write_lock → _lock；读者只取 _lock，不得反向嵌套。
@@ -70,7 +78,9 @@ class HybridIndex(Indexer):
                 self._remove_memory(chunk.id, keep_chunk=False)
             self._chunks[chunk.id] = chunk
             self._meta[chunk.id] = (corpus_id, data_level)
-            self._bm25.add(chunk.id, chunk.text)
+            self._bm25.add(
+                chunk.id, index_text(chunk, prefix_enabled=self._prefix_enabled)
+            )
 
     def _remove_memory(self, chunk_id: str, *, keep_chunk: bool = False) -> None:
         with self._lock:
@@ -90,7 +100,12 @@ class HybridIndex(Indexer):
 
         vectors: list[list[float]] = []
         if self.embedder is not None:
-            vectors = self.embedder.embed_documents([c.text for c in chunks])
+            vectors = self.embedder.embed_documents(
+                [
+                    index_text(c, prefix_enabled=self._prefix_enabled)
+                    for c in chunks
+                ]
+            )
             if len(vectors) != len(chunks):
                 raise ProviderError(
                     f"Embedding 返回数量不符：{len(vectors)} != {len(chunks)}"

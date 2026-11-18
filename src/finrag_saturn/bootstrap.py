@@ -164,9 +164,24 @@ def build_container(
         max_retries=settings.max_retries,
     )
 
-    index = HybridIndex(store=store, embedder=embedder)
+    index = HybridIndex(
+        store=store,
+        embedder=embedder,
+        prefix_enabled=settings.chunk_context_prefix_enable,
+    )
     chunker = FixedWindowChunker(
-        ChunkPolicy(size=settings.chunk_size, overlap=settings.chunk_overlap)
+        ChunkPolicy(
+            size=settings.chunk_size,
+            overlap=settings.chunk_overlap,
+            max_tokens=settings.chunk_max_tokens,
+            table_max_tokens=settings.chunk_table_max_tokens,
+            table_max_rows=settings.chunk_table_max_rows,
+            token_safety=settings.chunk_token_safety,
+            chars_per_token=settings.chunk_chars_per_token,
+            structure_enable=settings.chunk_structure_enable,
+            context_prefix_enable=settings.chunk_context_prefix_enable,
+            keep_table_whole=settings.chunk_keep_table_whole,
+        )
     )
     authorizer = RoleBasedAuthorizer(store.list_grants(), audit_logger=store)
 
@@ -190,6 +205,8 @@ def build_container(
         chat=chat_provider,
         refusal=RefusalPolicy(settings.refusal_min_score),
         disclaimer=settings.disclaimer_text,
+        prefix_enabled=settings.chunk_context_prefix_enable,
+        max_context_chars=settings.max_context_chars,
     )
     pipeline = QAPipeline(
         authorizer=authorizer,
@@ -201,6 +218,8 @@ def build_container(
         top_k=settings.top_k,
         candidate_k=settings.candidate_k,
         max_history_messages=settings.max_history_messages,
+        max_context_chars=settings.max_context_chars,
+        context_prefix_enabled=settings.chunk_context_prefix_enable,
     )
 
     if settings.env == "dev":

@@ -25,6 +25,10 @@ class IngestError(FinragError):
     """文档接入失败（加载/解析/索引阶段，状态已记 failed）。"""
 
 
+class ChunkAuditError(IngestError):
+    """接入前切片审计失败（数值多重集缺失；旧版本切片保持不变）。"""
+
+
 class NotFoundError(FinragError):
     """资源不存在（文档/会话等）。"""
 

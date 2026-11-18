@@ -10,6 +10,8 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from urllib.parse import urlparse
 
+from finrag_saturn.core.ingest.tokens import PREFIX_RESERVE_CHARS
+
 _PREFIX = "FINRAG_"
 
 # 等保三级/网络安全法最低审计留存：180 天；配置层强制，禁止调低。
@@ -20,6 +22,9 @@ _INT_FIELDS = frozenset({
     "embedding_batch_size",
     "chunk_size",
     "chunk_overlap",
+    "chunk_max_tokens",
+    "chunk_table_max_tokens",
+    "chunk_table_max_rows",
     "top_k",
     "candidate_k",
     "rrf_k",
@@ -37,7 +42,14 @@ _INT_FIELDS = frozenset({
     "storage_max_retries",
 })
 _FLOAT_FIELDS = frozenset(
-    {"refusal_min_score", "timeout", "storage_timeout", "ingest_sync_timeout"}
+    {
+        "refusal_min_score",
+        "timeout",
+        "storage_timeout",
+        "ingest_sync_timeout",
+        "chunk_token_safety",
+        "chunk_chars_per_token",
+    }
 )
 _BOOL_FIELDS = frozenset({
     "embedding_enable",
@@ -47,6 +59,9 @@ _BOOL_FIELDS = frozenset({
     "storage_verify_tls",
     "storage_auto_create_bucket",
     "storage_delete_on_document_delete",
+    "chunk_structure_enable",
+    "chunk_context_prefix_enable",
+    "chunk_keep_table_whole",
 })
 _STORAGE_BACKENDS = frozenset({"local", "minio"})
 
@@ -114,6 +129,15 @@ class Settings:
 
     chunk_size: int = 800
     chunk_overlap: int = 120
+    chunk_max_tokens: int = 1024
+    chunk_table_max_tokens: int = 1500
+    chunk_table_max_rows: int = 40
+    chunk_token_safety: float = 0.85
+    chunk_chars_per_token: float = 1.0
+    chunk_structure_enable: bool = True
+    chunk_context_prefix_enable: bool = True
+    # 表格按行组切分；关闭后退回旧窗口行为（应急回滚，不写表头/行区间）。
+    chunk_keep_table_whole: bool = True
     top_k: int = 5
     candidate_k: int = 30
     rrf_k: int = 60
@@ -161,6 +185,52 @@ class Settings:
     upload_temp_dir: str = ""  # 留空 {data_dir}/tmp；禁止系统临时目录
 
     def __post_init__(self) -> None:
+        if self.chunk_size < 1:
+            raise ValueError("FINRAG_CHUNK_SIZE 必须 ≥1")
+        if self.chunk_overlap < 0 or (
+            self.chunk_size > 1 and self.chunk_overlap > self.chunk_size // 2
+        ):
+            raise ValueError(
+                "FINRAG_CHUNK_OVERLAP 必须在 0..FINRAG_CHUNK_SIZE//2 之间"
+            )
+        if self.chunk_max_tokens < 64:
+            raise ValueError("FINRAG_CHUNK_MAX_TOKENS 不得低于 64")
+        if self.chunk_table_max_tokens < 64:
+            raise ValueError("FINRAG_CHUNK_TABLE_MAX_TOKENS 不得低于 64")
+        # N4：前缀关闭时同样要保证字符预算不因 floor 突破 token 硬预算。
+        # PREFIX_RESERVE_CHARS 已覆盖 100 字前缀 + "【】\n" 3 个包装字符。
+        prefix_reserve_chars = PREFIX_RESERVE_CHARS
+        min_budget_chars = (
+            prefix_reserve_chars + 64
+            if self.chunk_context_prefix_enable
+            else 64
+        )
+        prefix_note = (
+            f"（前缀开关下需为前缀预留 {prefix_reserve_chars} 字符）"
+            if self.chunk_context_prefix_enable
+            else ""
+        )
+        if self.chunk_max_tokens * self.chunk_chars_per_token < min_budget_chars:
+            raise ValueError(
+                "FINRAG_CHUNK_MAX_TOKENS × FINRAG_CHUNK_CHARS_PER_TOKEN 不得小于 "
+                f"{min_budget_chars}{prefix_note}"
+            )
+        if (
+            self.chunk_table_max_tokens * self.chunk_chars_per_token
+            < min_budget_chars
+        ):
+            raise ValueError(
+                "FINRAG_CHUNK_TABLE_MAX_TOKENS × FINRAG_CHUNK_CHARS_PER_TOKEN "
+                f"不得小于 {min_budget_chars}{prefix_note}"
+            )
+        if not 1 <= self.chunk_table_max_rows <= 10000:
+            raise ValueError("FINRAG_CHUNK_TABLE_MAX_ROWS 必须在 1..10000 之间")
+        if not 0.5 <= self.chunk_token_safety <= 1.0:
+            raise ValueError("FINRAG_CHUNK_TOKEN_SAFETY 必须在 0.5..1.0 之间")
+        if not 0.5 <= self.chunk_chars_per_token <= 4.0:
+            raise ValueError("FINRAG_CHUNK_CHARS_PER_TOKEN 必须在 0.5..4.0 之间")
+        if self.max_context_chars < 1:
+            raise ValueError("FINRAG_MAX_CONTEXT_CHARS 必须 ≥1")
         if self.audit_retention_days < AUDIT_RETENTION_MIN_DAYS:
             raise ValueError(
                 "FINRAG_AUDIT_RETENTION_DAYS 不得低于 "

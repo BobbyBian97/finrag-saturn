@@ -1,6 +1,7 @@
 """Loader 公共工具：字节解码回退与 Document 构造（F-01）。"""
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 from finrag_saturn.types import Document
 
 _ENCODINGS = ("utf-8-sig", "utf-8", "gb18030", "gbk", "latin-1")
+_CELL_BREAK_RE = re.compile(r"\s*[\r\n]+\s*")
 
 
 def decode_bytes(data: bytes) -> str:
@@ -30,16 +32,41 @@ def make_block(
     page: int | None = None,
     section: str | None = None,
     is_table: bool = False,
+    section_path: Sequence[str] | None = None,
+    clause: str | None = None,
+    sheet: str | None = None,
 ) -> dict:
-    """构造 Chunker 消费的内容块；表格块整体切片（F-02）。"""
-    return {"text": text, "page": page, "section": section, "is_table": is_table}
+    """构造 Chunker 消费的内容块；结构字段仅非空时写入（P0-2）。"""
+    block: dict = {
+        "text": text,
+        "page": page,
+        "section": section,
+        "is_table": is_table,
+    }
+    path = [str(item) for item in (section_path or []) if item]
+    if path:
+        block["section_path"] = path
+    if clause:
+        block["clause"] = clause
+    if sheet:
+        block["sheet"] = sheet
+    return block
 
 
 def table_text(rows: Sequence[Sequence[object]]) -> str:
-    """二维表格转文本：单元格以 " | " 连接，行以换行分隔（数值不丢失）。"""
+    """二维表格转文本：单元格以 " | " 连接，行以换行分隔（数值不丢失）。
+
+    单元格内换行归一化为空格，ASCII ``|`` 转全角 ``｜``，避免 ``row.split(" | ")``
+    错列（P2-5）。
+    """
     lines: list[str] = []
     for row in rows:
-        cells = ["" if cell is None else str(cell).strip() for cell in row]
+        cells: list[str] = []
+        for cell in row:
+            value = "" if cell is None else str(cell)
+            value = _CELL_BREAK_RE.sub(" ", value).strip()
+            value = value.replace("|", "｜")
+            cells.append(value)
         if any(cells):
             lines.append(" | ".join(cells))
     return "\n".join(lines)

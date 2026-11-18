@@ -4,10 +4,29 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
-from finrag_saturn.types import Citation, RetrievalHit
+from finrag_saturn.types import Chunk, Citation, RetrievalHit
 
 _REF_RE = re.compile(r"\[(\d+)\]")
 _SNIPPET_CHARS = 160
+_ZERO_WIDTH_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
+
+
+def _snippet(chunk: Chunk) -> str:
+    """引用摘要：跳过表标题/表头/单位等重复脚手架，保留正文数值。"""
+    scaffolding = {
+        str(chunk.anchor.get(key)).strip()
+        for key in ("table_title", "table_header", "table_unit")
+        if chunk.anchor.get(key)
+    }
+    lines = [
+        line
+        for line in chunk.text.splitlines()
+        if line.strip() and line.strip() not in scaffolding
+    ]
+    text = " ".join(" ".join(lines).split())
+    if not text:
+        text = " ".join(chunk.text.split())
+    return _ZERO_WIDTH_RE.sub("", text)[:_SNIPPET_CHARS]
 
 
 class CitationBuilder:
@@ -17,7 +36,7 @@ class CitationBuilder:
         citations: list[Citation] = []
         for hit in hits:
             chunk = hit.chunk
-            snippet = " ".join(chunk.text.split())[:_SNIPPET_CHARS]
+            snippet = _snippet(chunk)
             citations.append(
                 Citation(
                     doc_id=chunk.doc_id,

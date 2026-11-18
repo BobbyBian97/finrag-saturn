@@ -26,12 +26,19 @@ class ParseStatus(str, Enum):
 
 @dataclass
 class ChunkPolicy:
-    """切片策略（F-02）：可配置。"""
+    """切片策略（F-02）：字符窗口 + token 预算 + 结构与前缀开关。"""
 
     size: int = 800
     overlap: int = 120
     keep_table_whole: bool = True
     min_chunk_chars: int = 50
+    max_tokens: int = 1024
+    table_max_tokens: int = 1500
+    table_max_rows: int = 40
+    token_safety: float = 0.85
+    chars_per_token: float = 1.0
+    structure_enable: bool = True
+    context_prefix_enable: bool = True
 
 
 @dataclass

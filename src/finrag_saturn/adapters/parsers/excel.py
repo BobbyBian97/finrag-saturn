@@ -31,7 +31,15 @@ class ExcelLoader(Loader):
             for sheet in workbook.worksheets:
                 body = table_text(sheet.iter_rows(values_only=True))
                 if body:
-                    blocks.append(make_block(body, section=sheet.title, is_table=True))
+                    blocks.append(
+                        make_block(
+                            body,
+                            section=sheet.title,
+                            section_path=[sheet.title],
+                            sheet=sheet.title,
+                            is_table=True,
+                        )
+                    )
                     texts.append(f"【{sheet.title}】\n{body}")
         finally:
             workbook.close()

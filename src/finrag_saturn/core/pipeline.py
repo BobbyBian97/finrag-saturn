@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 
 from finrag_saturn.core.exceptions import NotFoundError
+from finrag_saturn.core.generation.budget import fit_hits
 from finrag_saturn.core.protocols import (
     AuditLogger,
     Authorizer,
@@ -35,6 +36,8 @@ class QAPipeline:
         top_k: int = 5,
         candidate_k: int = 30,
         max_history_messages: int = 10,
+        max_context_chars: int | None = None,
+        context_prefix_enabled: bool = True,
     ) -> None:
         self.authorizer = authorizer
         self.retriever = retriever
@@ -45,6 +48,8 @@ class QAPipeline:
         self.top_k = top_k
         self.candidate_k = candidate_k
         self.max_history_messages = max_history_messages
+        self.max_context_chars = max_context_chars
+        self.context_prefix_enabled = context_prefix_enabled
 
     def ask(self, question: str, user: User, *, session_id: str | None = None) -> Answer:
         """执行完整问答链路（含拒答与审计；拒答同样入审计）。"""
@@ -80,6 +85,13 @@ class QAPipeline:
         else:
             hits = list(hits)[: self.top_k]
 
+        # P0-5：生成前按 max_context_chars 裁剪；裁剪后的 hits 同时供生成与
+        # CitationBuilder 使用，保持 [n] 一一对应。
+        hits = fit_hits(
+            hits,
+            max_chars=self.max_context_chars,
+            prefix_enabled=self.context_prefix_enabled,
+        )
         answer = self.generator.generate(question, hits, history)
         answer.latency_ms = (time.perf_counter() - started) * 1000
 

@@ -125,7 +125,7 @@ class CorpusService:
             )
 
     def quality_report(self, corpus_id: str) -> dict[str, Any]:
-        """解析质量报告：状态分布 + 失败原因分类统计（F-09/R-01）。"""
+        """解析质量报告：状态分布 + 失败原因 + 切片级质量审计（P0-6/n-4）。"""
         docs = self.store.list_documents(corpus_id=corpus_id)
         by_status = Counter(doc.parse_status.value for doc in docs)
         failures = [
@@ -138,12 +138,71 @@ class CorpusService:
             for doc in docs
             if doc.parse_status is ParseStatus.FAILED
         ]
+        audits = [
+            {
+                "document_id": doc.id,
+                "title": doc.title,
+                "version": doc.version,
+                **audit,
+            }
+            for doc in docs
+            if doc.parse_status is ParseStatus.INDEXED
+            and isinstance((audit := doc.meta.get("chunk_audit")), dict)
+        ]
+        total_chunks = sum(int(item.get("chunk_count", 0)) for item in audits)
+        weighted_coverage = sum(
+            float(item.get("section_coverage", 0.0))
+            * int(item.get("chunk_count", 0))
+            for item in audits
+        )
+        weighted_correct = sum(
+            float(item.get("section_correct", 0.0))
+            * int(item.get("chunk_count", 0))
+            for item in audits
+        )
+        chunk_quality = {
+            "audited_documents": len(audits),
+            "chunks": total_chunks,
+            "table_chunks": sum(
+                int(item.get("table_chunks", 0)) for item in audits
+            ),
+            "tables_without_header": sum(
+                int(item.get("tables_without_header", 0)) for item in audits
+            ),
+            "numeric_failed_documents": sum(
+                1 for item in audits if not item.get(
+                    "numeric_multiset_ok", True
+                )
+            ),
+            "numeric_missing_total": sum(
+                int(item.get("numeric_missing_count", 0)) for item in audits
+            ),
+            "section_coverage": (
+                round(weighted_coverage / total_chunks, 4)
+                if total_chunks
+                else 0.0
+            ),
+            "section_correct": (
+                round(weighted_correct / total_chunks, 4)
+                if total_chunks
+                else 0.0
+            ),
+            "warnings": dict(
+                Counter(
+                    warning
+                    for item in audits
+                    for warning in item.get("warnings", [])
+                )
+            ),
+            "documents": audits,
+        }
         return {
             "corpus_id": corpus_id,
             "total": len(docs),
             "by_status": dict(by_status),
             "failure_reasons": dict(Counter(f["error_type"] for f in failures)),
             "failures": failures,
+            "chunk_quality": chunk_quality,
         }
 
     def rebuild_index(self, corpus_id: str = "*", *, user_id: str = "system") -> IndexStats:
