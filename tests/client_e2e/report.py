@@ -19,7 +19,7 @@ STATUS_LABEL = {
     "ERROR": "执行错误",
 }
 SEVERITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
-TARGET_LABEL = {"isolated": "隔离实例", "live": "在线实例"}
+TARGET_LABEL = {"isolated": "隔离实例", "live": "在线实例", "prod": "隔离实例（prod）"}
 
 CATEGORY_ORDER = [
     "在线演示服务",
@@ -33,6 +33,7 @@ CATEGORY_ORDER = [
     "异常与健壮性",
     "性能与并发",
     "安全",
+    "安全（prod 通道）",
     "持久化",
     "评测接口",
 ]
@@ -52,6 +53,8 @@ FEATURE_LABEL = {
     "F-12": "评测",
     "NF-02": "性能",
     "NF-07": "契约/可用性",
+    "T0-3": "身份与生产通道",
+    "T0-4": "API 面",
 }
 
 CSS = """

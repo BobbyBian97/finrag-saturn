@@ -30,6 +30,10 @@ SERVER_LOG = DATA_DIR / "api.out.log"
 DEFAULT_LIVE_BASE = "http://127.0.0.1:8010"
 DISCLAIMER = "由 AI 生成，仅供参考，以原文为准"
 
+# prod 通道登录用固定口令（T0-3/T0-4 安全用例）：prepare_database 为 admin
+# 预置该口令；dev 通道从不登录，不受影响。
+LOGIN_PASSWORD = "Str0ng-Passw0rd!"
+
 SMALL_PDF = (
     ROOT.parent
     / "docs"
@@ -441,8 +445,18 @@ class Suite:
 
 
 class ApiServer:
-    def __init__(self, port: int | None = None):
+    """隔离 API 进程。``env`` 选择应用运行档位（T0-3）：
+
+    - "dev"（默认）：保留 X-FinRAG-User 回退，既有用例全部基于此档；
+    - "prod"：fail-closed 身份矩阵 + 匿名公开级授权，用于 prod 通道安全用例。
+    未显式传入时读 FINRAG_E2E_ENV 环境变量（便于整包按 prod 跑），仍缺省 dev。
+    无论档位，e2e 通道 embedding/rerank 恒为 false——安全用例只验证身份与
+    API 面，不依赖 Ollama（生产向量通道由部署脚本/实测通道负责）。
+    """
+
+    def __init__(self, port: int | None = None, env: str | None = None):
         self.port = port or _free_port()
+        self.env = env if env is not None else os.environ.get("FINRAG_E2E_ENV", "dev")
         self.base = f"http://127.0.0.1:{self.port}"
         self.proc: subprocess.Popen[bytes] | None = None
         self.log_handle = None
@@ -455,7 +469,7 @@ class ApiServer:
         env = os.environ.copy()
         env.update(
             {
-                "FINRAG_ENV": "dev",
+                "FINRAG_ENV": self.env,
                 "FINRAG_DATA_DIR": str(DATA_DIR),
                 "FINRAG_DB_PATH": str(DB_PATH),
                 "FINRAG_EMBEDDING_ENABLE": "false",
@@ -561,6 +575,7 @@ def prepare_database() -> None:
     """Seed phase-1 local users and grants *before* the API builds its authorizer."""
     sys.path.insert(0, str(ROOT / "src"))
     from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
+    from finrag_saturn.core.security.passwords import hash_password
     from finrag_saturn.types import DataLevel, PermissionGrant, User
 
     store = SqliteStore(str(DB_PATH))
@@ -570,6 +585,8 @@ def prepare_database() -> None:
         store.save_user(User(id="bob", username="bob", dept="risk", role=""))
         store.save_user(User(id="auditor", username="auditor", role="auditor"))
         store.save_user(User(id="frozen", username="frozen", role="analyst", disabled=True))
+        # prod 通道登录用例需要可登录账号；dev 通道不登录，预置口令无副作用。
+        store.set_password("admin", hash_password(LOGIN_PASSWORD))
         store.add_grant(
             PermissionGrant(
                 subject="analyst",

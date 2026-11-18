@@ -40,6 +40,7 @@ CAT_AUD = "审计"
 CAT_ERR = "异常与健壮性"
 CAT_PERF = "性能与并发"
 CAT_SEC = "安全"
+CAT_SEC_PROD = "安全（prod 通道）"
 CAT_PERS = "持久化"
 CAT_EVAL = "评测接口"
 
@@ -2228,6 +2229,209 @@ def run_security(suite: support.Suite, fixtures: dict[str, Path]) -> None:
         return rec.ok("审计事件无删除接口（405），不可通过 API 篡改")
 
     suite.case("SEC-09", CAT_SEC, "审计不可篡改", "DELETE /api/v1/audit/events → 405", sec_09, severity="P2", feature="F-11")
+
+
+# ---------------------------------------------------------------------------
+# 安全（prod 通道，T0-3/T0-4）
+# ---------------------------------------------------------------------------
+
+
+def run_security_prod(suite: support.Suite, prod_base: str) -> None:
+    """生产通道（FINRAG_ENV=prod）fail-closed 身份与 API 面用例。
+
+    面向独立的 prod 隔离实例（与 dev 实例共享同一 e2e SQLite；prod 引导会
+    幂等预置匿名 role grant，不影响 dev 实例已构建的授权快照）。
+    """
+
+    def papi(method: str, path: str, **kwargs: Any) -> Resp:
+        return support.http(method, prod_base + path, **kwargs)
+
+    def sec_p01() -> Outcome:
+        rec = Rec()
+        forged = {"X-FinRAG-User": "admin"}
+        r_create = papi("POST", "/api/v1/qa/sessions", json_body={"title": "伪造"}, headers=forged)
+        r_list = papi("GET", "/api/v1/qa/sessions", headers=forged)
+        r_ask = papi("POST", "/api/v1/qa/ask", json_body={"question": "伪造"}, headers=forged)
+        rec.response("伪造身份头建会话", r_create)
+        rec.response("伪造身份头列会话", r_list)
+        rec.response("伪造身份头单轮问答", r_ask)
+        for label, r in (("建会话", r_create), ("列会话", r_list), ("单轮问答", r_ask)):
+            rec.status_in(r, 403, f"prod 伪造身份头{label}")
+        return rec.ok("prod 无 Bearer 仅携带 X-FinRAG-User 一律 403（fail-closed）")
+
+    suite.case(
+        "SECP-01", CAT_SEC_PROD, "prod 伪造身份头拒绝",
+        "无 Bearer 仅携带 X-FinRAG-User → 403，不落入匿名通道",
+        sec_p01, severity="P0", target="prod",
+        recommendation="保持身份头仅 dev 生效；生产如需服务间身份传递，应改走网关签名并校验来源",
+        feature="T0-3",
+    )
+
+    def sec_p02() -> Outcome:
+        rec = Rec()
+        r_create = papi("POST", "/api/v1/qa/sessions", json_body={"title": "匿名"})
+        r_list = papi("GET", "/api/v1/qa/sessions")
+        r_ask_sid = papi(
+            "POST",
+            "/api/v1/qa/ask",
+            json_body={"question": "匿名", "session_id": "00000000-0000-0000-0000-000000000000"},
+        )
+        r_docs = papi("GET", "/api/v1/documents")
+        rec.response("匿名建会话", r_create)
+        rec.response("匿名列会话", r_list)
+        rec.response("匿名携带 session_id 问答", r_ask_sid)
+        rec.response("匿名访问管理端", r_docs)
+        for label, r in (
+            ("匿名建会话", r_create),
+            ("匿名列会话", r_list),
+            ("匿名携带 session_id 问答", r_ask_sid),
+            ("匿名访问管理端", r_docs),
+        ):
+            rec.status_in(r, 401, label)
+        return rec.ok("prod 匿名仅剩无 session 单轮问答：会话端点/会话问答/管理端一律 401")
+
+    suite.case(
+        "SECP-02", CAT_SEC_PROD, "prod 未认证会话与管理端",
+        "会话端点、携带 session_id 问答、管理端无凭证 → 401",
+        sec_p02, severity="P0", target="prod", feature="T0-3",
+    )
+
+    def sec_p03() -> Outcome:
+        rec = Rec()
+        docs = papi("GET", "/docs")
+        redoc = papi("GET", "/redoc")
+        openapi = papi("GET", "/openapi.json")
+        rec.response("/docs", docs)
+        rec.response("/redoc", redoc)
+        rec.response("/openapi.json", openapi)
+        for label, r in (("/docs", docs), ("/redoc", redoc), ("/openapi.json", openapi)):
+            rec.status_in(r, 404, f"prod 关闭 {label}")
+        return rec.ok("prod 通道接口文档已关闭（/docs、/redoc、/openapi.json 均 404）")
+
+    suite.case(
+        "SECP-03", CAT_SEC_PROD, "prod 接口文档关闭",
+        "GET /docs、/redoc、/openapi.json → 404",
+        sec_p03, severity="P1", target="prod", feature="T0-4",
+    )
+
+    def sec_p04() -> Outcome:
+        rec = Rec()
+        r = papi("GET", "/healthz")
+        rec.response("健康检查响应", r)
+        rec.add("响应头", r.headers)
+        wanted = {
+            "x-content-type-options": "nosniff",
+            "x-frame-options": "deny",
+            "referrer-policy": "no-referrer",
+            "permissions-policy": "",
+        }
+        for name, expect in wanted.items():
+            value = r.headers.get(name, "")
+            rec.check(name in r.headers, f"缺少安全响应头 {name}")
+            if expect:
+                rec.check(
+                    value.lower() == expect,
+                    f"{name} 取值不符：{value!r}（期望 {expect!r}）",
+                )
+        api = papi("GET", "/api/v1/qa/sessions")
+        rec.response("API 401 响应", api)
+        cache = api.headers.get("cache-control", "")
+        rec.check("no-store" in cache.lower(), f"API 响应未禁缓存：Cache-Control={cache!r}")
+        return rec.ok(
+            "安全响应头齐全（nosniff/DENY/no-referrer/Permissions-Policy），API 响应 no-store"
+        )
+
+    suite.case(
+        "SECP-04", CAT_SEC_PROD, "prod 安全响应头",
+        "安全头齐全且 API 响应 Cache-Control: no-store",
+        sec_p04, severity="P1", target="prod", feature="T0-4",
+    )
+
+    def sec_p05() -> Outcome:
+        rec = Rec()
+        body = {"username": "admin", "password": support.LOGIN_PASSWORD}
+        rec.request("登录", body)
+        r = papi("POST", "/api/v1/auth/login", json_body=body)
+        rec.response("登录", r)
+        rec.status_in(r, 200, "登录")
+        rec.check(bool((r.body or {}).get("token")), "登录响应缺少 token")
+        raw = r.headers.get("set-cookie", "")
+        rec.add("Set-Cookie", raw)
+        low = raw.lower()
+        rec.check("finrag_session=" in low, f"Set-Cookie 未下发 finrag_session：{raw[:200]}")
+        rec.check("httponly" in low, f"登录 Cookie 缺少 HttpOnly：{raw[:200]}")
+        rec.check("samesite=lax" in low, f"登录 Cookie 缺少 SameSite=Lax：{raw[:200]}")
+        rec.check("path=/" in low, f"登录 Cookie 未限定 Path=/：{raw[:200]}")
+        return rec.ok("登录下发 HttpOnly; SameSite=Lax; Path=/ 的 finrag_session 会话 Cookie")
+
+    suite.case(
+        "SECP-05", CAT_SEC_PROD, "prod 登录 Cookie 属性",
+        "Set-Cookie: finrag_session=…; HttpOnly; SameSite=Lax; Path=/",
+        sec_p05, severity="P0", target="prod", feature="T0-4",
+    )
+
+    def sec_p06() -> Outcome:
+        rec = Rec()
+        body = {"username": "admin", "password": support.LOGIN_PASSWORD}
+        login = papi("POST", "/api/v1/auth/login", json_body=body)
+        rec.response("登录", login)
+        rec.status_in(login, 200, "登录")
+        token = str((login.body or {}).get("token") or "")
+        bearer = {"Authorization": f"Bearer {token}"}
+        cookie_only = {"Cookie": f"finrag_session={token}"}
+        by_cookie = papi("GET", "/api/v1/documents", headers=cookie_only)
+        by_bearer = papi("GET", "/api/v1/documents", headers=bearer)
+        rec.response("仅 Cookie 访问管理端", by_cookie)
+        rec.response("仅 Bearer 访问管理端", by_bearer)
+        rec.status_in(by_cookie, 200, "仅 Cookie 访问管理端")
+        rec.status_in(by_bearer, 200, "仅 Bearer 访问管理端")
+        rec.check(
+            isinstance(by_cookie.body, list) and len(by_cookie.body) > 0,
+            "Cookie 通道未见既有文档列表",
+        )
+        logout = papi("POST", "/api/v1/auth/logout", headers=bearer)
+        rec.response("登出", logout)
+        rec.status_in(logout, 200, "登出")
+        cleared = logout.headers.get("set-cookie", "")
+        rec.add("登出 Set-Cookie", cleared)
+        rec.check(
+            "max-age=0" in cleared.lower(),
+            f"登出未清除 Cookie：{cleared[:200]}",
+        )
+        after = papi("GET", "/api/v1/documents", headers=bearer)
+        rec.response("登出后复用旧令牌", after)
+        rec.status_in(after, 401, "登出后复用旧令牌")
+        return rec.ok("Cookie 兜底可用；登出清除 Cookie 并吊销会话（旧令牌 401）")
+
+    suite.case(
+        "SECP-06", CAT_SEC_PROD, "prod Cookie 兜底与登出",
+        "Cookie 通道可用；登出清除 Cookie 且旧令牌失效",
+        sec_p06, severity="P1", target="prod", feature="T0-4",
+    )
+
+    def sec_p07() -> Outcome:
+        rec = Rec()
+        rec.request("匿名空问题单轮问答", {"question": ""})
+        r = papi("POST", "/api/v1/qa/ask", json_body={"question": ""})
+        rec.response("匿名空问题单轮问答", r)
+        rec.status_in(r, 200, "匿名单轮问答")
+        body = r.body if isinstance(r.body, dict) else {}
+        rec.add("响应体", body)
+        rec.check(body.get("refused") is True, f"空问题应触发拒答：{body}")
+        rec.check(
+            str(body.get("refusal_reason") or "") == "no_evidence",
+            f"拒答原因应为 no_evidence：{body.get('refusal_reason')!r}",
+        )
+        rec.check(bool(body.get("disclaimer")), "拒答响应缺少免责声明")
+        return rec.ok("prod 匿名单轮问答可达：空问题 200 + no_evidence 拒答（全程无 LLM 调用）")
+
+    suite.case(
+        "SECP-07", CAT_SEC_PROD, "prod 匿名单轮问答可用",
+        "无凭证 POST /qa/ask（空问题）→ 200 拒答 no_evidence，不依赖 LLM",
+        sec_p07, severity="P1", target="prod",
+        recommendation="匿名配额按 IP 限流（10 qpm）；如需更细粒度可上移至网关",
+        feature="T0-3",
+    )
 
 
 # ---------------------------------------------------------------------------
