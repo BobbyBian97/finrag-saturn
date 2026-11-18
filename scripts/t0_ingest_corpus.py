@@ -109,6 +109,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="失败后继续处理后续文档（默认 fail-fast 停止）",
     )
     parser.add_argument(
+        "--allow-production",
+        action="store_true",
+        help="显式允许写入生产库（编排器离线窗口专用；默认拒绝疑似生产库）",
+    )
+    parser.add_argument(
         "--out", default="", help="JSON 报告输出路径（缺省打印到 stdout）"
     )
     return parser
@@ -126,10 +131,12 @@ def load_corpus_map(path: str) -> dict[str, str]:
     return mapping
 
 
-def guard_production_db(db_arg: str) -> Path:
+def guard_production_db(db_arg: str, *, allow: bool = False) -> Path:
     db_path = Path(db_arg).resolve()
     normalized = str(db_path).replace("\\", "/").lower()
-    if any(hint.replace("\\", "/").lower() in normalized for hint in _PROD_DB_HINTS):
+    if not allow and any(
+        hint.replace("\\", "/").lower() in normalized for hint in _PROD_DB_HINTS
+    ):
         raise SystemExit(
             f"拒绝在疑似生产库上执行：{db_path}\n"
             "T0 接入只允许指向工作区临时库（如 data/t0/*.db）。"
@@ -247,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
     started = datetime.now(timezone.utc).isoformat()
     t0 = time.perf_counter()
 
-    db_path = guard_production_db(args.db)
+    db_path = guard_production_db(args.db, allow=args.allow_production)
     corpus_map = load_corpus_map(args.corpus_map)
     files = lib.iter_corpus_files(args.data_dir, corpus_map, limit=args.limit)
     if not files:

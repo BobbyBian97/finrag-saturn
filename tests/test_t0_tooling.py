@@ -77,6 +77,10 @@ def test_ingest_script_rejects_production_db(tmp_path) -> None:
         ingest_script.guard_production_db(
             "D:/workspace/AI-RAGFinance/finrag-saturn/data/finrag.db"
         )
+    allowed = ingest_script.guard_production_db(
+        "D:/workspace/AI-RAGFinance/finrag-saturn/data/finrag.db", allow=True
+    )
+    assert str(allowed).replace("\\", "/").endswith("data/finrag.db")
     safe = ingest_script.guard_production_db(str(tmp_path / "t0" / "demo.db"))
     assert safe.parent.exists()
 
