@@ -384,7 +384,8 @@ def main(argv: list[str] | None = None) -> int:
                     logger.error("fail-fast：未加 --resume，停止后续文档。")
                     break
 
-        stats = index._refresh_stats("*")
+        # "" = 全库口径（"*" 会被 count_* 当作字面 corpus_id 统计成 0）。
+        stats = index._refresh_stats("")
         report.update(
             {
                 "finished_at": datetime.now(timezone.utc).isoformat(),
