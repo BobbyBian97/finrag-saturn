@@ -36,6 +36,7 @@ from finrag_saturn.core.pipeline import QAPipeline
 from finrag_saturn.core.protocols import (
     ChatProvider,
     EmbeddingProvider,
+    Indexer,
     PersistentStore,
     StorageProvider,
 )
@@ -63,7 +64,8 @@ class Container:
 
     settings: Settings
     store: PersistentStore  # T2a：SqliteStore | PgStore 双实现
-    index: HybridIndex
+    # T2b：local = HybridIndex；distributed = DistributedIndex（均满足 Indexer）。
+    index: Indexer
     storage: StorageProvider
     authorizer: RoleBasedAuthorizer
     ingest: IngestService
@@ -179,6 +181,58 @@ def _build_store(settings: Settings) -> PersistentStore:
     return SqliteStore(settings.db_path)
 
 
+def _build_index(
+    settings: Settings,
+    store: PersistentStore,
+    embedder: EmbeddingProvider | None,
+) -> Indexer:
+    """T2b 索引后端装配：默认 local（HybridIndex）行为逐字节不变。
+
+    distributed：Qdrant/Meili 依赖缺失、连接不可达、embedding 未配置均
+    fail-closed 抛 ProviderError，绝不静默回退 local。装配校验（sqlite 事实源
+    拒绝、embedding 开关）已在 Settings.__post_init__ 完成。
+    """
+    if settings.index_backend != "distributed":
+        return HybridIndex(
+            store=store,
+            embedder=embedder,
+            prefix_enabled=settings.chunk_context_prefix_enable,
+        )
+    if embedder is None:
+        raise ProviderError(
+            "FINRAG_INDEX_BACKEND=distributed 需要 embedding Provider"
+            "（FINRAG_EMBEDDING_ENABLE=true）"
+        )
+    try:
+        from finrag_saturn.adapters.stores.distributed_index import DistributedIndex
+        from finrag_saturn.adapters.stores.meili_index import MeiliIndex
+        from finrag_saturn.adapters.stores.qdrant_index import QdrantIndex
+    except ImportError as exc:
+        raise ProviderError(
+            "FINRAG_INDEX_BACKEND=distributed 但缺少索引适配器依赖；"
+            '请安装 pip install -e ".[search]" 后重启'
+        ) from exc
+    qdrant = QdrantIndex(
+        url=settings.qdrant_url,
+        collection=settings.qdrant_collection,
+        timeout=settings.qdrant_timeout,
+        admin_timeout=settings.qdrant_admin_timeout,
+    )
+    meili = MeiliIndex(
+        url=settings.meili_url,
+        api_key=settings.meili_master_key,
+        index_uid=settings.meili_index,
+        timeout=settings.meili_timeout,
+    )
+    return DistributedIndex(
+        store=store,
+        embedder=embedder,
+        qdrant=qdrant,
+        meili=meili,
+        prefix_enabled=settings.chunk_context_prefix_enable,
+    )
+
+
 def build_container(
     settings: Settings | None = None,
     *,
@@ -210,11 +264,7 @@ def build_container(
         stream_read_timeout=settings.stream_read_timeout,
     )
 
-    index = HybridIndex(
-        store=store,
-        embedder=embedder,
-        prefix_enabled=settings.chunk_context_prefix_enable,
-    )
+    index = _build_index(settings, store, embedder)
     chunker = FixedWindowChunker(
         ChunkPolicy(
             size=settings.chunk_size,
@@ -244,9 +294,27 @@ def build_container(
             max_retries=settings.max_retries,
         )
 
+    # T2b：检索器按索引后端装配；HybridRetriever 融合逻辑不动。
+    if settings.index_backend == "distributed":
+        from finrag_saturn.adapters.stores.distributed_index import (
+            DistributedBm25Retriever,
+            DistributedVectorRetriever,
+        )
+
+        bm25_retriever = DistributedBm25Retriever(index)
+        vector_retriever = (
+            DistributedVectorRetriever(index, embedder)
+            if embedder is not None
+            else None
+        )
+    else:
+        bm25_retriever = Bm25Retriever(index)
+        vector_retriever = (
+            VectorRetriever(index, embedder) if embedder is not None else None
+        )
     retriever = HybridRetriever(
-        bm25=Bm25Retriever(index),
-        vector=VectorRetriever(index, embedder) if embedder is not None else None,
+        bm25=bm25_retriever,
+        vector=vector_retriever,
         rrf_k=settings.rrf_k,
         candidate_k=settings.candidate_k,
     )
