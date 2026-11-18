@@ -17,6 +17,8 @@
   ``/qa/ask`` 时先产出一次，此时完整回复在随后的 done.payload 中。
   refusal 事件同样映射为 ``("done", payload)``（payload.refused=True、
   payload.content 为拒答话术），UI 走既有拒答渲染分支。
+- 重复落库防护：服务端已回 ``meta`` 后连接中断（问题已先落会话），回退
+  ``/qa/ask`` 时携带 ``persist_question=false``，避免同一问题二次入会话。
 """
 from __future__ import annotations
 
@@ -56,6 +58,8 @@ def stream_ask(
         connect=5.0, read=max(read_timeout, _DEFAULT_READ_TIMEOUT), write=10.0, pool=5.0
     )
     sent_delta = False
+    got_meta = False
+    got_terminal = False
     try:
         with httpx.stream(
             "POST", url, headers=headers, json={"question": question, "session_id": session_id},
@@ -64,27 +68,46 @@ def stream_ask(
             if response.status_code != 200:
                 if response.status_code == 404:
                     # 流式端点未部署：回退非流式，保证 UI 可用。
-                    yield from _fallback_ask(settings, question, session_id, token, user)
+                    # 服务端从未收到该问题，回退需正常落库。
+                    yield from _fallback_ask(
+                        settings, question, session_id, token, user,
+                        persist_question=True,
+                    )
                     return
                 yield ("error", _status_error(response.status_code))
                 return
             for name, data in _sse_events(response.iter_text()):
-                if name == "delta" and isinstance(data.get("text"), str):
+                if name == "meta":
+                    # 仅确认连接；但标记「服务端已接手」，影响回退落库语义。
+                    got_meta = True
+                elif name == "delta" and isinstance(data.get("text"), str):
                     sent_delta = True
                     yield ("delta", data["text"])
                 elif name in {"refusal", "done"}:
+                    got_terminal = True
                     yield ("done", data)
                 elif name == "error":
                     yield ("error", str(data.get("message") or "流式回答失败"))
-                # meta 帧仅确认连接，无需上抛。
     except httpx.HTTPError as exc:
-        # 连接失败分两种：尚未产出任何 delta（连接阶段失败）→ 回退非流式
-        # /qa/ask 保证 UI 可用；已产出 delta 后中断 → 报错不回退，避免重复渲染。
+        # 终止帧已交付：尾部传输异常不影响已完成的回答。
+        if got_terminal:
+            return
+        # 已产出 delta 后中断 → 报错不回退，避免重复渲染。
         if sent_delta:
             yield ("error", f"流式连接中断：{exc}")
             return
+        # 连接阶段失败 → 回退非流式 /qa/ask 保证 UI 可用。若已收到 meta，
+        # 说明服务端已先落用户问题，回退不得二次落库（persist_question=False）。
         yield ("fallback", None)
-        yield from _fallback_events(settings, question, session_id, token, user, exc)
+        yield from _fallback_events(
+            settings,
+            question,
+            session_id,
+            token,
+            user,
+            exc,
+            persist_question=not got_meta,
+        )
 
 
 def _fallback_ask(
@@ -93,10 +116,15 @@ def _fallback_ask(
     session_id: str | None,
     token: str | None,
     user: str | None,
+    *,
+    persist_question: bool,
 ) -> Iterator[tuple[str, Any]]:
     """非流式回退：/qa/ask 结果整形为 done 载荷（content ← answer）。"""
     yield ("fallback", None)
-    yield from _fallback_events(settings, question, session_id, token, user, None)
+    yield from _fallback_events(
+        settings, question, session_id, token, user, None,
+        persist_question=persist_question,
+    )
 
 
 def _fallback_events(
@@ -106,6 +134,8 @@ def _fallback_events(
     token: str | None,
     user: str | None,
     exc: Exception | None,
+    *,
+    persist_question: bool,
 ) -> Iterator[tuple[str, Any]]:
     status, payload = api_request(
         settings,
@@ -113,7 +143,11 @@ def _fallback_events(
         "/api/v1/qa/ask",
         user=user,
         token=token,
-        json={"question": question, "session_id": session_id},
+        json={
+            "question": question,
+            "session_id": session_id,
+            "persist_question": persist_question,
+        },
     )
     if status != 200 or not isinstance(payload, dict):
         detail = api_error_message(payload)

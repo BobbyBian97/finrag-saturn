@@ -12,9 +12,21 @@ class QAService:
     def __init__(self, pipeline: QAPipeline) -> None:
         self.pipeline = pipeline
 
-    def ask(self, question: str, user: User, *, session_id: str | None = None) -> Answer:
+    def ask(
+        self,
+        question: str,
+        user: User,
+        *,
+        session_id: str | None = None,
+        persist_question: bool = True,
+    ) -> Answer:
         """单轮/会话内问答（含引用与拒答）。"""
-        return self.pipeline.ask(question, user, session_id=session_id)
+        return self.pipeline.ask(
+            question,
+            user,
+            session_id=session_id,
+            persist_question=persist_question,
+        )
 
     def ask_stream(
         self, question: str, user: User, *, session_id: str | None = None

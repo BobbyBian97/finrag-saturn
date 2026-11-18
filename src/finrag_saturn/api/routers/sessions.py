@@ -81,7 +81,12 @@ def append_message(
 ) -> AskResponse:
     """会话内追问：历史注入生成上下文（F-07）。"""
     _ensure_owner(container, session_id, user)
-    answer = container.qa.ask(payload.question, user, session_id=session_id)
+    answer = container.qa.ask(
+        payload.question,
+        user,
+        session_id=session_id,
+        persist_question=payload.persist_question,
+    )
     return to_ask_response(
         answer,
         disclaimer=container.settings.disclaimer_text,

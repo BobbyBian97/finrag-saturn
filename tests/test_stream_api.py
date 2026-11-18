@@ -400,14 +400,89 @@ def test_stream_ask_falls_back_on_connect_error_then_reports_failure(
         yield  # pragma: no cover
 
     monkeypatch.setattr(httpx, "stream", fake_stream)
-    monkeypatch.setattr(
-        stream_client, "api_request",
-        lambda *a, **kw: (0, "无法连接 API 服务"),
-    )
+    captured: dict = {}
+
+    def fake_api_request(settings, method, path, *, user=None, token=None, **kw):
+        captured.update(kw)
+        return 0, "无法连接 API 服务"
+
+    monkeypatch.setattr(stream_client, "api_request", fake_api_request)
     events = list(stream_ask(settings, "q", None))
     assert events[0] == ("fallback", None)
     assert events[1][0] == "error"
     assert "回答生成失败" in events[1][1]
+    # 未收到 meta：服务端从未接手，回退按正常口径落库。
+    assert captured["json"]["persist_question"] is True
+
+
+def test_stream_ask_timeout_after_meta_falls_back_without_repersist(
+    monkeypatch,
+) -> None:
+    """已回 meta 后静默超时：问题已先落库，回退不得二次落库（评审 P2-3）。"""
+    settings = Settings(
+        db_path="unused", data_dir="unused", storage_backend="local",
+        api_base_url="http://127.0.0.1:8010",
+    )
+
+    class FakeResponse:
+        status_code = 200
+
+        def iter_text(self):
+            yield 'event: meta\ndata: {"session_id": "s1"}\n\n'
+            raise httpx.ReadTimeout("read timed out")
+
+    @contextlib.contextmanager
+    def fake_stream(method, url, **kwargs):
+        yield FakeResponse()
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    captured: dict = {}
+
+    def fake_api_request(settings, method, path, *, user=None, token=None, **kw):
+        captured.update(kw)
+        return 200, {"answer": "回退答案", "session_id": "s1"}
+
+    monkeypatch.setattr(stream_client, "api_request", fake_api_request)
+    events = list(stream_ask(settings, "q", "s1", token="tk"))
+    assert events[0] == ("fallback", None)
+    assert events[1][0] == "done"
+    assert captured["json"] == {
+        "question": "q",
+        "session_id": "s1",
+        "persist_question": False,
+    }
+
+
+def test_stream_ask_terminal_then_transport_error_is_ignored(monkeypatch) -> None:
+    """终止帧已交付后的尾部传输异常：不得回退，避免重复生成。"""
+    settings = Settings(
+        db_path="unused", data_dir="unused", storage_backend="local",
+        api_base_url="http://127.0.0.1:8010",
+    )
+
+    class FakeResponse:
+        status_code = 200
+
+        def iter_text(self):
+            yield 'event: meta\ndata: {"session_id": null}\n\n'
+            yield 'event: done\ndata: {"content": "完整答案", "refused": false}\n\n'
+            raise httpx.ReadTimeout("read timed out")
+
+    @contextlib.contextmanager
+    def fake_stream(method, url, **kwargs):
+        yield FakeResponse()
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    called = {"n": 0}
+
+    def fake_api_request(*a, **kw):  # pragma: no cover - 不应回退
+        called["n"] += 1
+        return 200, {}
+
+    monkeypatch.setattr(stream_client, "api_request", fake_api_request)
+    events = list(stream_ask(settings, "q", None))
+    assert events == [("done", {"content": "完整答案", "refused": False})]
+    assert called["n"] == 0
 
 
 def test_stream_ask_midstream_failure_does_not_fallback(monkeypatch) -> None:
@@ -481,3 +556,28 @@ def test_stream_ask_401_surfaces_error(monkeypatch) -> None:
     monkeypatch.setattr(httpx, "stream", fake_stream)
     events = list(stream_ask(settings, "q", None))
     assert events == [("error", "登录状态已失效，请重新进入问答端。")]
+
+
+def test_ask_persist_question_false_avoids_duplicate_user_message(stream_api) -> None:
+    """/qa/ask 支持 persist_question=false：SSE 已落问题后回退不重复入会话。"""
+    client, _container, tmp_path, headers = stream_api
+    _ingest_text(tmp_path, client, headers)
+    created = client.post(
+        "/api/v1/qa/sessions", json={"title": "降级重放"}, headers=headers
+    )
+    assert created.status_code == 200, created.text
+    session_id = created.json()["id"]
+    response = client.post(
+        "/api/v1/qa/ask",
+        json={
+            "question": "营业收入是多少？",
+            "session_id": session_id,
+            "persist_question": False,
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    messages = client.get(
+        f"/api/v1/qa/sessions/{session_id}/messages", headers=headers
+    ).json()
+    assert [m["role"] for m in messages] == ["assistant"]
