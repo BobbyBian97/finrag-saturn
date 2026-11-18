@@ -26,6 +26,8 @@ from finrag_saturn.ui.components import admin_ui, brand
 _SUPPORTED = sorted(UPLOAD_FORMATS)
 _DATA_LEVELS = ("internal", "public", "sensitive")
 _MANAGED_ROLES = ("sysadmin", "secadmin", "auditor")
+# T0-4：管理 token 不再写入 JS 可读 Cookie，仅存 st.session_state；
+# 保留 Cookie 名仅用于清理历史遗留值（login/logout 时下发清除脚本）。
 _ADMIN_COOKIE = "finrag_admin_token"
 _ACTION_OPTIONS = [
     "",
@@ -118,27 +120,18 @@ def _init_state() -> None:
     st.session_state.setdefault("admin_rebuild_result", None)
     st.session_state.setdefault("admin_doc_status", None)
     st.session_state.setdefault("admin_audit_result", None)
-    if not st.session_state.get("admin_token") and not st.session_state.get(
-        "_admin_cookie_discarded"
-    ):
-        restored = browser_state.read_cookie(_ADMIN_COOKIE)
-        if restored:
-            st.session_state.admin_token = restored
+    # T0-4：不再从 JS 可读 Cookie 恢复管理 token（历史遗留 Cookie 由
+    # 登录/退出时的清除脚本移除）；浏览器刷新后须重新登录。
 
 
-def _queue_admin_cookie_op(action: str, token: str = "") -> None:
-    st.session_state["_admin_cookie_op"] = (action, token)
+def _queue_admin_cookie_clear() -> None:
+    """排队清除历史遗留的管理 token Cookie（仅 delete，不再写入）。"""
+    st.session_state["_admin_cookie_clear"] = True
 
 
 def _flush_admin_cookie_op() -> None:
-    """渲染 Cookie 写入/清除脚本；脚本随本次页面下发后由浏览器执行。"""
-    op = st.session_state.pop("_admin_cookie_op", None)
-    if not op:
-        return
-    action, token = op
-    if action == "set" and token:
-        browser_state.set_cookie(_ADMIN_COOKIE, token)
-    else:
+    """渲染 Cookie 清除脚本；脚本随本次页面下发后由浏览器执行。"""
+    if st.session_state.pop("_admin_cookie_clear", None):
         browser_state.delete_cookie(_ADMIN_COOKIE)
 
 
@@ -221,8 +214,7 @@ def _api(
         **kwargs,
     )
     if status == 401:
-        st.session_state["_admin_cookie_discarded"] = True
-        _queue_admin_cookie_op("clear")
+        _queue_admin_cookie_clear()
         _clear_all_admin_state()
         _clear_health_cache()
         _set_gate_notice("会话已失效，请重新登录。")
@@ -311,8 +303,7 @@ def _handle_logout(settings: Settings) -> None:
     token = st.session_state.get("admin_token")
     if token:
         api_request(settings, "POST", "/api/v1/auth/logout", token=token)
-    st.session_state["_admin_cookie_discarded"] = True
-    _queue_admin_cookie_op("clear")
+    _queue_admin_cookie_clear()
     _clear_all_admin_state()
     _clear_health_cache()
     if "page" in st.query_params:
@@ -358,12 +349,8 @@ def _submit_login(settings: Settings) -> None:
             )
         )
         st.session_state.pop("admin_gate_error", None)
-        if st.session_state.admin_must_change:
-            st.session_state["_admin_cookie_discarded"] = True
-            _queue_admin_cookie_op("clear")
-        else:
-            st.session_state.pop("_admin_cookie_discarded", None)
-            _queue_admin_cookie_op("set", str(payload["token"]))
+        # T0-4：token 只留 session_state；此处仅清除历史遗留 Cookie。
+        _queue_admin_cookie_clear()
         st.session_state["_gate_form_nonce"] = nonce + 1
         _clear_health_cache()
         return
@@ -450,8 +437,7 @@ def _submit_change_password(settings: Settings) -> None:
         json={"old_password": old_password, "new_password": new_password},
     )
     if status == 200 and isinstance(payload, dict) and payload.get("ok"):
-        st.session_state["_admin_cookie_discarded"] = True
-        _queue_admin_cookie_op("clear")
+        _queue_admin_cookie_clear()
         _clear_all_admin_state()
         _clear_health_cache()
         st.session_state["_change_form_nonce"] = nonce + 1
@@ -551,8 +537,7 @@ def _verify_identity(settings: Settings) -> bool:
         return False
     status, payload = api_request(settings, "GET", "/api/v1/auth/me", token=token)
     if status in (401, 403):
-        st.session_state["_admin_cookie_discarded"] = True
-        _queue_admin_cookie_op("clear")
+        _queue_admin_cookie_clear()
         _clear_all_admin_state()
         _clear_health_cache()
         _set_gate_notice("会话已失效，请重新登录。")
