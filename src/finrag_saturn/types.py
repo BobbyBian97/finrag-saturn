@@ -105,11 +105,21 @@ class IndexStats:
 
 @dataclass
 class RetrievalHit:
-    """检索单元命中。route 标记来源：bm25 / vector / fusion。"""
+    """检索单元命中。route 标记来源：bm25 / vector / fusion / rerank。
+
+    raw_score / raw_route 保存拒答阈值判定用的**原始检索分**（T0-2 方案 A）：
+    - vector 路 = 余弦相似度（L2 归一化后有界 [-1, 1]）；
+    - rerank 启用时 = rerank 分；
+    - BM25 原始分无界，不参与阈值判定，raw_score 保持 None。
+    RefusalPolicy 只认 raw_route in {"vector", "rerank"} 的 raw_score，
+    绝不使用 RRF 融合分（上限 2/61≈0.033，量纲不可比）。
+    """
 
     chunk: Chunk
     score: float
     route: str = "fusion"
+    raw_score: float | None = None
+    raw_route: str = ""
 
 
 @dataclass

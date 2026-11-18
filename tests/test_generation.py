@@ -44,13 +44,34 @@ def _hit(chunk_id: str, text: str, doc_id: str = "d1") -> RetrievalHit:
     )
 
 
+def _raw_hit(chunk_id: str, raw_score: float) -> RetrievalHit:
+    """带原始检索分的命中（T0-2 阈值口径：raw_route=vector 余弦分）。"""
+    hit = _hit(chunk_id, "t")
+    hit.raw_score = raw_score
+    hit.raw_route = "vector"
+    return hit
+
+
 def test_refusal_policy_empty_and_low_score() -> None:
     assert RefusalPolicy().should_refuse("q", []) == (True, REASON_EMPTY)
-    assert RefusalPolicy(min_score=2.0).should_refuse("q", [_hit("a", "t")]) == (
+    assert RefusalPolicy(min_score=2.0).should_refuse(
+        "q", [_raw_hit("a", 1.0)]
+    ) == (
         True,
         REASON_LOW_SCORE,
     )
-    assert RefusalPolicy(min_score=0.5).should_refuse("q", [_hit("a", "t")]) == (False, "")
+    assert RefusalPolicy(min_score=0.5).should_refuse(
+        "q", [_raw_hit("a", 1.0)]
+    ) == (False, "")
+    # 阈值 0 = 不启用分数拒答（既有约定）。
+    assert RefusalPolicy(min_score=0.0).should_refuse(
+        "q", [_raw_hit("a", 0.01)]
+    ) == (False, "")
+    # 回退态：无任何原始分时不做分数拒答（融合分/BM25 分不参与判定）。
+    assert RefusalPolicy(min_score=2.0).should_refuse("q", [_hit("a", "t")]) == (
+        False,
+        "",
+    )
     assert RefusalPolicy().should_refuse_answer(NO_EVIDENCE_MARKER) is True
     assert RefusalPolicy().should_refuse_answer("正常答案") is False
 

@@ -28,7 +28,15 @@ class RerankStage(Reranker):
         if len(scores) != len(hits):
             raise ProviderError(f"Rerank 返回数量不符：{len(scores)} != {len(hits)}")
         ordered = sorted(zip(hits, scores), key=lambda item: -item[1])[:top_k]
+        # rerank 分即最新原始分（方案 5.1 T0-2：rerank 开启时 score 为 rerank
+        # 分、零改造），同时覆盖 raw_score/raw_route，供拒答阈值判定。
         return [
-            RetrievalHit(chunk=hit.chunk, score=float(score), route="rerank")
+            RetrievalHit(
+                chunk=hit.chunk,
+                score=float(score),
+                route="rerank",
+                raw_score=float(score),
+                raw_route="rerank",
+            )
             for hit, score in ordered
         ]

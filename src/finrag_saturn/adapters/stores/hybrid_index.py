@@ -221,6 +221,8 @@ class HybridIndex(Indexer):
             allowed = self.allowed_chunk_ids(access)
             if not allowed:
                 return []
+            # BM25 原始分无界（不与余弦/rerank 分同量纲），不参与拒答阈值：
+            # raw_score 保持 None、raw_route 为空（T0-2）。
             return [
                 RetrievalHit(chunk=self._chunks[chunk_id], score=score, route="bm25")
                 for chunk_id, score in self._bm25.search(
@@ -236,8 +238,16 @@ class HybridIndex(Indexer):
             allowed = self.allowed_chunk_ids(access)
             if not allowed or len(self._vectors) == 0:
                 return []
+            # NumpyVectorIndex 双方 L2 归一化，score 即余弦相似度（有界 [-1, 1]）：
+            # 原始分写入 raw_score/raw_route="vector"，供拒答阈值判定（T0-2）。
             return [
-                RetrievalHit(chunk=self._chunks[chunk_id], score=score, route="vector")
+                RetrievalHit(
+                    chunk=self._chunks[chunk_id],
+                    score=score,
+                    route="vector",
+                    raw_score=score,
+                    raw_route="vector",
+                )
                 for chunk_id, score in self._vectors.search(
                     query_vector, top_k=top_k, allowed=allowed
                 )
