@@ -69,6 +69,23 @@ _PARSE_ARTIFACT_KEYS = frozenset(
     }
 )
 
+# T2c：documents 在飞同源唯一部分索引（alembic t2c0001）。
+_ACTIVE_SOURCE_CONSTRAINT = "uq_documents_active_source"
+
+
+def _is_active_source_conflict(exc: BaseException) -> bool:
+    """判断异常是否为在飞同源唯一索引（t2c0001）冲突。
+
+    PgStore 把 psycopg 异常包装为 ``ProviderError``（``__cause__`` 保留原始
+    错误）；按约束名精确匹配，其他唯一冲突（如主键碰撞）不受影响。SQLite
+    没有该约束，任何异常都不命中、原样抛出，行为不变。
+    """
+    cause = getattr(exc, "__cause__", None)
+    diag = getattr(cause, "diag", None)
+    if diag is None:
+        return False
+    return getattr(diag, "constraint_name", None) == _ACTIVE_SOURCE_CONSTRAINT
+
 
 class IngestService:
     """单文档接入：pending → parsing → indexing → indexed / failed（状态可查询）。"""
@@ -158,6 +175,11 @@ class IngestService:
 
         重提尾部使用条件写（仅更新已存在行）：取到 existing 之后行被删除时抛
         ``ConflictError``（API 409），绝不通过 UPSERT 把已删行重新插入。
+
+        多进程并发双插（T2c，PG 部分唯一索引 t2c0001）：两个 API 进程同时
+        prepare 同一新来源时，后插方触发在飞同源唯一约束冲突 → 重新
+        ``find_document_by_source`` 后落入下方「已存在条件更新」分支，收敛为
+        同一 document_id；绝不把冲突暴露为 500。SQLite 无该约束，行为不变。
         """
         user_meta = {
             key: value
@@ -228,8 +250,24 @@ class IngestService:
                 file_id=file_record.id if file_record is not None else None,
                 sha256=file_record.sha256 if file_record is not None else None,
             )
-            self.store.save_document(doc)
-            return doc.id
+            try:
+                self.store.save_document(doc)
+                return doc.id
+            except Exception as exc:
+                if not _is_active_source_conflict(exc):
+                    raise
+                # 并发对手已抢先插入同源 active 行：重新取行并落入下方
+                # 「已存在条件更新」分支，两路 prepare 收敛为同一 document_id。
+                existing = self.store.find_document_by_source(corpus_id, source_uri)
+                if existing is None:
+                    # 对手事务已回滚：按原样抛出，由调用方/重试语义兜底。
+                    raise
+                logger.info(
+                    "同源并发接入收敛：corpus=%s source=%s → document_id=%s",
+                    corpus_id,
+                    source_uri,
+                    existing.id,
+                )
 
         # 重提：旧行仅置 PENDING，业务字段与旧解析产物保持不变（失败可回滚）。
         old_internal, _ = self._split_state(existing)
