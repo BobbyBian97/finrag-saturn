@@ -320,6 +320,46 @@ def test_resubmit_after_terminal_produces_new_job(stack) -> None:
     assert chunks and all("授信额度" in chunk.text for chunk in chunks)
 
 
+def test_duplicate_submit_while_inflight_keeps_attempt_and_single_job(stack) -> None:
+    """重复异步提交（worker 消费前）：不扰动在飞 attempt、不产生第二个作业。
+
+    修复前的偏差：第二次 enqueue 无条件 prepare，把行重写 PENDING 并覆盖
+    attempt 快照（base_status 由 indexed 变 pending），后续中断恢复的基准
+    随之丢失；本用例端到端固化「enqueue 先去重、不扰动在飞 attempt」。
+    """
+    store, ingest, runner = stack
+    source = _WORK_DIR / "三季报.txt"
+    source.write_text(_TEXT, encoding="utf-8")
+
+    # 先完整接入至 INDEXED，为重提建立 attempt 基准（上一成功版本）。
+    first_id, _ = runner.enqueue(str(source), corpus_id="research")
+    _burst_worker(ingest, store).run()
+    assert _wait_terminal(store, first_id).version == 1
+
+    # 终态后重提：行回 PENDING、attempt 基准 = indexed、单作业在飞。
+    resubmit_id, deduplicated = runner.enqueue(str(source), corpus_id="research")
+    assert (resubmit_id, deduplicated) == (first_id, False)
+    row = store.get_document(first_id)
+    assert row is not None
+    attempt = dict(row.meta["_ingest"]["attempt"])
+    assert attempt["base_status"] == "indexed"
+    assert _queue_size() == 1
+
+    # worker 消费前的重复提交：同 id、deduplicated、attempt 原样、队列仍 1。
+    duplicate_id, duplicate_flag = runner.enqueue(str(source), corpus_id="research")
+    assert (duplicate_id, duplicate_flag) == (first_id, True)
+    row = store.get_document(first_id)
+    assert row is not None
+    assert row.parse_status.value == "pending"
+    assert row.meta["_ingest"]["attempt"] == attempt
+    assert _queue_size() == 1  # 不产生第二个作业
+
+    _burst_worker(ingest, store).run()
+    doc = _wait_terminal(store, first_id)
+    assert doc.parse_status.value == "indexed"
+    assert doc.version == 2  # 仍按重提版本 +1 完成
+
+
 def test_run_sync_end_to_end_with_background_worker(stack) -> None:
     """同步路径：投递 → 后台常驻 worker 消费 → run_sync 轮询至终态返回。
 

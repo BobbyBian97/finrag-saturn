@@ -1,16 +1,24 @@
 """arq 队列接入执行器（T2c）：IngestRunnerProtocol 的 Valkey 持久队列实现。
 
 与进程内 :class:`IngestRunner` 同接口（鸭子类型，见 IngestRunnerProtocol）：
-``prepare`` 同步落 PENDING 行 → 作业投递至 Valkey，由独立 worker 进程
+``enqueue`` 先按同源在飞去重（命中直接返回、不 prepare）→ 无在飞才
+``prepare`` 落 PENDING 行 → 作业投递至 Valkey，由独立 worker 进程
 （``python -m finrag_saturn.worker``）消费，多 API 进程共用一条队列。
 
 job id 方案（去重/重提语义）：
 - ``_job_id = "ingest:{document_id}"``。prepare 保证同 (corpus_id, source_uri)
   就是同一文档行（重提也复用同一 id，版本 +1），document_id 与 local 模式的
   (corpus_id, source_uri) 在飞去重键等价。
-- 在飞窗口（queued / running / retry）：arq 以 job key 原子去重，
-  ``enqueue_job`` 对同 id 返回 None → deduplicated=True，并发重复提交只产生
-  一个作业；
+- enqueue 先去重、不扰动在飞 attempt（与本地 IngestRunner 同序）：按本地
+  同一去重键推导 source_uri 并查 ``find_document_by_source``，命中在飞行
+  （PENDING/PARSING/INDEXING）直接返回 (id, True)——不 prepare、不投递，
+  在飞 attempt 快照（base_status 等）与 PARSING 状态原样保留，重复提交/
+  客户端重试绝不把恢复基准从上一成功版本改写为 pending；只有无在飞行才
+  prepare + 投递。
+- 在飞窗口的并发兜底（queued / running / retry）：两个 API 进程同时见到
+  「无在飞」时各自 prepare（PG 部分唯一索引 t2c0001 收敛为同一
+  document_id）再各自投递，arq 以 job key 原子去重，``enqueue_job`` 对同 id
+  返回 None → deduplicated=True，并发重复提交只产生一个作业；
 - 终态后重提：worker 侧 ``keep_result=0``，作业完成只删 job key、不写
   result key（arq 0.28 的 result key 会把同 id 重提误挡 keep_result 时长），
   因此同 id 立即可再次入队产生新作业，版本 +1 语义不变；
@@ -36,12 +44,17 @@ from typing import Any
 from finrag_saturn.config import Settings
 from finrag_saturn.core.exceptions import IngestError, ProviderError, ValidationError
 from finrag_saturn.core.protocols import PersistentStore
+from finrag_saturn.services.ingest_runner import IngestRunner
 from finrag_saturn.services.ingest_service import IngestService
 from finrag_saturn.types import DataLevel, ParseStatus
 
 logger = logging.getLogger(__name__)
 
 _TERMINAL_STATES = frozenset({ParseStatus.INDEXED, ParseStatus.FAILED})
+# enqueue 去重窗口：命中在飞状态直接返回，绝不 prepare / 投递。
+_INFLIGHT_STATES = frozenset(
+    {ParseStatus.PENDING, ParseStatus.PARSING, ParseStatus.INDEXING}
+)
 # arq 作业函数名：worker.py 注册同名协程；载荷只有 document_id。
 JOB_FUNCTION = "ingest_document"
 
@@ -96,11 +109,23 @@ class ArqIngestRunner:
         expiry_date: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> tuple[str, bool]:
-        """prepare 落 PENDING 行并投递 arq 作业；返回 (document_id, deduplicated)。
+        """先按同源在飞去重，再 prepare 落 PENDING 行并投递；返回 (id, 去重)。
 
-        同 (corpus_id, source_uri) 在飞期间重复提交返回同一 document_id 且
-        deduplicated=True（arq 以 job id 原子去重）；终态后重提投递新作业。
+        与 IngestRunner.enqueue 同序（逐字对齐）：先以本地同一去重键推导
+        source_uri 并查 ``find_document_by_source``，命中在飞（PENDING /
+        PARSING / INDEXING）直接返回 (existing.id, True)——不 prepare、
+        不投递，绝不把在飞 attempt 快照的 base_status 重写为本次提交，也
+        不把 PARSING 打回 PENDING；终态（INDEXED / FAILED）后重提照常
+        prepare + 投递新作业（版本 +1）。两个 API 进程同时见到「无在飞」的
+        并发窗口由 PG 部分唯一索引（t2c0001）在 prepare 内收敛为同一
+        document_id，再由 arq job id 去重兜底为单个作业。
         """
+        # 复用本地同一推导（file_id → upload://、否则 source，二者都缺时同
+        # 文案 ValidationError），结构上杜绝两个 runner 的键语义漂移。
+        source_uri = IngestRunner._dedupe_key(corpus_id, source, file_id)[1]
+        existing = self.store.find_document_by_source(corpus_id, source_uri)
+        if existing is not None and existing.parse_status in _INFLIGHT_STATES:
+            return existing.id, True
         document_id = self.ingest.prepare(
             source,
             file_id=file_id,

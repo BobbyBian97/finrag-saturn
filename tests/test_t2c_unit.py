@@ -3,7 +3,8 @@
 覆盖：
 - 配置校验：queue_backend=arq 的组合约束（postgres 事实源 / Valkey URL /
   队列名 / 超时）与 FINRAG_RERANK_BASE_URL 校验；
-- ArqIngestRunner：fake arq pool 下的 enqueue 去重/重提新作业、
+- ArqIngestRunner：fake arq pool 下的 enqueue 先去重（命中在飞不 prepare、
+  不投递；真实 prepare 的 attempt 快照不被重试扰动）/ 终态重提投递新作业、
   run_sync 轮询（成功/失败/超时）、recover 三态、fail-closed；
 - worker 作业函数：to_thread 执行 + 单文档异常隔离 + WorkerSettings 关键参数；
 - prepare 并发收敛：SQLite 无新约束、行为不变（同 id、单行）。
@@ -22,7 +23,7 @@ from pathlib import Path
 import pytest
 
 from finrag_saturn.config import Settings
-from finrag_saturn.core.exceptions import IngestError, ProviderError
+from finrag_saturn.core.exceptions import IngestError, ProviderError, ValidationError
 from finrag_saturn.services.arq_ingest_runner import (
     ArqIngestRunner,
     job_id_for,
@@ -172,13 +173,21 @@ class FakePool:
 
 
 class FakeStore:
-    """runner 只读 get_document / list_documents。"""
+    """runner 只读 get_document / list_documents / find_document_by_source。"""
 
     def __init__(self) -> None:
         self.docs: dict[str, Document] = {}
 
     def get_document(self, document_id: str) -> Document | None:
         return self.docs.get(document_id)
+
+    def find_document_by_source(
+        self, corpus_id: str, source_uri: str
+    ) -> Document | None:
+        for doc in self.docs.values():
+            if doc.corpus_id == corpus_id and doc.source_uri == source_uri:
+                return doc
+        return None
 
     def list_documents(self, *, corpus_id: str | None = None) -> list[Document]:
         return list(self.docs.values())
@@ -190,6 +199,8 @@ class FakeIngest:
     def __init__(self, store: FakeStore) -> None:
         self.store = store
         self._ids: dict[tuple[str, str], str] = {}
+        self._prepare_lock = threading.Lock()
+        self.prepare_calls = 0
         self.interrupt_outcomes: dict[str, str] = {}
         self.resolved: list[str] = []
         self.failures: dict[str, tuple[str, str | None]] = {}
@@ -197,20 +208,31 @@ class FakeIngest:
     def prepare(self, source=None, *, file_id=None, corpus_id, title=None,
                 data_level=DataLevel.INTERNAL, created_by="", effective_date=None,
                 expiry_date=None, meta=None) -> str:
-        source_uri = f"upload://{file_id}" if file_id else str(source)
-        key = (corpus_id, source_uri)
-        if key not in self._ids:
-            document_id = f"doc-{len(self._ids) + 1}"
-            self._ids[key] = document_id
-            self.store.docs[document_id] = Document(
-                id=document_id,
-                corpus_id=corpus_id,
-                title=title or source_uri,
-                source_uri=source_uri,
-                format="txt",
-                parse_status=ParseStatus.PENDING,
-            )
-        return self._ids[key]
+        # 锁内 check+create：模拟 PG 在飞同源唯一索引的并发收敛（多线程
+        # find→prepare 竞态下仍收敛为同一 document_id）。
+        with self._prepare_lock:
+            self.prepare_calls += 1
+            source_uri = f"upload://{file_id}" if file_id else str(source)
+            key = (corpus_id, source_uri)
+            document_id = self._ids.get(key)
+            if document_id is None:
+                document_id = f"doc-{len(self._ids) + 1}"
+                self._ids[key] = document_id
+                self.store.docs[document_id] = Document(
+                    id=document_id,
+                    corpus_id=corpus_id,
+                    title=title or source_uri,
+                    source_uri=source_uri,
+                    format="txt",
+                    parse_status=ParseStatus.PENDING,
+                )
+            else:
+                # 重提：仅置 PENDING（最小模拟真实 prepare 的状态迁移）；
+                # 行可能已被旁路删除（run_sync 用例），绝不复活。
+                row = self.store.docs.get(document_id)
+                if row is not None:
+                    row.parse_status = ParseStatus.PENDING
+            return document_id
 
     def raise_if_failed(self, document_id: str) -> None:
         failure = self.failures.get(document_id)
@@ -267,10 +289,12 @@ def test_enqueue_inflight_duplicate_is_deduplicated() -> None:
         first = runner.enqueue("C:/data/三季报.txt", corpus_id="research")
         second = runner.enqueue("C:/data/三季报.txt", corpus_id="research")
         assert first == ("doc-1", False)
-        # 在飞窗口内同 job id → arq 返回 None → 同一 id 且 deduplicated=True。
+        # 先去重语义（与本地「命中在飞直接返回」逐字对齐）：第二次在 store
+        # 层命中在飞 → 同一 id、deduplicated=True，不 prepare、不二次投递。
         assert second == ("doc-1", True)
-        assert pool.calls.count(job_id_for("doc-1")) == 2
-        # 并发多线程提交：同样只产生一个在飞作业。
+        assert ingest.prepare_calls == 1
+        assert pool.calls == [job_id_for("doc-1")]
+        # 并发多线程提交（find→prepare 竞态窗口）：同样只产生一个在飞作业。
         results: list[tuple[str, bool]] = []
         barrier = threading.Barrier(4)
 
@@ -290,22 +314,186 @@ def test_enqueue_inflight_duplicate_is_deduplicated() -> None:
         runner.shutdown()
 
 
+def test_enqueue_without_source_or_file_id_raises_validation_error() -> None:
+    """source/file_id 二者都缺：去重键推导即抛与本地同文案的 ValidationError。"""
+    store = FakeStore()
+    ingest = FakeIngest(store)
+    runner, _ = _runner(store, ingest)
+    try:
+        with pytest.raises(ValidationError, match="必须提供服务器路径 source"):
+            runner.enqueue(None, corpus_id="research")
+        assert ingest.prepare_calls == 0  # 未触达 prepare / 存储
+    finally:
+        runner.shutdown()
+
+
 def test_resubmit_after_terminal_creates_new_job() -> None:
-    """keep_result=0 语义：作业完成后同 job id 立即可重投（版本 +1 新作业）。"""
+    """keep_result=0 语义：作业完成且行终态后，重提投递新作业（版本 +1）。"""
     store = FakeStore()
     ingest = FakeIngest(store)
     runner, pool = _runner(store, ingest)
     try:
         first = runner.enqueue("C:/data/三季报.txt", corpus_id="research")
         assert first[1] is False
-        # 模拟 worker 完成：job key 删除、不写 result key（FakePool 移出在飞）。
+        # 模拟 worker 完成：job key 删除、不写 result key、行进入终态。
         pool.active.discard(job_id_for("doc-1"))
-        # 终态后重提：prepare 复用同一行 → 同 id，但投递出新作业。
+        store.docs["doc-1"].parse_status = ParseStatus.INDEXED
+        # 终态后重提：不命中在飞 → prepare 复用同一行（行回 PENDING）并投递
+        # 新作业。
         second = runner.enqueue("C:/data/三季报.txt", corpus_id="research")
         assert second == ("doc-1", False)
+        assert ingest.prepare_calls == 2
         assert pool.calls.count(job_id_for("doc-1")) == 2
+        assert store.docs["doc-1"].parse_status is ParseStatus.PENDING
     finally:
         runner.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# enqueue 先去重（真实 prepare / attempt 快照；SQLite 默认轮可跑）
+# ---------------------------------------------------------------------------
+_T2C_TEXT = (
+    "星环科技2025年第三季度报告显示，公司实现营业收入12.5亿元，同比增长20%。"
+    "归属于上市公司股东的净利润为3.2亿元，同比增长15%。"
+)
+
+
+def _full_service(tmp_path: Path):
+    """TextLoader + HybridIndex：可真实走完 ingest → INDEXED（版本 1）。"""
+    from finrag_saturn.adapters.parsers.text import TextLoader
+    from finrag_saturn.adapters.stores.hybrid_index import HybridIndex
+    from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
+    from finrag_saturn.core.ingest.chunkers import FixedWindowChunker
+    from finrag_saturn.core.ingest.loaders import LoaderRegistry
+    from finrag_saturn.services.ingest_service import IngestService
+    from finrag_saturn.types import ChunkPolicy
+
+    store = SqliteStore(str(tmp_path / "finrag.db"))
+    registry = LoaderRegistry()
+    registry.register(TextLoader())
+    chunker = FixedWindowChunker(ChunkPolicy(size=200, overlap=40, min_chunk_chars=0))
+    service = IngestService(
+        loaders=registry,
+        chunker=chunker,
+        indexer=HybridIndex(store=store),
+        store=store,
+        audit_logger=store,
+    )
+    return store, service
+
+
+def _inflight_after_resubmit(tmp_path: Path):
+    """共同前置：完整接入至 INDEXED → 终态后经 runner 重提。
+
+    重提后行回 PENDING、``meta["_ingest"]["attempt"]`` 基准 = 上一成功版本
+    （base_status=indexed）、恰好一个作业在飞。此阶段本身即「终态重提仍走
+    prepare + 投递新作业」的回归（下方三条用例分别固化其契约）。
+    """
+    store, service = _full_service(tmp_path)
+    path = tmp_path / "三季报.txt"
+    path.write_text(_T2C_TEXT, encoding="utf-8")
+    document_id = service.ingest(str(path), corpus_id="research")
+    runner = ArqIngestRunner(service, settings=_arq_settings(), store=store)  # type: ignore[arg-type]
+    pool = FakePool()
+    runner._pool = pool  # 预置 fake pool：不触达真实 Valkey
+    resubmit_id, deduplicated = runner.enqueue(str(path), corpus_id="research")
+    assert (resubmit_id, deduplicated) == (document_id, False)
+    row = store.get_document(document_id)
+    assert row is not None
+    assert row.parse_status is ParseStatus.PENDING
+    assert row.meta["_ingest"]["attempt"]["base_status"] == "indexed"
+    assert pool.calls == [job_id_for(document_id)]
+    return store, service, runner, pool, document_id, path
+
+
+def test_resubmit_after_indexed_prepares_and_dispatches_new_job(tmp_path) -> None:
+    """终态（INDEXED）重提：仍走 prepare + 投递新作业，attempt 基准正确。"""
+    store, _service, runner, pool, document_id, _path = _inflight_after_resubmit(
+        tmp_path
+    )
+    try:
+        row = store.get_document(document_id)
+        assert row is not None
+        assert row.parse_status is ParseStatus.PENDING  # prepare 已重置
+        attempt = row.meta["_ingest"]["attempt"]
+        assert attempt["base_status"] == "indexed"  # 基准 = 上一成功版本
+        assert attempt["base_version"] == 1
+        assert pool.calls == [job_id_for(document_id)]  # 投递了新作业
+    finally:
+        runner.shutdown()
+        store.close()
+
+
+def test_inflight_pending_duplicate_keeps_attempt_snapshot(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """在飞（PENDING）重复提交：不 prepare、attempt 快照原样。
+
+    修复前的偏差：第二次 prepare 会把行重置 PENDING 并覆盖 attempt
+    （base_status 由 indexed 变 pending）；中断恢复的基准随之丢失。
+    """
+    store, service, runner, pool, document_id, path = _inflight_after_resubmit(
+        tmp_path
+    )
+    try:
+        before = store.get_document(document_id)
+        assert before is not None
+        attempt_before = dict(before.meta["_ingest"]["attempt"])
+        prepare_calls: list[dict] = []
+        original_prepare = service.prepare
+
+        def _spy(*args, **kwargs) -> str:
+            prepare_calls.append(dict(kwargs))
+            return original_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(service, "prepare", _spy)
+        # 重复提交（携带不同载荷也不得扰动在飞行）。
+        duplicate_id, deduplicated = runner.enqueue(
+            str(path),
+            corpus_id="research",
+            title="重复提交试图改标题",
+            meta={"note": "重试载荷"},
+        )
+        assert (duplicate_id, deduplicated) == (document_id, True)
+        assert prepare_calls == []  # prepare 不再被调用
+        after = store.get_document(document_id)
+        assert after is not None
+        assert after.parse_status is ParseStatus.PENDING
+        assert after.meta["_ingest"]["attempt"] == attempt_before  # 快照逐键一致
+        assert after.title == before.title  # 业务字段不被重试载荷覆盖
+        assert pool.calls == [job_id_for(document_id)]  # 不产生第二个作业
+    finally:
+        runner.shutdown()
+        store.close()
+
+
+def test_inflight_parsing_duplicate_keeps_status(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """在飞（PARSING）重复提交：状态不被打回 PENDING、不 prepare、不投递。"""
+    store, service, runner, pool, document_id, path = _inflight_after_resubmit(
+        tmp_path
+    )
+    try:
+        store.update_parse_status(document_id, ParseStatus.PARSING)
+        prepare_calls: list[dict] = []
+        original_prepare = service.prepare
+
+        def _spy(*args, **kwargs) -> str:
+            prepare_calls.append(dict(kwargs))
+            return original_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(service, "prepare", _spy)
+        duplicate_id, deduplicated = runner.enqueue(str(path), corpus_id="research")
+        assert (duplicate_id, deduplicated) == (document_id, True)
+        assert prepare_calls == []
+        row = store.get_document(document_id)
+        assert row is not None
+        assert row.parse_status is ParseStatus.PARSING  # 不被打回 PENDING
+        assert pool.calls == [job_id_for(document_id)]  # 不投递
+    finally:
+        runner.shutdown()
+        store.close()
 
 
 def test_enqueue_fail_closed_when_valkey_unreachable(
