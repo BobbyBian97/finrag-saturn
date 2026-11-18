@@ -1,0 +1,28 @@
+# FinRAG-Saturn T1 - PostgreSQL 17 (rootful Quadlet unit)
+# Installed to /etc/containers/systemd/ by deploy/podman/install-quadlets.sh
+# Secret: pg_password (file-mounted at /run/secrets/pg_password, read via
+# POSTGRES_PASSWORD_FILE; the password never appears in unit file or process args).
+[Unit]
+Description=FinRAG-Saturn: PostgreSQL 17 (finrag-pg)
+
+[Container]
+Image=docker.io/library/postgres:17.2
+ContainerName=finrag-pg
+PublishPort=127.0.0.1:5432:5432
+Volume=finrag-pg-data:/var/lib/postgresql/data
+Secret=pg_password
+Environment=POSTGRES_USER=finrag
+Environment=POSTGRES_DB=finrag
+Environment=POSTGRES_PASSWORD_FILE=/run/secrets/pg_password
+HealthCmd=pg_isready -U finrag -d finrag
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=30s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

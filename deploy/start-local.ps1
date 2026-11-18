@@ -4,9 +4,12 @@
 # Production channel by default (this script is what autostart runs); the API
 # env is forwarded to start-api.ps1 so logon/reboot recovery keeps prod
 # fail-closed semantics. Dev override: -Env dev (or set FINRAG_ENV).
-# Logs: data\streamlit.out.log, data\streamlit.err.log, data\tunnel.log
+# Logs: data\streamlit.out.log, data\streamlit.err.log, data\tunnel.log,
+# plus data\caddy.out.log / data\caddy.err.log for the T1 Caddy edge.
 # T0-6: the tunnel moved to the background daemon deploy\start-tunnel.ps1
 # (exponential-backoff reconnect + log rotation + idempotent start).
+# T1: also starts the Caddy edge (deploy\start-caddy.ps1) and a hidden WSL
+# keepalive so the Podman/MinIO distro survives logon sessions.
 param([string]$Env = $(if ($env:FINRAG_ENV) { $env:FINRAG_ENV } else { "prod" }))
 $ErrorActionPreference = "Continue"
 $root = "D:\workspace\AI-RAGFinance\finrag-saturn"
@@ -69,6 +72,32 @@ if (-not $adminListener) {
         -RedirectStandardOutput (Join-Path $logDir "admin.out.log") `
         -RedirectStandardError (Join-Path $logDir "admin.err.log")
     Start-Sleep -Seconds 2
+}
+
+# Caddy edge (T1): same-origin public edge on 8088 (QA 8501 + /api/* to the
+# FastAPI on 8010, browser-facing security headers) and LAN admin edge on
+# 8089 -> admin 8502. start-caddy.ps1 is idempotent (8088 listening = up);
+# guarded with Test-Path so an older checkout without the edge still boots.
+$startCaddy = Join-Path $root "deploy\start-caddy.ps1"
+if (Test-Path $startCaddy) {
+    & $startCaddy
+} else {
+    Write-Host "deploy\start-caddy.ps1 missing; Caddy edge not started"
+}
+
+# WSL keepalive: WSL2 shuts the whole distro down once the last wsl.exe
+# client exits, which kills Podman/MinIO inside Ubuntu-22.04. A hidden
+# `sleep infinity` client holds the distro open. Idempotent: skip when a
+# holder process already exists (same trick as data\run-minio.bat).
+$wslHolder = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" |
+    Where-Object { $_.CommandLine -like "*sleep infinity*" }
+if (-not $wslHolder) {
+    Start-Process -FilePath "wsl.exe" `
+        -ArgumentList @("-d", "Ubuntu-22.04", "-u", "root", "--", "sleep", "infinity") `
+        -WindowStyle Hidden
+    Write-Host "WSL keepalive started (Ubuntu-22.04)"
+} else {
+    Write-Host "WSL keepalive already running; nothing to do"
 }
 
 # Tunnel daemon: hidden background script (survives this shell, reconnects with

@@ -1,0 +1,134 @@
+# FinRAG-Saturn T1 — Podman/Quadlet 中间件底座
+
+WSL2 (Ubuntu-22.04) + rootful Podman 4.6.2 上以 Quadlet（systemd 单元）方式拉起的
+四个中间件容器。所有端口只绑 `127.0.0.1`，数据全部落在 WSL 命名卷（ext4.vhdx
+位于 D 盘，`D:\wsl\ubuntu22.04\ext4.vhdx`），不触碰 C 盘。
+
+## 服务矩阵
+
+| 服务 | 镜像（固定精确 tag） | 容器名 | 端口 (host→container) | 命名卷 | systemd 单元 |
+|---|---|---|---|---|---|
+| PostgreSQL 17 | `docker.io/library/postgres:17.2` | finrag-pg | 127.0.0.1:5432→5432 | finrag-pg-data → /var/lib/postgresql/data | finrag-pg.service |
+| Qdrant | `docker.io/qdrant/qdrant:v1.13.2` | finrag-qdrant | 127.0.0.1:6333→6333、6334→6334 | finrag-qdrant-data → /qdrant/storage | finrag-qdrant.service |
+| Meilisearch | `docker.io/getmeili/meilisearch:v1.15.0` | finrag-meili | 127.0.0.1:7700→7700 | finrag-meili-data → /meili_data | finrag-meili.service |
+| Valkey 8 | `docker.io/valkey/valkey:8.1.1` | finrag-valkey | 127.0.0.1:6379→6379 | finrag-valkey-data → /data | finrag-valkey.service |
+
+四个单元均为 `[Service] Restart=always`、`[Install] WantedBy=multi-user.target`，
+`systemctl is-enabled` 显示 `generated`（Quadlet 生成器在每次 daemon-reload/开机时
+自动应用 [Install] 段并建 symlink，`/run/systemd/generator/multi-user.target.wants/`）。
+
+## Secrets（只列名字，值不入仓库）
+
+| secret 名 | 用途 | 注入方式 |
+|---|---|---|
+| `pg_password` | POSTGRES_PASSWORD | 文件挂载 `/run/secrets/pg_password`，经 `POSTGRES_PASSWORD_FILE` 读取 |
+| `meili_master_key` | MEILI_MASTER_KEY | `Secret=...,type=env`（podman 4.6.2 实测支持）直接注入环境变量 |
+| `valkey_password` | requirepass | 文件挂载，由 entrypoint 包装脚本写成容器内 600 conf 后运行 |
+
+值的存放：
+- WSL 内 `/root/finrag-secrets.env`（600，安装脚本首次随机生成 `openssl rand -hex`）；
+- 仓库 host 副本 `data/t1/finrag-secrets.env`（`.gitignore` 的 `data/` 已整目录忽略，
+  `git check-ignore -v data/t1/finrag-secrets.env` 已验证）。
+
+**安全设计**：valkey 不用 `valkey-server --requirepass "$(cat ...)"`（密码会出现在
+进程参数里，容器内 `ps` 可见），而是包装脚本把密码写进 `/tmp/finrag-valkey.conf`
+（umask 077 + chown valkey，600）再 `setpriv` 降权运行；healthcheck 用
+`REDISCLI_AUTH` 环境变量传密码。实测（valkey 8.1.1）：`valkey-cli` 只认
+`REDISCLI_AUTH`，不认 `VALKEYCLI_AUTH`。
+
+## 安装（幂等，可重复执行）
+
+```bash
+# 在 WSL 内以 root 执行：
+bash /mnt/d/workspace/AI-RAGFinance/.wt/integration/deploy/podman/install-quadlets.sh
+```
+
+脚本步骤：读取/生成 `/root/finrag-secrets.env` → 留 repo 副本 → 缺失才创建 podman
+secret（已存在则跳过，不会轮换）→ 复制 4 个 `.container` 到
+`/etc/containers/systemd/`、包装脚本到 `/etc/finrag/` → `daemon-reload` → start。
+
+## 升级
+
+1. 改仓库里对应 `.container`（如换镜像 tag、调参数）；
+2. 重跑 `install-quadlets.sh`；
+3. `systemctl restart finrag-<name>.service`（Quadlet 单元只 start 不会热更新已运行容器）。
+
+升级镜像 tag 前建议先 `podman pull` 预取（避免 systemd 90s 启动超时；单元里已配
+`TimeoutStartSec=300` 兜底）。
+
+## 回滚
+
+```bash
+# 单个服务：
+systemctl stop finrag-<name>.service
+rm /etc/containers/systemd/finrag-<name>.container
+systemctl daemon-reload   # 生成器随即撤销该单元
+# 整栈：
+rm /etc/containers/systemd/finrag-*.container && systemctl daemon-reload
+```
+
+命名卷与 podman secret 不受影响；确需清数据才 `podman volume rm finrag-<name>-data`。
+
+## 镜像拉取路径（T1-3 实测结论）
+
+按顺序尝试，2026-11-18 本机实测走到第 1 步即成功：
+
+1. **直连 docker.io**：`podman pull docker.io/library/postgres:17.2` 等四个镜像全部
+   直拉成功（registry-1.docker.io CDN 可达）。README 即按直连为默认路径。
+2. **WSL 经宿主网关走 Clash**：`ip route show default | awk '{print $3}'` 取宿主 IP，
+   `HTTPS_PROXY=http://<gw>:7890 podman pull ...`。要求 Clash 开启“允许局域网”；
+   本次实测 Clash 7890 不可达（未开局域网），此路径当前不可用。
+3. **镜像源**：安装 `registries.conf.example` 到
+   `/etc/containers/registries.conf.d/999-finrag-mirrors.conf`（daocloud/nju/腾讯
+   三镜像按序回退，详见该文件头注释）。本次未启用，仅留作 fallback。
+4. **兜底 tar 导入**：Windows 侧代理下载镜像 tar 后 `podman load`（finrag-minio
+   先例）。
+
+## 健康检查设计（实测依据）
+
+| 容器 | HealthCmd | 说明 |
+|---|---|---|
+| finrag-pg | `pg_isready -U finrag -d finrag` | 官方镜像自带 |
+| finrag-qdrant | bash `/dev/tcp` 发 HTTP 探 `/readyz` | 镜像内**无 curl/wget/busybox**，仅 bash（已 `podman exec` 实证） |
+| finrag-meili | `curl -sf http://localhost:7700/health` | 镜像自带 curl |
+| finrag-valkey | `REDISCLI_AUTH=$(cat /run/secrets/valkey_password) valkey-cli ping` | 密码走环境变量，不进进程参数 |
+
+## 排障
+
+```bash
+podman ps --filter name=finrag-                      # 四容器应 Up (healthy)
+systemctl status finrag-pg.service --no-pager
+journalctl -u finrag-valkey.service -n 50 --no-pager
+podman logs finrag-meili
+podman inspect -f '{{.State.Health.Status}}' finrag-qdrant
+MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 bash -lc '<命令>'   # 从 Windows 调
+```
+
+已踩的坑（podman 4.6.2 / Quadlet 特有，已在文件内注释）：
+- Quadlet 无 `Entrypoint=` 键（5.x 才有）→ 包装脚本用 `Exec=` 传入，镜像自带
+  docker-entrypoint.sh 会原样 exec 它；
+- Quadlet `Mount=` 带**裸** `readonly`/`ro` 段会 panic（`index out of range`）→
+  改用 `Volume=` 短语法 `:ro`；
+- postgres 数据目录**不要**用 `/mnt/d` bind mount（drvfs 权限会初始化失败），
+  命名卷即落 D 盘 vhdx；
+- WSL 空闲约 60s 无客户端会自动关停发行版（对生产演示是风险，见下）。
+
+## 实测证据（2026-11-18）
+
+- 四容器 `podman ps` 全部 Up (healthy)；四单元 active、is-enabled=generated；
+- PG `pg_isready` OK，TCP+secret 密码 `select 1` OK；Qdrant `/readyz` 200；
+  Meili `/health` 200、带 key `/indexes` 200、不带 401；Valkey 密码 PONG、无密码拒绝；
+- Windows 侧：`curl 127.0.0.1:6333/readyz`、`7700/health` 均 200；
+  `Test-NetConnection 127.0.0.1 -Port 5432/6379` TcpTestSucceeded=True；
+- 韧性：`systemctl restart finrag-pg` 后恢复 healthy 且数据可查；valkey
+  stop/start 恢复；**WSL 冷启动后四服务随 systemd 自动拉起并 healthy**（意外实测）；
+- 内存（稳态 cgroup 口径）：valkey 2.8M + pg 4.5M + qdrant 54M + meili 6.3M
+  ≈ **68MB**（目标 ≤1.0GB，maxkb/minio 不计）；
+- 落盘：镜像/卷均在 WSL ext4（`D:\wsl\ubuntu22.04\ext4.vhdx`，51GB），无 C 盘写入。
+
+## 运维注意
+
+- WSL2 发行版在最后一个 wsl.exe 客户端退出后约 60s 会关停 VM（实测：强杀 wsl.exe
+  客户端 → VM 空闲关闭 → 四服务虽能随下次冷启动自愈，但 finrag-minio / maxkb
+  不会自动恢复，需人工 `podman start`）。线上演示期间请保持有常驻 wsl 会话
+  （如 Windows 侧计划任务/WMI 常驻进程），避免空闲关停；断电演练由后续 Agent 统一负责。

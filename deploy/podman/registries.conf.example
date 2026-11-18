@@ -1,0 +1,28 @@
+# FinRAG-Saturn T1 - docker.io pull-through mirrors fallback.
+#
+# NOT enabled by default: on 2026-11-18 direct docker.io pulls of all four
+# T1 images succeeded from this host, so no mirror is needed for the happy
+# path. Only install this file if direct pulls start failing (see
+# deploy/podman/README.md "镜像拉取路径").
+#
+# Install (WSL, root):
+#   install -m 644 registries.conf.example \
+#     /etc/containers/registries.conf.d/999-finrag-mirrors.conf
+# New `podman pull` invocations pick it up immediately (no daemon restart).
+# Remove the file and pull again to go back to direct pulls.
+#
+# Semantics (containers-registries.conf.d(5)): podman tries each
+# [[registry.mirror]] location in order; if all mirrors fail it falls back
+# to the prefix location itself (docker.io direct).
+
+[[registry]]
+prefix = "docker.io"
+
+[[registry.mirror]]
+location = "docker.m.daocloud.io"
+
+[[registry.mirror]]
+location = "docker.nju.edu.cn"
+
+[[registry.mirror]]
+location = "mirror.ccs.tencentyun.com"
