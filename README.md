@@ -26,8 +26,13 @@
 
 ```bash
 python -m venv .venv
+# pip 缓存默认落 C 盘（%LocalAppData%\pip\cache）；先重定向到数据盘再安装
+export PIP_CACHE_DIR=/d/workspace/AI-RAGFinance/finrag-saturn/data/pip-cache   # PowerShell: $env:PIP_CACHE_DIR="D:\...\data\pip-cache"
 .venv/Scripts/python.exe -m pip install -e ".[api,ui,dev]"   # Windows Git Bash
 ```
+
+T1 中间件（PostgreSQL/Qdrant/Meilisearch/Valkey）连接模板见
+`deploy/podman/env.example`，部署与 secrets 说明见 `deploy/podman/README.md`。
 
 ## 启动
 

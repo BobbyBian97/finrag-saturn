@@ -1,8 +1,10 @@
 # FinRAG-Saturn T1-6 controlled power drill: wsl --shutdown -> keepalive
-# re-boot -> poll until the four Quadlet services are healthy again, bring
-# minio/maxkb back (they have restart=always but no systemd unit and do NOT
-# survive a WSL cold boot on their own) -> healthcheck.ps1 + port checks ->
-# timeline report at data\t1\power-drill-<ts>.md.
+# re-boot -> poll until the four Quadlet services are healthy again. minio/
+# maxkb have restart=always but no Quadlet unit; podman-restart.service is
+# expected to bring them back on the cold boot (verified 2026-11-18), and
+# this script still issues a `podman start` fallback if they do not appear.
+# Then healthcheck.ps1 + port checks -> timeline report at
+# data\t1\power-drill-<ts>.md.
 #
 # Windows-side services (Streamlit 8501/8502, API 8010, Caddy, tunnel) are
 # NOT affected; MinIO uploads are unavailable for the ~1-2 min window while
@@ -58,10 +60,18 @@ $tDown = Get-Date
 Stamp "WSL VM fully stopped; outage window starts here"
 Start-Sleep -Seconds 2
 # keepalive client (same as deploy\start-local.ps1): holds the distro open.
-Start-Process -FilePath "wsl.exe" `
-    -ArgumentList @("-d", $DISTRO, "-u", "root", "--", "sleep", "infinity") `
-    -WindowStyle Hidden
-Stamp "keepalive client started (WSL cold boot begins)"
+# A holder that survived the shutdown (stale wsl.exe) would otherwise leave
+# two keepalives after the drill, so reuse it instead of spawning a second.
+$wslHolder = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*sleep infinity*" }
+if (-not $wslHolder) {
+    Start-Process -FilePath "wsl.exe" `
+        -ArgumentList @("-d", $DISTRO, "-u", "root", "--", "sleep", "infinity") `
+        -WindowStyle Hidden
+    Stamp "keepalive client started (WSL cold boot begins)"
+} else {
+    Stamp "keepalive client already present; not spawning a second one"
+}
 
 # ---- 2) poll until everything is back ----------------------------------------
 $vmAt = $null; $unitsAt = $null; $healthyAt = $null; $minioAt = $null; $maxkbAt = $null
@@ -161,7 +171,7 @@ $tl,
 "",
 "- Windows-side services (Streamlit/Caddy/tunnel) never went down; only the",
 "  WSL middleware + MinIO upload path had a ~$([math]::Round($recoverySec/60,1)) min window.",
-"- minio auto-start: $(if ($startedMinio) { 'NO - manual podman start required (as documented)' } else { 'yes (came up on its own)' }); maxkb auto-start: $(if ($startedMaxkb) { 'NO - manual podman start required' } else { 'yes' }).",
+"- minio auto-start: $(if ($startedMinio) { 'NO - podman-restart.service did not bring it back; script fallback issued podman start' } else { 'yes (podman-restart.service honored restart=always)' }); maxkb auto-start: $(if ($startedMaxkb) { 'NO - script fallback issued podman start' } else { 'yes (podman-restart.service)' }).",
 "",
 "$(if ($drillOk) { '**Overall: PASS - stack self-recovered within goal**' } else { '**Overall: FAIL - see timeline**' })"
 ) | Set-Content -Path $report -Encoding utf8

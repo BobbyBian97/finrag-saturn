@@ -53,9 +53,15 @@ for var in PG_PASSWORD MEILI_MASTER_KEY VALKEY_PASSWORD; do
 done
 
 # --- 2. host-side copy inside repo (D-drive worktree; git-ignored) ----------
+# NOTE: this directory sits on drvfs (/mnt/d). drvfs does not carry Unix
+# modes unless the mount enables metadata, so the 600 below is cosmetic and
+# `stat` will still report 644. Real protection for this copy is the NTFS
+# ACL of the repo data dir; the authoritative secret store is the 600
+# /root/finrag-secrets.env on ext4 (step 1). Do not treat the repo copy as
+# a second secret vault.
 mkdir -p "$REPO_HOST_COPY_DIR"
 install -m 600 "$SECRETS_ENV" "$REPO_HOST_COPY_DIR/finrag-secrets.env"
-echo "[secrets] host copy -> $REPO_HOST_COPY_DIR/finrag-secrets.env"
+echo "[secrets] host copy -> $REPO_HOST_COPY_DIR/finrag-secrets.env (drvfs: unix mode cosmetic; NTFS ACL applies)"
 
 # --- 3. podman secrets (create only if absent) ------------------------------
 ensure_secret() {

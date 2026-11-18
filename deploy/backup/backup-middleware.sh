@@ -18,8 +18,8 @@
 # with 0 collections and Meili with 0 indexes emit an "empty" marker file
 # instead of a payload (business data only appears after T2); Valkey always
 # has its dump.rdb. Secret values are never printed and never passed on a
-# command line (Meili via env var, Valkey via the in-container secret file,
-# mirroring the Quadlet HealthCmd pattern).
+# command line (Meili auth header goes through curl -K - on stdin, Valkey
+# via the in-container secret file, mirroring the Quadlet HealthCmd pattern).
 
 set -euo pipefail
 
@@ -56,11 +56,14 @@ else
 fi
 
 # --- Qdrant: snapshot per collection, or an empty marker ------------------
+# GET /collections returns objects ({"name": ...}); only the plain name may
+# go into a URL. Printing the dict (the pre-fix bug) produced broken
+# ".../collections/{'name': 'x'}/snapshots" URLs once real collections exist.
 step "Qdrant: enumerate collections"
 COLLECTIONS="$(curl -sf "$QDRANT_URL/collections" \
   | python3 -c 'import sys,json
 for c in json.load(sys.stdin)["result"]["collections"]:
-    print(c)' || die 'GET /collections failed')"
+    print(c["name"])' || die 'GET /collections failed')"
 if [ -z "$COLLECTIONS" ]; then
   note="$STAGING/qdrant-empty-$TS.txt"
   cat > "$note" <<EOF
@@ -87,10 +90,15 @@ else
   done <<< "$COLLECTIONS"
 fi
 
-# --- Meilisearch: dump task, poll, download; or an empty marker -----------
+# --- Meilisearch: dump task, poll, copy from volume; or an empty marker ---
+# The master key never appears in curl's argv (visible via ps): the header
+# is fed on stdin as a curl config (-K -), one process per call.
+meili_curl() {
+  printf 'header = "Authorization: Bearer %s"\n' "$MEILI_MASTER_KEY" \
+    | curl -sf -K - "$@"
+}
 step "Meili: count indexes"
-MEILI_AUTH=("Authorization: Bearer $MEILI_MASTER_KEY")
-N_INDEXES="$(curl -sf -H "${MEILI_AUTH[0]}" "$MEILI_URL/indexes?limit=1" \
+N_INDEXES="$(meili_curl "$MEILI_URL/indexes?limit=1" \
   | python3 -c 'import sys,json; print(json.load(sys.stdin)["total"])' \
   || die 'GET /indexes failed (auth?)')"
 if [ "$N_INDEXES" = "0" ]; then
@@ -107,27 +115,33 @@ EOF
   step "Meili: 0 indexes -> $(basename "$note")"
 else
   step "Meili: POST /dumps ($N_INDEXES index(es))"
-  task_uid="$(curl -sf -X POST -H "${MEILI_AUTH[0]}" "$MEILI_URL/dumps" \
+  task_uid="$(meili_curl -X POST "$MEILI_URL/dumps" \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["taskUid"])' \
     || die 'POST /dumps failed')"
   dump_uid=""
   for _ in $(seq 1 60); do   # poll up to ~120s
-    task_json="$(curl -sf -H "${MEILI_AUTH[0]}" "$MEILI_URL/tasks/$task_uid")"
+    task_json="$(meili_curl "$MEILI_URL/tasks/$task_uid")"
     status="$(printf '%s' "$task_json" \
       | python3 -c 'import sys,json; print(json.load(sys.stdin)["status"])')"
     case "$status" in
       succeeded)
+        # Meili task shape: dumpCreation tasks carry details.dumpUid
+        # ("content" does not exist; the old key only ever failed silently
+        # because pre-T2 the instance had 0 indexes and this path was dead).
         dump_uid="$(printf '%s' "$task_json" \
-          | python3 -c 'import sys,json; print(json.load(sys.stdin)["content"]["dumpUid"])')"
+          | python3 -c 'import sys,json; print(json.load(sys.stdin)["details"]["dumpUid"])')"
         break ;;
       failed) die "Meili dump task $task_uid failed" ;;
       *) sleep 2 ;;
     esac
   done
   [ -n "$dump_uid" ] || die "Meili dump task $task_uid did not finish in time"
-  step "Meili: download dump $dump_uid"
-  curl -sf -H "${MEILI_AUTH[0]}" "$MEILI_URL/dumps/$dump_uid" \
-    -o "$STAGING/meili-dump-$TS.dump" || die "dump download failed"
+  # meilisearch v1.15 no longer serves GET /dumps/<uid> (empirically 404 even
+  # while /meili_data/dumps/<uid>.dump exists) - copy the finished dump out
+  # of the container volume instead, same pattern as the Valkey dump.rdb.
+  step "Meili: copy dump $dump_uid out of the container"
+  podman cp "finrag-meili:/meili_data/dumps/$dump_uid.dump" \
+    "$STAGING/meili-dump-$TS.dump" || die "dump copy failed"
   PRODUCED+=("$STAGING/meili-dump-$TS.dump")
 fi
 
