@@ -191,6 +191,9 @@ def test_ingest_ask_sessions_audit_flow(api) -> None:
 def test_unknown_user_has_no_access(api) -> None:
     client, _, tmp_path, tokens = api
     document_id = _ingest(client, tmp_path, tokens)
+    # T0-4 起 login 下发 finrag_session Cookie 且 deps 会兜底解析；
+    # 本用例验证「未认证」访问，先清空测试客户端 Cookie 罐以免继承登录会话。
+    client.cookies.jar.clear()
     hacker = {"X-FinRAG-User": "hacker"}
 
     # 管理端端点不再信任请求头，未携带 Bearer 一律 401。

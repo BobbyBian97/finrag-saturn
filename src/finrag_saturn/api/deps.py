@@ -1,11 +1,24 @@
 """API 依赖注入：容器、配置、Bearer 会话与当前用户。
 
-认证边界：
+认证边界（T0-3 prod/dev 身份矩阵）：
 - 管理端业务端点（文档、索引、审计、评测、用户管理）一律使用
   ``get_management_user``/``get_full_auth_context``，只接受有效完整会话的
-  ``Authorization: Bearer``；可伪造的 ``X-FinRAG-User`` 在这些端点上不再被信任。
-- 问答端（QA/会话）在 TQ-6 统一身份前保留旧请求头回退，由
-  ``get_current_user`` 提供；一旦携带 Authorization，则绝不回退。
+  ``Authorization: Bearer``；可伪造的 ``X-FinRAG-User`` 在这些端点上不再被信任
+  （prod/dev 均如此）。
+- 问答端（QA/会话）由 ``get_current_user`` 按环境解析身份：
+  * dev：保留现状——无 Bearer 时按 ``X-FinRAG-User`` 回退（缺省 anonymous），
+    保证既有 e2e 与本地联调不回归；一旦携带 Authorization，则绝不回退。
+  * prod（fail-closed）：
+    - 有 Bearer → 正常鉴权（无效 401 / password_change 会话 403）；
+    - 无 Bearer 但携带 X-FinRAG-User → **403**（身份头仅开发环境可用）；
+    - 两者皆无 → 合成匿名用户 User(id="anonymous", role="anonymous")，
+      其公开级授权由 bootstrap 预置的 role grant 提供。
+  * 匿名限制（仅 prod 匿名身份触发，dev 回退用户不受影响）：
+    - 会话类端点（/api/v1/qa/sessions*）必须登录，匿名 → 401；
+    - 匿名携带 session_id 调 /qa/ask 或 /qa/stream → 401；
+    - 匿名仅可用无 session 的单轮问答。
+- 令牌来源：Authorization: Bearer 优先；无 Authorization 头时回退读
+  ``finrag_session`` 登录 Cookie（HttpOnly，由 POST /api/v1/auth/login 下发）。
 """
 from __future__ import annotations
 
@@ -22,6 +35,12 @@ from finrag_saturn.types import AuthSession, User
 
 _container: Container | None = None
 _container_lock = threading.Lock()
+
+# 登录会话 Cookie 名（T0-4）：auth 路由下发/清除与 deps 兜底解析共用此常量。
+SESSION_COOKIE_NAME = "finrag_session"
+
+# prod 无凭证请求的合成匿名身份；bootstrap 预置 role=anonymous 的公开级 grant。
+ANONYMOUS_ROLE = "anonymous"
 
 
 def get_container() -> Container:
@@ -68,16 +87,22 @@ class AuthContext:
 
 
 def get_bearer_token(
+    request: Request,
     authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> str | None:
-    """解析 Bearer 令牌；无 Authorization 返回 None，格式错误直接 401。"""
-    if authorization is None:
-        return None
-    scheme, _, token = authorization.partition(" ")
-    token = token.strip()
-    if scheme.lower() != "bearer" or not token:
-        raise HTTPException(status_code=401, detail="认证令牌格式错误")
-    return token
+    """解析会话令牌：Authorization: Bearer 优先，无 Authorization 时回退登录 Cookie。
+
+    Authorization 存在但格式错误（非 Bearer/空令牌）仍直接 401（fail-closed，
+    不落入 Cookie 兜底）；Cookie 仅在完全没有 Authorization 头时使用。
+    """
+    if authorization is not None:
+        scheme, _, token = authorization.partition(" ")
+        token = token.strip()
+        if scheme.lower() != "bearer" or not token:
+            raise HTTPException(status_code=401, detail="认证令牌格式错误")
+        return token
+    cookie_token = request.cookies.get(SESSION_COOKIE_NAME, "")
+    return cookie_token.strip() or None
 
 
 def get_auth_context(
@@ -108,14 +133,45 @@ def get_management_user(context: AuthContext = Depends(get_full_auth_context)) -
     return context.user
 
 
-def get_current_user(
+def _anonymous_user() -> User:
+    return User(id=ANONYMOUS_ROLE, username=ANONYMOUS_ROLE, role=ANONYMOUS_ROLE)
+
+
+async def _request_session_id(request: Request) -> str | None:
+    """读取 JSON 请求体中的 session_id（仅用于匿名会话判定）。
+
+    Starlette 会缓存已读取的请求体，路由层随后的模型解析不受影响；
+    非字典体/解析失败一律视为无 session_id，交由后续校验兜底。
+    """
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001 - 空体/非 JSON/非法 JSON 不属于身份判定失败
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("session_id")
+    return value if isinstance(value, str) and value else None
+
+
+def _require_login_for_anonymous(path: str) -> bool:
+    """该问答端路径是否属于会话类操作（匿名一律 401）。"""
+    if path.startswith("/api/v1/qa/sessions"):
+        return True
+    # /qa/ask、/qa/stream 的会话化形态（携带 session_id）在调用处另行判定。
+    return path in ("/api/v1/qa/ask", "/api/v1/qa/stream")
+
+
+async def get_current_user(
+    request: Request,
     container: Container = Depends(get_container),
     token: str | None = Depends(get_bearer_token),
-    x_finrag_user: str = Header(default="anonymous", alias="X-FinRAG-User"),
+    x_finrag_user: str | None = Header(default=None, alias="X-FinRAG-User"),
 ) -> User:
-    """问答端当前用户：Bearer 优先且不回退；无 Authorization 时兼容旧头。
+    """问答端当前用户：按环境套用 T0-3 身份矩阵（见模块 docstring）。
 
     仅供 QA/会话路由使用；管理端端点必须改用 ``get_management_user``。
+    Bearer（或登录 Cookie）优先且绝不回退请求头；无凭证身份按环境分流：
+    dev 回退 X-FinRAG-User（缺省 anonymous），prod fail-closed。
     """
     if token is not None:
         try:
@@ -126,9 +182,33 @@ def get_current_user(
             raise HTTPException(status_code=403, detail="当前会话仅允许修改密码")
         return user
 
-    user = container.store.get_user_by_username(x_finrag_user)
+    if container.settings.env == "prod":
+        if x_finrag_user is not None:
+            # 身份头仅开发环境可用；prod 携带即拒绝（fail-closed）。
+            raise HTTPException(
+                status_code=403, detail="身份请求头仅开发环境可用，请登录后访问"
+            )
+        path = request.url.path
+        if path.startswith("/api/v1/qa/sessions"):
+            # 会话类端点必须登录：匿名访问一律 401。
+            raise HTTPException(
+                status_code=401, detail="会话操作需要登录，请先登录后再试"
+            )
+        if _require_login_for_anonymous(path) and (
+            await _request_session_id(request) is not None
+        ):
+            # 匿名携带 session_id 调 /qa/ask、/qa/stream → 401；
+            # 无 session_id 时放行为匿名单轮问答。
+            raise HTTPException(
+                status_code=401, detail="会话问答需要登录，请先登录后再试"
+            )
+        return _anonymous_user()
+
+    # dev 回退：无凭证时按 X-FinRAG-User 认定（未携带则视为 anonymous）。
+    username = x_finrag_user if x_finrag_user is not None else "anonymous"
+    user = container.store.get_user_by_username(username)
     if user is None:
-        user = User(id=x_finrag_user, username=x_finrag_user)
+        user = User(id=username, username=username)
     if user.disabled:
         raise HTTPException(status_code=401, detail="用户已被禁用")
     return user
