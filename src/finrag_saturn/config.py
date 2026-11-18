@@ -54,6 +54,9 @@ _FLOAT_FIELDS = frozenset(
         "chunk_token_safety",
         "chunk_chars_per_token",
         "stream_read_timeout",
+        "qdrant_timeout",
+        "qdrant_admin_timeout",
+        "meili_timeout",
     }
 )
 _BOOL_FIELDS = frozenset({
@@ -71,6 +74,7 @@ _BOOL_FIELDS = frozenset({
 })
 _STORAGE_BACKENDS = frozenset({"local", "minio"})
 _STORE_BACKENDS = frozenset({"sqlite", "postgres"})
+_INDEX_BACKENDS = frozenset({"local", "distributed"})
 _ENV_ALIASES = {
     "prod": "prod",
     "production": "prod",
@@ -222,6 +226,22 @@ class Settings:
     pg_pool_min: int = 2
     pg_pool_max: int = 10
 
+    # T2b 索引后端（默认 local 不变；distributed = Qdrant/Meili 分布式检索）
+    # distributed 仅支持 postgres 事实源且要求 embedding（向量由 Qdrant 承担）；
+    # 引擎不可达 fail-closed，绝不静默回退 local。
+    index_backend: str = "local"
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_collection: str = "finrag_chunks"
+    # 检索/点级操作热路径超时（秒）。
+    qdrant_timeout: float = 10.0
+    # 集合生命周期/payload 索引超时（秒）：Podman/WSL 演练环境实测集合创建
+    # ~9-13s、单个 payload 索引 ~9-21s（fsync 主导），缺省须容忍。
+    qdrant_admin_timeout: float = 60.0
+    meili_url: str = "http://127.0.0.1:7700"
+    meili_master_key: str = field(default="", repr=False)  # 绝不回显
+    meili_index: str = "finrag_chunks"
+    meili_timeout: float = 30.0
+
     def __post_init__(self) -> None:
         normalized_env = _normalize_env(self.env)
         if normalized_env != self.env:
@@ -299,6 +319,51 @@ class Settings:
                 "FINRAG_STORE_BACKEND=postgres 需要 FINRAG_PG_DSN"
                 "（postgresql://user:pass@host:5432/db）"
             )
+        if self.index_backend not in _INDEX_BACKENDS:
+            raise ValueError(
+                f"FINRAG_INDEX_BACKEND 仅支持 local|distributed，当前：{self.index_backend}"
+            )
+        if self.index_backend == "distributed":
+            if self.store_backend != "postgres":
+                # 分布式索引的 chunks 唯一事实源是 PG（doc_version 快照 +
+                # replace_document_chunks 为 PgStore 扩展面），SQLite 无此语义。
+                raise ValueError(
+                    "FINRAG_INDEX_BACKEND=distributed 仅支持 "
+                    "FINRAG_STORE_BACKEND=postgres（PG 唯一事实源）"
+                )
+            if not self.embedding_enable:
+                raise ValueError(
+                    "FINRAG_INDEX_BACKEND=distributed 需要 FINRAG_EMBEDDING_ENABLE=true"
+                    "（向量一路由 Qdrant 承担，不提供无向量降级路径）"
+                )
+            if not self.qdrant_collection or not self.meili_index:
+                raise ValueError(
+                    "FINRAG_QDRANT_COLLECTION / FINRAG_MEILI_INDEX 不得为空"
+                )
+            for name, value in (
+                ("FINRAG_QDRANT_URL", self.qdrant_url),
+                ("FINRAG_MEILI_URL", self.meili_url),
+            ):
+                endpoint = urlparse(value)
+                if (
+                    endpoint.scheme not in {"http", "https"}
+                    or not endpoint.netloc
+                ):
+                    raise ValueError(f"{name} 必须是 http(s):// 开头的完整地址，当前：{value}")
+                if (
+                    "@" in endpoint.netloc
+                    or endpoint.username is not None
+                    or endpoint.password is not None
+                ):
+                    # 端点内联凭据会进入错误回显；Meili key 走专用字段。
+                    raise ValueError(f"{name} 不得包含用户名或密码")
+            if min(
+                self.qdrant_timeout, self.qdrant_admin_timeout, self.meili_timeout
+            ) <= 0:
+                raise ValueError(
+                    "FINRAG_QDRANT_TIMEOUT / FINRAG_QDRANT_ADMIN_TIMEOUT / "
+                    "FINRAG_MEILI_TIMEOUT 必须为正数（秒）"
+                )
         if self.max_upload_bytes <= 0:
             raise ValueError("FINRAG_MAX_UPLOAD_BYTES 必须为正整数")
         if ".." in self.storage_prefix:
