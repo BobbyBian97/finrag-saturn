@@ -9,3 +9,6 @@ dist/
 data/
 *.db
 .env
+
+# local test run logs
+pytest-*.log
