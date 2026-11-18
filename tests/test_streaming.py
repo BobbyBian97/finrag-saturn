@@ -70,7 +70,14 @@ class StringFakeChat:
         return self.reply
 
 
-def _hit(chunk_id: str, text: str, doc_id: str = "d1") -> RetrievalHit:
+def _hit(
+    chunk_id: str,
+    text: str,
+    doc_id: str = "d1",
+    *,
+    raw_score: float | None = None,
+    raw_route: str = "",
+) -> RetrievalHit:
     return RetrievalHit(
         chunk=Chunk(
             id=chunk_id,
@@ -82,6 +89,8 @@ def _hit(chunk_id: str, text: str, doc_id: str = "d1") -> RetrievalHit:
             anchor={"title": f"标题-{doc_id}"},
         ),
         score=1.0,
+        raw_score=raw_score,
+        raw_route=raw_route,
     )
 
 
@@ -238,7 +247,9 @@ def test_generate_stream_threshold_refusal_before_first_piece() -> None:
         chat=chat, refusal=RefusalPolicy(min_score=2.0)
     )
     events, terminal = _run(
-        generator.generate_stream("q", [_hit("a", "资料", "d1")])
+        generator.generate_stream(
+            "q", [_hit("a", "资料", "d1", raw_score=0.1, raw_route="vector")]
+        )
     )
     assert terminal.kind == EVT_REFUSAL
     answer = terminal.answer
