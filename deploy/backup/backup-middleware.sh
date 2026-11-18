@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# FinRAG-Saturn T1-4 middleware backup: PG / Qdrant / Meili / Valkey.
+# Runs INSIDE WSL Ubuntu-22.04 (default user root). Stages plaintext
+# artifacts + a manifest into the repo data dir on D: (never C:).
+# Encryption, plaintext wipe and the off-machine approval log are done
+# afterwards on the Windows side by deploy/backup/encrypt-backups.ps1.
+#
+# Usage (from Windows):
+#   MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 \
+#     bash /mnt/d/workspace/AI-RAGFinance/.wt/integration/deploy/backup/backup-middleware.sh
+# Overridable env vars:
+#   FINRAG_BACKUP_STAGING  staging dir   (default /mnt/d/workspace/AI-RAGFinance/finrag-saturn/data/backups/t1/staging)
+#   FINRAG_SECRETS_FILE    secrets env   (default /root/finrag-secrets.env)
+#   FINRAG_QDRANT_URL      (default http://127.0.0.1:6333)
+#   FINRAG_MEILI_URL       (default http://127.0.0.1:7700)
+#
+# Empty-state policy: PG dumps even when empty (valid restore base); Qdrant
+# with 0 collections and Meili with 0 indexes emit an "empty" marker file
+# instead of a payload (business data only appears after T2); Valkey always
+# has its dump.rdb. Secret values are never printed and never passed on a
+# command line (Meili via env var, Valkey via the in-container secret file,
+# mirroring the Quadlet HealthCmd pattern).
+
+set -euo pipefail
+
+SECRETS_FILE="${FINRAG_SECRETS_FILE:-/root/finrag-secrets.env}"
+STAGING="${FINRAG_BACKUP_STAGING:-/mnt/d/workspace/AI-RAGFinance/finrag-saturn/data/backups/t1/staging}"
+QDRANT_URL="${FINRAG_QDRANT_URL:-http://127.0.0.1:6333}"
+MEILI_URL="${FINRAG_MEILI_URL:-http://127.0.0.1:7700}"
+TS="$(date +%Y%m%d-%H%M%S)"
+PRODUCED=()
+
+step()  { printf '[backup %s] %s\n' "$TS" "$*"; }
+die()   { printf '[backup %s] FATAL: %s\n' "$TS" "$*" >&2; exit 1; }
+
+# --- load secrets (values stay in the process env, never echoed) ----------
+[ -r "$SECRETS_FILE" ] || die "secrets file not readable: $SECRETS_FILE"
+set -a
+# shellcheck disable=SC1090
+. "$SECRETS_FILE"
+set +a
+[ -n "${MEILI_MASTER_KEY:-}" ] || die "MEILI_MASTER_KEY missing from $SECRETS_FILE"
+
+mkdir -p "$STAGING"
+step "staging dir: $STAGING"
+
+# --- PostgreSQL: custom-format dump of the finrag database ----------------
+# Local unix-socket auth inside the container is trust, no password needed.
+step "PG: pg_dump -U finrag -d finrag -Fc"
+if podman exec finrag-pg pg_dump -U finrag -d finrag -Fc > "$STAGING/pg-$TS.dump" \
+     2> "$STAGING/pg-$TS.stderr.log"; then
+  PRODUCED+=("$STAGING/pg-$TS.dump")
+  rm -f "$STAGING/pg-$TS.stderr.log"
+else
+  die "pg_dump failed, see $STAGING/pg-$TS.stderr.log"
+fi
+
+# --- Qdrant: snapshot per collection, or an empty marker ------------------
+step "Qdrant: enumerate collections"
+COLLECTIONS="$(curl -sf "$QDRANT_URL/collections" \
+  | python3 -c 'import sys,json
+for c in json.load(sys.stdin)["result"]["collections"]:
+    print(c)' || die 'GET /collections failed')"
+if [ -z "$COLLECTIONS" ]; then
+  note="$STAGING/qdrant-empty-$TS.txt"
+  cat > "$note" <<EOF
+FinRAG-Saturn Qdrant backup - EMPTY STATE
+run: $TS
+The Qdrant instance reported 0 collections at backup time (business
+collections are created in T2). To restore: deploy the stack, then let the
+application (or T2 restore drill) re-create collections/indexes from source
+data; there is no vector payload to restore in this run.
+EOF
+  PRODUCED+=("$note")
+  step "Qdrant: 0 collections -> $(basename "$note")"
+else
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    step "Qdrant: snapshot collection '$c'"
+    snap_name="$(curl -sf -X POST "$QDRANT_URL/collections/$c/snapshots" \
+      | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"]["name"])' \
+      || die "snapshot create failed for $c")"
+    curl -sf "$QDRANT_URL/collections/$c/snapshots/$snap_name" \
+      -o "$STAGING/qdrant-${c}-${TS}.snapshot" \
+      || die "snapshot download failed for $c ($snap_name)"
+    PRODUCED+=("$STAGING/qdrant-${c}-${TS}.snapshot")
+  done <<< "$COLLECTIONS"
+fi
+
+# --- Meilisearch: dump task, poll, download; or an empty marker -----------
+step "Meili: count indexes"
+MEILI_AUTH=("Authorization: Bearer $MEILI_MASTER_KEY")
+N_INDEXES="$(curl -sf -H "${MEILI_AUTH[0]}" "$MEILI_URL/indexes?limit=1" \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["total"])' \
+  || die 'GET /indexes failed (auth?)')"
+if [ "$N_INDEXES" = "0" ]; then
+  note="$STAGING/meili-empty-$TS.txt"
+  cat > "$note" <<EOF
+FinRAG-Saturn Meilisearch backup - EMPTY STATE
+run: $TS
+The Meilisearch instance reported 0 indexes at backup time (business
+indexes are created in T2). To restore: deploy the stack, then let the
+application (or T2 restore drill) re-create settings/documents from source
+data; there is no index payload to restore in this run.
+EOF
+  PRODUCED+=("$note")
+  step "Meili: 0 indexes -> $(basename "$note")"
+else
+  step "Meili: POST /dumps ($N_INDEXES index(es))"
+  task_uid="$(curl -sf -X POST -H "${MEILI_AUTH[0]}" "$MEILI_URL/dumps" \
+    | python3 -c 'import sys,json; print(json.load(sys.stdin)["taskUid"])' \
+    || die 'POST /dumps failed')"
+  dump_uid=""
+  for _ in $(seq 1 60); do   # poll up to ~120s
+    task_json="$(curl -sf -H "${MEILI_AUTH[0]}" "$MEILI_URL/tasks/$task_uid")"
+    status="$(printf '%s' "$task_json" \
+      | python3 -c 'import sys,json; print(json.load(sys.stdin)["status"])')"
+    case "$status" in
+      succeeded)
+        dump_uid="$(printf '%s' "$task_json" \
+          | python3 -c 'import sys,json; print(json.load(sys.stdin)["content"]["dumpUid"])')"
+        break ;;
+      failed) die "Meili dump task $task_uid failed" ;;
+      *) sleep 2 ;;
+    esac
+  done
+  [ -n "$dump_uid" ] || die "Meili dump task $task_uid did not finish in time"
+  step "Meili: download dump $dump_uid"
+  curl -sf -H "${MEILI_AUTH[0]}" "$MEILI_URL/dumps/$dump_uid" \
+    -o "$STAGING/meili-dump-$TS.dump" || die "dump download failed"
+  PRODUCED+=("$STAGING/meili-dump-$TS.dump")
+fi
+
+# --- Valkey: BGSAVE into the /data volume, then copy dump.rdb out ---------
+# Password stays off every command line: the container reads it from the
+# secret file mounted at /run/secrets/valkey_password (HealthCmd pattern).
+# NOTE: `dir` is a *protected* config in valkey 8 - CONFIG SET dir /data is
+# rejected at runtime ("can't set protected config"). The deployment already
+# runs the server with dir=/data (the finrag-valkey-data volume), so we only
+# VERIFY it here and then BGSAVE into it.
+step "Valkey: verify dir=/data + BGSAVE"
+VK_SH='REDISCLI_AUTH=$(cat /run/secrets/valkey_password) valkey-cli'
+cur_dir="$(podman exec finrag-valkey sh -c "$VK_SH CONFIG GET dir" \
+  | tr -d '\r' | tail -n 1)" || die 'valkey CONFIG GET failed (auth?)'
+[ "$cur_dir" = "/data" ] \
+  || die "valkey dir is '$cur_dir', expected /data (protected, cannot CONFIG SET)"
+podman exec finrag-valkey sh -c "$VK_SH BGSAVE" | grep -q . \
+  || die 'valkey BGSAVE failed'
+for _ in $(seq 1 30); do   # poll up to ~60s for the background save
+  in_prog="$(podman exec finrag-valkey sh -c \
+    "$VK_SH INFO persistence" | tr -d '\r' \
+    | sed -n 's/^rdb_bgsave_in_progress:\([0-9]*\)$/\1/p')"
+  [ "$in_prog" = "0" ] && break
+  sleep 2
+done
+[ "${in_prog:-1}" = "0" ] || die 'valkey BGSAVE did not complete in time'
+podman cp finrag-valkey:/data/dump.rdb "$STAGING/valkey-$TS.rdb" \
+  || die 'podman cp dump.rdb failed'
+PRODUCED+=("$STAGING/valkey-$TS.rdb")
+
+# --- manifest: filename / sha256 / bytes for everything this run ----------
+MANIFEST="$STAGING/manifest-$TS.txt"
+{
+  echo "# FinRAG-Saturn middleware backup manifest"
+  echo "# run: $TS   host: $(uname -n)   staging: $STAGING"
+  echo "# columns: filename<TAB>sha256<TAB>bytes"
+  for f in "${PRODUCED[@]}"; do
+    printf '%s\t%s\t%s\n' \
+      "$(basename "$f")" \
+      "$(sha256sum "$f" | awk '{print $1}')" \
+      "$(stat -c '%s' "$f")"
+  done
+} > "$MANIFEST"
+PRODUCED+=("$MANIFEST")
+
+step "manifest written: $(basename "$MANIFEST")"
+step "done. artifacts this run:"
+for f in "${PRODUCED[@]}"; do
+  printf '    %10s bytes  %s\n' "$(stat -c '%s' "$f")" "$(basename "$f")"
+done

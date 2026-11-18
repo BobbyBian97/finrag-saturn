@@ -93,6 +93,16 @@ API 中间件会在 multipart 解析前按 `Content-Length` 直接 413 拒绝超
   避免数据库记录指向尚未备份的对象。
 - MinIO：依赖服务端版本化/对象锁；桶保持私有，按最小权限授予
   PutObject/GetObject/DeleteObject（前缀 `FINRAG_STORAGE_PREFIX/*`）。
+- 中间件（T1-4）：`deploy/backup/backup-middleware.sh`（WSL 内执行）将
+  PostgreSQL/Qdrant/Meilisearch/Valkey 落到 `data/backups/t1/staging` 并生成
+  manifest；`deploy/backup/encrypt-backups.ps1` 用 age 公钥加密全部产物、删除
+  明文并记账到 `data/t1/backup-log.csv`；恢复演练入口为
+  `deploy/backup/restore-drill.ps1`。加密链路、出机审批、密钥托管与恢复步骤
+  详见 `deploy/backup/README.md`。
+- 演练与冒烟（T1-6）：`deploy/t1-smoke.ps1`（17 项连通性冒烟）、
+  `deploy/t1-resource.ps1`（四容器内存资源门 ≤1.0GB + vhdx 落盘位置）、
+  `deploy/t1-power-drill.ps1 -Confirm`（受控 `wsl --shutdown` 断电自启演练，
+  需人工确认后执行）。
 
 ## 异步文档接入（大文档）
 
