@@ -48,7 +48,7 @@ from finrag_saturn.core.security.passwords import hash_password
 from finrag_saturn.services.auth_service import AuthService
 from finrag_saturn.services.corpus_service import CorpusService
 from finrag_saturn.services.files_service import FilesService
-from finrag_saturn.services.ingest_runner import IngestRunner
+from finrag_saturn.services.ingest_runner import IngestRunner, IngestRunnerProtocol
 from finrag_saturn.services.ingest_service import IngestService
 from finrag_saturn.services.qa_service import QAService
 from finrag_saturn.services.session_service import SessionService
@@ -69,7 +69,8 @@ class Container:
     storage: StorageProvider
     authorizer: RoleBasedAuthorizer
     ingest: IngestService
-    ingest_runner: IngestRunner
+    # T2c：local = IngestRunner（进程内）；arq = ArqIngestRunner（Valkey 队列）。
+    ingest_runner: IngestRunnerProtocol
     files: FilesService
     corpus: CorpusService
     sessions: SessionService
@@ -233,39 +234,23 @@ def _build_index(
     )
 
 
-def build_container(
-    settings: Settings | None = None,
-    *,
-    chat: ChatProvider | None = None,
-    embedder: EmbeddingProvider | None = None,
-    storage: StorageProvider | None = None,
-) -> Container:
-    """构建完整依赖图；chat/embedder/storage 可注入（测试或本地替身）。"""
-    settings = settings or load_app_settings()
-    store = _build_store(settings)
-    storage = storage or _build_storage(settings)
-    temp_dir = settings.upload_temp_dir or str(Path(settings.data_dir) / "tmp")
-
-    if embedder is None and settings.embedding_enable:
-        embedder = OpenAICompatEmbeddingProvider(
-            base_url=settings.embedding_base_url or settings.base_url,
-            api_key=settings.embedding_api_key or settings.api_key,
-            model=settings.embedding_model,
-            batch_size=settings.embedding_batch_size,
-            timeout=settings.timeout,
-            max_retries=settings.max_retries,
-        )
-    chat_provider = chat or OpenAICompatChatProvider(
-        base_url=settings.base_url,
-        api_key=settings.api_key,
-        model=settings.chat_model,
+def _build_embedder(settings: Settings) -> EmbeddingProvider | None:
+    """embedding Provider 构造（仅对象创建，不发请求）；关闭时返回 None。"""
+    if not settings.embedding_enable:
+        return None
+    return OpenAICompatEmbeddingProvider(
+        base_url=settings.embedding_base_url or settings.base_url,
+        api_key=settings.embedding_api_key or settings.api_key,
+        model=settings.embedding_model,
+        batch_size=settings.embedding_batch_size,
         timeout=settings.timeout,
         max_retries=settings.max_retries,
-        stream_read_timeout=settings.stream_read_timeout,
     )
 
-    index = _build_index(settings, store, embedder)
-    chunker = FixedWindowChunker(
+
+def _build_chunker(settings: Settings) -> FixedWindowChunker:
+    """切片器装配：Settings → ChunkPolicy（build_container 与 worker 共用）。"""
+    return FixedWindowChunker(
         ChunkPolicy(
             size=settings.chunk_size,
             overlap=settings.chunk_overlap,
@@ -279,6 +264,61 @@ def build_container(
             keep_table_whole=settings.chunk_keep_table_whole,
         )
     )
+
+
+def build_ingest_stack(settings: Settings) -> tuple[PersistentStore, IngestService]:
+    """T2c worker 窄构建：store + storage + index + ingest（无 API 副作用）。
+
+    与 build_container 共享 _build_store/_build_index/_build_loaders/_build_chunker
+    装配逻辑，但不 seed dev admin / prod 匿名 grant、不 prune 会话与审计、不
+    构建 chat/auth/qa——worker 进程只消费接入作业，绝不触碰 API 专用引导
+    副作用（避免与 API 进程的 seed/prune 竞争）。distributed 索引下按
+    Settings 构建 embedder（向量由 Qdrant 承担）。
+    """
+    store = _build_store(settings)
+    storage = _build_storage(settings)
+    index = _build_index(settings, store, _build_embedder(settings))
+    chunker = _build_chunker(settings)
+    temp_dir = settings.upload_temp_dir or str(Path(settings.data_dir) / "tmp")
+    ingest = IngestService(
+        loaders=_build_loaders(),
+        chunker=chunker,
+        indexer=index,
+        store=store,
+        policy=chunker.policy,
+        audit_logger=store,
+        storage=storage,
+        temp_dir=temp_dir,
+    )
+    return store, ingest
+
+
+def build_container(
+    settings: Settings | None = None,
+    *,
+    chat: ChatProvider | None = None,
+    embedder: EmbeddingProvider | None = None,
+    storage: StorageProvider | None = None,
+) -> Container:
+    """构建完整依赖图；chat/embedder/storage 可注入（测试或本地替身）。"""
+    settings = settings or load_app_settings()
+    store = _build_store(settings)
+    storage = storage or _build_storage(settings)
+    temp_dir = settings.upload_temp_dir or str(Path(settings.data_dir) / "tmp")
+
+    if embedder is None:
+        embedder = _build_embedder(settings)
+    chat_provider = chat or OpenAICompatChatProvider(
+        base_url=settings.base_url,
+        api_key=settings.api_key,
+        model=settings.chat_model,
+        timeout=settings.timeout,
+        max_retries=settings.max_retries,
+        stream_read_timeout=settings.stream_read_timeout,
+    )
+
+    index = _build_index(settings, store, embedder)
+    chunker = _build_chunker(settings)
     if settings.env == "prod":
         # 匿名公开级 grant 必须先于 authorizer 快照落库（list_grants 只读一次）。
         _seed_anonymous_grant(store)
@@ -287,7 +327,8 @@ def build_container(
     rerank_provider = None
     if settings.rerank_enable and settings.rerank_model:
         rerank_provider = OpenAICompatRerankProvider(
-            base_url=settings.base_url,
+            # T2c：rerank 独立端点（默认空 = 复用 base_url，行为不变）。
+            base_url=settings.rerank_base_url or settings.base_url,
             api_key=settings.api_key,
             model=settings.rerank_model,
             timeout=settings.timeout,
@@ -368,6 +409,17 @@ def build_container(
         storage=storage,
         temp_dir=temp_dir,
     )
+    # T2c 队列后端：默认 local（进程内单 worker，行为逐字节不变）；arq =
+    # Valkey 持久队列 + 独立 worker 进程。构造不连接 Valkey；首次
+    # enqueue/recover 投递时 fail-closed（不可达直接报错，不静默回退）。
+    if settings.queue_backend == "arq":
+        from finrag_saturn.services.arq_ingest_runner import ArqIngestRunner
+
+        ingest_runner: IngestRunnerProtocol = ArqIngestRunner(
+            ingest, settings=settings
+        )
+    else:
+        ingest_runner = IngestRunner(ingest)
     container = Container(
         settings=settings,
         store=store,
@@ -375,7 +427,7 @@ def build_container(
         storage=storage,
         authorizer=authorizer,
         ingest=ingest,
-        ingest_runner=IngestRunner(ingest),
+        ingest_runner=ingest_runner,
         files=files,
         corpus=CorpusService(
             store=store, indexer=index, audit_logger=store, files=files

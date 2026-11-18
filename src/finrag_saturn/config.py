@@ -57,6 +57,7 @@ _FLOAT_FIELDS = frozenset(
         "qdrant_timeout",
         "qdrant_admin_timeout",
         "meili_timeout",
+        "ingest_job_timeout",
     }
 )
 _BOOL_FIELDS = frozenset({
@@ -75,6 +76,7 @@ _BOOL_FIELDS = frozenset({
 _STORAGE_BACKENDS = frozenset({"local", "minio"})
 _STORE_BACKENDS = frozenset({"sqlite", "postgres"})
 _INDEX_BACKENDS = frozenset({"local", "distributed"})
+_QUEUE_BACKENDS = frozenset({"local", "arq"})
 _ENV_ALIASES = {
     "prod": "prod",
     "production": "prod",
@@ -242,6 +244,18 @@ class Settings:
     meili_index: str = "finrag_chunks"
     meili_timeout: float = 30.0
 
+    # T2c 队列后端（默认 local 不变；arq = Valkey 持久队列 + 独立 worker 进程）。
+    # arq 仅支持 postgres 事实源（多 API 进程并发接入靠 PG 唯一约束去重）；
+    # Valkey 不可达 fail-closed，绝不静默回退进程内队列。
+    queue_backend: str = "local"
+    valkey_url: str = "redis://127.0.0.1:6379/0"
+    valkey_password: str = field(default="", repr=False)  # 口令绝不回显
+    ingest_queue: str = "finrag:ingest"  # arq 作业队列名（测试用独立名）
+    ingest_job_timeout: float = 3600.0  # 单作业最长执行秒数（worker 侧 job_timeout）
+
+    # T2c：重排序独立端点（默认空 = 复用 base_url，保持既有行为）
+    rerank_base_url: str = ""
+
     def __post_init__(self) -> None:
         normalized_env = _normalize_env(self.env)
         if normalized_env != self.env:
@@ -364,6 +378,54 @@ class Settings:
                     "FINRAG_QDRANT_TIMEOUT / FINRAG_QDRANT_ADMIN_TIMEOUT / "
                     "FINRAG_MEILI_TIMEOUT 必须为正数（秒）"
                 )
+        if self.queue_backend not in _QUEUE_BACKENDS:
+            raise ValueError(
+                f"FINRAG_QUEUE_BACKEND 仅支持 local|arq，当前：{self.queue_backend}"
+            )
+        if self.queue_backend == "arq":
+            if self.store_backend != "postgres":
+                # 多 API 进程并发接入的去重靠 PG 部分唯一索引（t2c0001）；
+                # SQLite 单文件无跨进程约束语义。
+                raise ValueError(
+                    "FINRAG_QUEUE_BACKEND=arq 需要 FINRAG_STORE_BACKEND=postgres"
+                    "（分布式队列要求 PG 唯一事实源）"
+                )
+            valkey = urlparse(self.valkey_url)
+            if valkey.scheme not in {"redis", "rediss"} or not valkey.netloc:
+                raise ValueError(
+                    "FINRAG_VALKEY_URL 必须是 redis(s):// 开头的完整地址，"
+                    f"当前：{self.valkey_url}"
+                )
+            if (
+                "@" in valkey.netloc
+                or valkey.username is not None
+                or valkey.password is not None
+            ):
+                # 口令走 FINRAG_VALKEY_PASSWORD（repr=False），不进 URL/错误回显。
+                raise ValueError(
+                    "FINRAG_VALKEY_URL 不得包含用户名或口令；"
+                    "口令请使用 FINRAG_VALKEY_PASSWORD"
+                )
+            if not self.ingest_queue:
+                raise ValueError("FINRAG_INGEST_QUEUE 不得为空")
+            if self.ingest_job_timeout <= 0:
+                raise ValueError(
+                    "FINRAG_INGEST_JOB_TIMEOUT 必须为正数（秒）"
+                )
+        if self.rerank_base_url:
+            rerank = urlparse(self.rerank_base_url)
+            if rerank.scheme not in {"http", "https"} or not rerank.netloc:
+                raise ValueError(
+                    "FINRAG_RERANK_BASE_URL 必须是 http(s):// 开头的完整地址，"
+                    f"当前：{self.rerank_base_url}"
+                )
+            if (
+                "@" in rerank.netloc
+                or rerank.username is not None
+                or rerank.password is not None
+            ):
+                # 与 T2b 端点校验同风格：内联凭据会进入错误回显。
+                raise ValueError("FINRAG_RERANK_BASE_URL 不得包含用户名或密码")
         if self.max_upload_bytes <= 0:
             raise ValueError("FINRAG_MAX_UPLOAD_BYTES 必须为正整数")
         if ".." in self.storage_prefix:
