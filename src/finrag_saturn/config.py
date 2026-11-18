@@ -42,6 +42,8 @@ _INT_FIELDS = frozenset({
     "storage_max_retries",
     "rate_limit_anonymous_qpm",
     "rate_limit_auth_cpm",
+    "pg_pool_min",
+    "pg_pool_max",
 })
 _FLOAT_FIELDS = frozenset(
     {
@@ -68,6 +70,7 @@ _BOOL_FIELDS = frozenset({
     "stream_enable",
 })
 _STORAGE_BACKENDS = frozenset({"local", "minio"})
+_STORE_BACKENDS = frozenset({"sqlite", "postgres"})
 _ENV_ALIASES = {
     "prod": "prod",
     "production": "prod",
@@ -213,6 +216,12 @@ class Settings:
     max_upload_bytes: int = 52428800  # 50 MiB
     upload_temp_dir: str = ""  # 留空 {data_dir}/tmp；禁止系统临时目录
 
+    # T2a 存储后端（默认 sqlite 不变；postgres = PG 唯一事实源）
+    store_backend: str = "sqlite"
+    pg_dsn: str = field(default="", repr=False)  # 含口令，绝不回显
+    pg_pool_min: int = 2
+    pg_pool_max: int = 10
+
     def __post_init__(self) -> None:
         normalized_env = _normalize_env(self.env)
         if normalized_env != self.env:
@@ -275,6 +284,20 @@ class Settings:
         if self.storage_backend not in _STORAGE_BACKENDS:
             raise ValueError(
                 f"FINRAG_STORAGE_BACKEND 仅支持 local|minio，当前：{self.storage_backend}"
+            )
+        if self.store_backend not in _STORE_BACKENDS:
+            raise ValueError(
+                f"FINRAG_STORE_BACKEND 仅支持 sqlite|postgres，当前：{self.store_backend}"
+            )
+        if self.pg_pool_min < 1:
+            raise ValueError("FINRAG_PG_POOL_MIN 必须 ≥1")
+        if self.pg_pool_max < self.pg_pool_min:
+            raise ValueError("FINRAG_PG_POOL_MAX 不得小于 FINRAG_PG_POOL_MIN")
+        if self.store_backend == "postgres" and not self.pg_dsn:
+            # fail-closed：postgres 后端必须有显式 DSN，绝不静默回退 sqlite。
+            raise ValueError(
+                "FINRAG_STORE_BACKEND=postgres 需要 FINRAG_PG_DSN"
+                "（postgresql://user:pass@host:5432/db）"
             )
         if self.max_upload_bytes <= 0:
             raise ValueError("FINRAG_MAX_UPLOAD_BYTES 必须为正整数")

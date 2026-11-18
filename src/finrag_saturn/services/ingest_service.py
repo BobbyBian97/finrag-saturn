@@ -16,7 +16,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.core.exceptions import (
     ChunkAuditError,
     ConflictError,
@@ -29,7 +28,13 @@ from finrag_saturn.core.ingest.chunkers import FixedWindowChunker
 from finrag_saturn.core.ingest.formats import filename_extension
 from finrag_saturn.core.ingest.loaders import LoaderRegistry
 from finrag_saturn.core.ingest.quality import ChunkAudit, audit_chunks
-from finrag_saturn.core.protocols import AuditLogger, Indexer, Loader, StorageProvider
+from finrag_saturn.core.protocols import (
+    AuditLogger,
+    Indexer,
+    Loader,
+    PersistentStore,
+    StorageProvider,
+)
 from finrag_saturn.core.security.audit import AuditAction, AuditService
 from finrag_saturn.types import (
     Chunk,
@@ -74,7 +79,7 @@ class IngestService:
         loaders: LoaderRegistry,
         chunker: FixedWindowChunker,
         indexer: Indexer,
-        store: SqliteStore,
+        store: PersistentStore,
         policy: ChunkPolicy | None = None,
         audit_logger: AuditLogger | None = None,
         storage: StorageProvider | None = None,

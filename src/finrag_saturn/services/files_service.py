@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.config import Settings
 from finrag_saturn.core.exceptions import (
     FileTooLargeError,
@@ -22,7 +21,7 @@ from finrag_saturn.core.ingest.formats import (
     filename_extension,
     sanitize_filename,
 )
-from finrag_saturn.core.protocols import AuditLogger, StorageProvider
+from finrag_saturn.core.protocols import AuditLogger, PersistentStore, StorageProvider
 from finrag_saturn.core.security.audit import AuditAction, AuditService
 from finrag_saturn.types import StoredFile
 
@@ -46,7 +45,7 @@ class FilesService:
     def __init__(
         self,
         *,
-        store: SqliteStore,
+        store: PersistentStore,
         storage: StorageProvider,
         settings: Settings,
         temp_dir: str | Path | None = None,

@@ -5,9 +5,8 @@ import logging
 from collections import Counter
 from typing import Any
 
-from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.core.exceptions import ConflictError, NotFoundError
-from finrag_saturn.core.protocols import AuditLogger, Indexer
+from finrag_saturn.core.protocols import AuditLogger, Indexer, PersistentStore
 from finrag_saturn.core.security.audit import AuditAction, AuditService
 from finrag_saturn.services.files_service import FilesService
 from finrag_saturn.types import Document, IndexStats, ParseStatus
@@ -48,7 +47,7 @@ class CorpusService:
     def __init__(
         self,
         *,
-        store: SqliteStore,
+        store: PersistentStore,
         indexer: Indexer,
         audit_logger: AuditLogger | None = None,
         files: FilesService | None = None,
