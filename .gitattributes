@@ -1,0 +1,4 @@
+# WSL/容器侧脚本必须保持 LF（core.autocrlf=true 会把 .sh/.container 检出成 CRLF，
+# 导致 bash shebang/Quadlet 解析失败）。
+*.sh text eol=lf
+*.container text eol=lf
