@@ -40,6 +40,8 @@ _INT_FIELDS = frozenset({
     "password_rotation_days",
     "max_upload_bytes",
     "storage_max_retries",
+    "rate_limit_anonymous_qpm",
+    "rate_limit_auth_cpm",
 })
 _FLOAT_FIELDS = frozenset(
     {
@@ -49,6 +51,7 @@ _FLOAT_FIELDS = frozenset(
         "ingest_sync_timeout",
         "chunk_token_safety",
         "chunk_chars_per_token",
+        "stream_read_timeout",
     }
 )
 _BOOL_FIELDS = frozenset({
@@ -62,6 +65,7 @@ _BOOL_FIELDS = frozenset({
     "chunk_structure_enable",
     "chunk_context_prefix_enable",
     "chunk_keep_table_whole",
+    "stream_enable",
 })
 _STORAGE_BACKENDS = frozenset({"local", "minio"})
 
@@ -144,6 +148,15 @@ class Settings:
     max_context_chars: int = 8000
     max_history_messages: int = 10
     refusal_min_score: float = 0.0
+
+    # T0-5 流式：SSE 开关与读超时（秒；静默门要求 read ≤30s）
+    stream_enable: bool = True
+    stream_read_timeout: float = 30.0
+
+    # T0-4 API 面：CORS 白名单（逗号分隔；空=不下发 CORS 头）与按身份限流
+    cors_allow_origins: str = ""
+    rate_limit_anonymous_qpm: int = 10
+    rate_limit_auth_cpm: int = 60
 
     auth_mode: str = "local"  # local | sso（TQ-6）
     audit_retention_days: int = 180
@@ -229,6 +242,10 @@ class Settings:
             raise ValueError("FINRAG_CHUNK_TOKEN_SAFETY 必须在 0.5..1.0 之间")
         if not 0.5 <= self.chunk_chars_per_token <= 4.0:
             raise ValueError("FINRAG_CHUNK_CHARS_PER_TOKEN 必须在 0.5..4.0 之间")
+        if self.stream_read_timeout <= 0:
+            raise ValueError("FINRAG_STREAM_READ_TIMEOUT 必须为正数（秒）")
+        if self.rate_limit_anonymous_qpm <= 0 or self.rate_limit_auth_cpm <= 0:
+            raise ValueError("FINRAG_RATE_LIMIT_* 必须为正整数")
         if self.max_context_chars < 1:
             raise ValueError("FINRAG_MAX_CONTEXT_CHARS 必须 ≥1")
         if self.audit_retention_days < AUDIT_RETENTION_MIN_DAYS:
