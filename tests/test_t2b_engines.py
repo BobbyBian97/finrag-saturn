@@ -1,6 +1,7 @@
-"""T2b 分布式索引集成测试（真实 Qdrant/Meilisearch/PG 中间件）。
+"""T2b 分布式索引测试：_point_id 纯单元 + 真实 Qdrant/Meilisearch/PG 集成。
 
-默认 skip：需同时设置四个环境变量才运行：
+两类用例：``_point_id`` 确定性派生单元测试（无外部服务，随主套件常跑）；
+真实中间件集成用例逐个打 ``_gated``，需同时设置四个环境变量才运行：
   FINRAG_TEST_PG_DSN        演练库 DSN——本文件强制库名以 finrag_t2a 开头，
                             绝不写生产 finrag 库（与 T2a ETL 同一纪律）。
   FINRAG_TEST_QDRANT_URL    Qdrant 端点
@@ -33,9 +34,13 @@ pytest.importorskip("alembic")
 from finrag_saturn.adapters.stores.distributed_index import (  # noqa: E402
     DistributedIndex,
 )
+from finrag_saturn.adapters.stores.index_common import IndexPoint  # noqa: E402
 from finrag_saturn.adapters.stores.meili_index import MeiliIndex  # noqa: E402
 from finrag_saturn.adapters.stores.pg_store import PgStore  # noqa: E402
-from finrag_saturn.adapters.stores.qdrant_index import QdrantIndex  # noqa: E402
+from finrag_saturn.adapters.stores.qdrant_index import (  # noqa: E402
+    QdrantIndex,
+    _point_id,
+)
 from finrag_saturn.core.exceptions import ProviderError  # noqa: E402
 from finrag_saturn.types import (  # noqa: E402
     AccessFilter,
@@ -50,7 +55,9 @@ QDRANT_URL = os.environ.get("FINRAG_TEST_QDRANT_URL", "").strip()
 MEILI_URL = os.environ.get("FINRAG_TEST_MEILI_URL", "").strip()
 MEILI_KEY = os.environ.get("FINRAG_TEST_MEILI_KEY", "").strip()
 
-pytestmark = pytest.mark.skipif(
+# 本文件混合两类用例：_point_id 纯单元（无外部服务，随主套件常跑）与
+# 真实中间件集成（下方逐用例打 _gated，环境不齐默认跳过）。
+_gated = pytest.mark.skipif(
     not (PG_DSN and QDRANT_URL and MEILI_URL and MEILI_KEY),
     reason="T2b 引擎集成测试需要 FINRAG_TEST_{PG_DSN,QDRANT_URL,MEILI_URL,MEILI_KEY}（默认跳过）",
 )
@@ -106,11 +113,44 @@ def _doc(
 
 
 def _chunks(doc_id: str, texts: list[str]) -> list[Chunk]:
-    # chunk id 必须是 uuid4().hex：真实接入产物形态（Qdrant 点 id 转换陷阱）。
+    # chunk id 必须是真实产物形态 ``{uuid4().hex}-{seq:04d}``（chunkers.py
+    # 生成规则）：Qdrant 点 id 派生路径（uuid5）的生产事故回归锚点。
+    doc_hex = uuid.uuid4().hex
     return [
-        Chunk(id=uuid.uuid4().hex, doc_id=doc_id, seq=i, text=t)
+        Chunk(id=f"{doc_hex}-{i:04d}", doc_id=doc_id, seq=i, text=t)
         for i, t in enumerate(texts)
     ]
+
+
+# ---- 单元：_point_id 确定性派生（无外部服务，随主套件常跑） ----
+
+
+def test_point_id_real_chunk_id_is_valid_uuid() -> None:
+    # 生产事故样本：复合 chunk id（{doc_id}-{seq:04d}）曾是 upsert 报错根因
+    pid = _point_id("2bcc7548f1dc4c529e278d29d62b2a64-0000")
+    assert str(uuid.UUID(pid)) == pid  # 派生结果本身是合法 UUID 字符串
+
+
+def test_point_id_deterministic_and_distinct() -> None:
+    cid = "2bcc7548f1dc4c529e278d29d62b2a64-0000"
+    assert _point_id(cid) == _point_id(cid)  # 同输入同输出（删除依赖该映射）
+    assert _point_id("2bcc7548f1dc4c529e278d29d62b2a64-0001") != _point_id(cid)
+    assert _point_id("2bcc7548f1dc4c529e278d29d62b2a64") != _point_id(cid)
+
+
+def test_point_id_hex_uuid_still_direct_parse() -> None:
+    # 历史形态兼容：纯 32 位 hex / 带连字符 UUID 仍直解（与旧版行为一致）
+    hex_id = uuid.uuid4().hex
+    assert _point_id(hex_id) == str(uuid.UUID(hex_id))
+    dashed = str(uuid.uuid4())
+    assert _point_id(dashed) == dashed
+
+
+def test_point_id_empty_fails_closed() -> None:
+    with pytest.raises(ProviderError, match="chunk id"):
+        _point_id("")
+    with pytest.raises(ProviderError, match="chunk id"):
+        _point_id(None)  # type: ignore[arg-type]
 
 
 def _sql(sql: str, params: tuple = ()) -> None:
@@ -214,6 +254,7 @@ def ctx(engines: dict) -> Iterator[dict]:
 # ---- E2E：接入 → 命中 → 版本补偿 → 重接入 → 删除 → 重建 ----
 
 
+@_gated
 def test_e2e_upsert_hit_compensate_delete_rebuild(ctx: dict) -> None:
     pg: PgStore = ctx["pg"]
     qdrant: QdrantIndex = ctx["qdrant"]
@@ -265,13 +306,13 @@ def test_e2e_upsert_hit_compensate_delete_rebuild(ctx: dict) -> None:
     )
     assert index.search_bm25("评级", top_k=5, access=AccessFilter()) == []
 
-    # 点 id 转换陷阱 + payload 契约（Qdrant）
+    # 点 id 派生契约 + payload 契约（Qdrant）：复合 chunk id → uuid5 稳定点 id
     records = qdrant._client.retrieve(
-        qdrant.collection, ids=[str(uuid.UUID(chunks[0].id))], with_payload=True
+        qdrant.collection, ids=[_point_id(chunks[0].id)], with_payload=True
     )
-    assert [str(r.id) for r in records] == [str(uuid.UUID(chunks[0].id))]
+    assert [str(r.id) for r in records] == [_point_id(chunks[0].id)]
     payload = records[0].payload
-    assert payload["chunk_id"] == chunks[0].id  # 原始无连字符 id 存 payload
+    assert payload["chunk_id"] == chunks[0].id  # 原始复合 id 原样存 payload
     assert payload["doc_id"] == "d-e2e"
     assert payload["corpus_id"] == "research"
     assert payload["data_level"] == "internal"
@@ -280,7 +321,7 @@ def test_e2e_upsert_hit_compensate_delete_rebuild(ctx: dict) -> None:
     assert payload["section_path"] == ["第一章", "第二节"]
     assert payload["clause"] == "第5条"
     table_payload = qdrant._client.retrieve(
-        qdrant.collection, ids=[str(uuid.UUID(chunks[1].id))], with_payload=True
+        qdrant.collection, ids=[_point_id(chunks[1].id)], with_payload=True
     )[0].payload
     assert table_payload["is_table"] is True
     assert table_payload["section_path"] == [] and table_payload["clause"] is None
@@ -309,7 +350,7 @@ def test_e2e_upsert_hit_compensate_delete_rebuild(ctx: dict) -> None:
     assert {h.chunk.id for h in hits2} == {c.id for c in v2}
     assert meili._index().get_document(v2[0].id).doc_version == 2
     assert _qdrant_count(qdrant) == 2 and _meili_count(meili) == 2
-    stale_ids = [str(uuid.UUID(c.id)) for c in chunks]
+    stale_ids = [_point_id(c.id) for c in chunks]
     assert (
         qdrant._client.retrieve(qdrant.collection, ids=stale_ids, with_payload=False)
         == []
@@ -340,6 +381,7 @@ def test_e2e_upsert_hit_compensate_delete_rebuild(ctx: dict) -> None:
     assert {h.chunk.id for h in vec3} == {c.id for c in v3}
 
 
+@_gated
 def test_upsert_requires_registered_doc(ctx: dict) -> None:
     index = _mk_index(ctx)
     ghost = _chunks("ghost-doc", ["评级 无人 登记"])
@@ -350,6 +392,7 @@ def test_upsert_requires_registered_doc(ctx: dict) -> None:
     assert _meili_count(ctx["meili"]) == 0
 
 
+@_gated
 def test_reupsert_purges_stale_keeps_reused_ids(ctx: dict) -> None:
     pg: PgStore = ctx["pg"]
     qdrant: QdrantIndex = ctx["qdrant"]
@@ -364,19 +407,66 @@ def test_reupsert_purges_stale_keeps_reused_ids(ctx: dict) -> None:
     assert pg.count_chunks("research") == 2
     assert _qdrant_count(qdrant) == 2 and _meili_count(ctx["meili"]) == 2
     # 被替换的旧点已从引擎清除
-    gone = [str(uuid.UUID(v1[0].id)), str(uuid.UUID(v1[2].id))]
+    gone = [_point_id(v1[0].id), _point_id(v1[2].id)]
     assert (
         qdrant._client.retrieve(qdrant.collection, ids=gone, with_payload=False) == []
     )
     # 复用 id 不得被误删
     kept_records = qdrant._client.retrieve(
-        qdrant.collection, ids=[str(uuid.UUID(kept.id))], with_payload=True
+        qdrant.collection, ids=[_point_id(kept.id)], with_payload=True
     )
     assert kept_records and kept_records[0].payload["chunk_id"] == kept.id
     hits = index.search_bm25("条款", top_k=10, access=_access())
     assert {h.chunk.id for h in hits} == {kept.id, v2[1].id}
 
 
+@_gated
+def test_qdrant_real_chunk_id_roundtrip_delete(ctx: dict) -> None:
+    """真实格式 chunk id（``{uuid4().hex}-{seq:04d}``）的点级往返（P0 回归）。
+
+    生产事故：复合 chunk id 曾被 ``_point_id`` 直解 UUID 而报「不是合法
+    UUID」，8 份文档 upsert 失败。走 QdrantIndex 原生 upsert/search/delete：
+    检索回传 payload 原始 chunk_id（回源契约），按 id 删除后该点消失、
+    同文档另一点保留（写入与删除共享同一确定性映射）。
+    """
+    qdrant: QdrantIndex = ctx["qdrant"]
+    embedder = _HashEmbedder()
+    doc_hex = uuid.uuid4().hex  # 真实 doc.id 形态（uuid4().hex）
+    cid_a = f"{doc_hex}-0000"
+    cid_b = f"{doc_hex}-0001"
+    access = _access()
+
+    def _point(chunk_id: str, text: str, seq: int) -> IndexPoint:
+        return IndexPoint(
+            chunk_id=chunk_id,
+            doc_id=doc_hex,
+            corpus_id="research",
+            data_level=DataLevel.INTERNAL.value,
+            doc_version=1,
+            seq=seq,
+            vector=embedder.embed_query(text),
+        )
+
+    qdrant.upsert_points([_point(cid_a, "评级 报告 甲", 0), _point(cid_b, "评级 条款 乙", 1)])
+    assert _qdrant_count(qdrant) == 2
+
+    # 检索回传 payload 中的原始 chunk_id（DistributedIndex 回源依赖）
+    hits = qdrant.search(embedder.embed_query("评级"), top_k=10, access=access)
+    assert {cid for cid, _ in hits} == {cid_a, cid_b}
+    records = qdrant._client.retrieve(
+        qdrant.collection, ids=[_point_id(cid_a), _point_id(cid_b)], with_payload=True
+    )
+    assert {str(r.id) for r in records} == {_point_id(cid_a), _point_id(cid_b)}
+    assert all(r.payload["chunk_id"] in {cid_a, cid_b} for r in records)
+
+    # 按原始 chunk id 删除：确定性映射命中同一点，删除后该点消失
+    qdrant.delete_points_by_ids([cid_a])
+    hits2 = qdrant.search(embedder.embed_query("评级"), top_k=10, access=access)
+    assert {cid for cid, _ in hits2} == {cid_b}
+    assert _qdrant_count(qdrant) == 1
+
+
+@_gated
 def test_delete_propagation_two_docs_and_drift_sweep(ctx: dict) -> None:
     pg: PgStore = ctx["pg"]
     qdrant: QdrantIndex = ctx["qdrant"]
@@ -441,6 +531,7 @@ def test_delete_propagation_two_docs_and_drift_sweep(ctx: dict) -> None:
     assert {h.chunk.id for h in hits} == {c2[0].id}
 
 
+@_gated
 def test_engine_drift_dropped_then_rebuild_heals(ctx: dict) -> None:
     pg: PgStore = ctx["pg"]
     qdrant: QdrantIndex = ctx["qdrant"]
@@ -466,6 +557,7 @@ def test_engine_drift_dropped_then_rebuild_heals(ctx: dict) -> None:
     assert {h.chunk.id for h in hits2} == {c.id for c in chunks[1:]}
 
 
+@_gated
 def test_dim_mismatch_fails_closed_and_rebuild_heals(ctx: dict) -> None:
     pg: PgStore = ctx["pg"]
     qdrant: QdrantIndex = ctx["qdrant"]
@@ -498,6 +590,7 @@ def test_dim_mismatch_fails_closed_and_rebuild_heals(ctx: dict) -> None:
     assert {h.chunk.id for h in hits2} == {c.id for c in c1 + c2}
 
 
+@_gated
 def test_rebuild_empty_pg_clears_collection(ctx: dict) -> None:
     qdrant: QdrantIndex = ctx["qdrant"]
     meili: MeiliIndex = ctx["meili"]
@@ -516,6 +609,7 @@ def test_rebuild_empty_pg_clears_collection(ctx: dict) -> None:
     assert index.search_bm25("空", top_k=5, access=_access()) == []
 
 
+@_gated
 def test_delete_document_with_missing_engine_resources(ctx: dict) -> None:
     """引擎端资源缺失（集合已删 / index 已删）时删除文档：no-op 不报错。
 

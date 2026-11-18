@@ -785,10 +785,16 @@ def test_distributed_retrievers_pass_through() -> None:
     assert hits[0].route == "vector" and hits[0].chunk.id == "f2"
 
 
-def test_qdrant_point_id_conversion_requires_uuid() -> None:
+def test_qdrant_point_id_uuid_direct_and_uuid5_derived() -> None:
     from finrag_saturn.adapters.stores.qdrant_index import _point_id
 
+    # 历史纯 hex 形态仍直解（行为与旧版一致）
     hex_id = uuid.uuid4().hex
     assert _point_id(hex_id) == str(uuid.UUID(hex_id))
-    with pytest.raises(ProviderError, match="合法 UUID"):
-        _point_id("d1-a-0")
+    # 真实 chunk id 为 {doc_id}-{seq:04d}，非 UUID：uuid5 确定性派生合法点 id
+    derived = _point_id("d1-a-0")
+    assert str(uuid.UUID(derived)) == derived
+    assert _point_id("d1-a-0") == derived  # 同输入同输出（删除依赖该映射）
+    # 空 id：fail-closed
+    with pytest.raises(ProviderError, match="chunk id"):
+        _point_id("")
