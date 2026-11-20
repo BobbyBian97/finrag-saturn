@@ -143,6 +143,12 @@ def _flush_admin_cookie_op() -> None:
 
 def _set_page(page: str) -> None:
     st.session_state.admin_page = page
+    if page != "totp":
+        # TOTP 绑定材料（secret/otpauth）只服务双因素页当轮 enroll→verify
+        # 流程：任何离开该页的导航立即清除，防止跨页面驻留（R4 复测
+        # 加固；verify/disable 成功、退出登录另有清理，main() 对 URL
+        # 直达他页的场景再兜底一次）。
+        st.session_state.pop("admin_totp_material", None)
     _sync_page_param(page)
 
 
@@ -195,6 +201,26 @@ def _render_gate_notice() -> None:
 def _clear_all_admin_state() -> None:
     for key in [item for item in st.session_state if str(item).startswith("admin_")]:
         del st.session_state[key]
+
+
+def _clear_login_widget_state() -> None:
+    """清空登录门表单的 widget 状态（含明文口令输入值）。
+
+    nonce 推进后旧表单不再渲染，但孤儿键仍可能留在服务端 session_state
+    （R4 复测加固）：凡离开登录门——登录成功、退出登录——都显式清除
+    ``fs-login-*``（username/password/totp 三个输入框的当前值）。
+    """
+    for key in [item for item in st.session_state if str(item).startswith("fs-login-")]:
+        del st.session_state[key]
+
+
+def _abandon_totp_second_step(nonce: int) -> None:
+    """「返回账号密码登录」：清除暂存口令与表单输入值后回到第一步。"""
+    st.session_state.pop("admin_totp_pending", None)
+    # 口令暂存与表单输入值（含口令框）一并清除：返回后需重新输入，
+    # 不留任何服务端残留。
+    _clear_login_widget_state()
+    st.session_state["_gate_form_nonce"] = nonce + 1
 
 
 def _clear_health_cache() -> None:
@@ -311,6 +337,8 @@ def _handle_logout(settings: Settings) -> None:
         api_request(settings, "POST", "/api/v1/auth/logout", token=token)
     _queue_admin_cookie_clear()
     _clear_all_admin_state()
+    # 登录表单 widget 值（含口令输入框）一并清除，避免孤儿键驻留。
+    _clear_login_widget_state()
     _clear_health_cache()
     if "page" in st.query_params:
         del st.query_params["page"]
@@ -334,6 +362,8 @@ def _accept_login_payload(payload: dict[str, Any]) -> None:
     st.session_state.pop("admin_gate_error", None)
     # TOTP 二次输入态只服务当轮登录，成功即清除。
     st.session_state.pop("admin_totp_pending", None)
+    # 登录表单 widget 值（含口令输入框）不再需要：与暂存口令同窗口清除。
+    _clear_login_widget_state()
     # T0-4：token 只留 session_state；此处仅清除历史遗留 Cookie。
     _queue_admin_cookie_clear()
     st.session_state["_gate_form_nonce"] = (
@@ -371,6 +401,20 @@ def _submit_login(settings: Settings) -> None:
     ):
         # 口令已验证、账号启用 TOTP：进入动态码二次输入。口令仅暂存于
         # 服务端 session_state（不下发浏览器），完成/失败即清除。
+        #
+        # 【安全取舍（R4 复测记录）】登录 API 协议要求第二次调用携带
+        # username+password+totp_code，服务端无「口令已验证」的一次性
+        # 凭据机制；在「不改登录协议、不引入新依赖」的约束下，二次
+        # 调用必须有明文口令，故此处保留暂存。残余风险与缓解：
+        # - 明文口令在 Streamlit 服务端 session_state 存活至二次提交
+        #   完成（与已存的 admin_token 同一暴露面，均不进浏览器）；
+        # - 清理路径全覆盖：登录成功（_accept_login_payload）、用户点
+        #   「返回账号密码登录」（_abandon_totp_second_step）、退出登录
+        #   （_clear_all_admin_state 清全部 admin_* 键）、以及非 TOTP 类
+        #   失败（口令变更/锁定）；同时清理路径都会连带清除 fs-login-*
+        #   表单 widget 值（含口令输入框的孤儿键）；
+        # - 仅 invalid_totp/totp_required 保留暂存以便重试动态码，
+        #   每次重试都受服务端锁定阈值约束，不可无限盲试。
         st.session_state["admin_totp_pending"] = {
             "username": name,
             "password": password,
@@ -412,7 +456,8 @@ def _submit_totp_login(settings: Settings) -> None:
             api_error_message(payload).strip() or "动态口令错误或已失效，请重试。"
         )
         return
-    # 其余失败（口令已变更/账号锁定等）：退回账号密码表单。
+    # 其余失败（口令已变更/账号锁定等）：退回账号密码表单，同时清除
+    # 暂存口令（不再保留二次输入态）。
     st.session_state.pop("admin_totp_pending", None)
     st.session_state["admin_gate_error"] = _login_error(payload)
 
@@ -470,8 +515,7 @@ def _render_login_page(settings: Settings) -> None:
                     type="tertiary",
                     width="stretch",
                 ):
-                    st.session_state.pop("admin_totp_pending", None)
-                    st.session_state["_gate_form_nonce"] = nonce + 1
+                    _abandon_totp_second_step(nonce)
                     st.rerun()
             else:
                 with st.form(f"fs_admin_login_form_{nonce}", border=False):
@@ -2848,6 +2892,12 @@ def main() -> None:
     if page not in allowed:
         page = _ROLE_DEFAULT_PAGE[role]
     st.session_state.admin_page = page
+    if page != "totp":
+        # TOTP 绑定材料（secret/otpauth）只服务双因素页当轮 enroll→verify
+        # 流程；不在该页（切走/直达他页/角色默认页）立即清除，防止跨页面
+        # 在 session_state 驻留（R4 复测加固；verify/disable 成功、退出
+        # 登录另有清理）。
+        st.session_state.pop("admin_totp_material", None)
     _sync_page_param(page)
 
     _render_sidebar(settings, role, token)
@@ -2890,4 +2940,7 @@ def main() -> None:
         _audit_page(settings, user)
 
 
-main()
+# streamlit run 以 __main__ 执行本脚本（见 script_runner._new_module）；
+# 标准 guard 让测试可安全 import 本模块驱动各回调的敏感状态清理路径。
+if __name__ == "__main__":
+    main()
