@@ -30,6 +30,21 @@ _BUCKETS: tuple[float, ...] = (
 LabelItems = Iterable[tuple[str, str]]
 _MetricKey = tuple[str, tuple[tuple[str, str], ...]]
 
+# 指标族语义（Prometheus 文本格式的 # HELP；未知指标只渲染 # TYPE）。
+# 单行纯 ASCII：exposition format 不允许 HELP 内换行。
+_HELP: dict[str, str] = {
+    "finrag_http_requests_total": "HTTP requests processed, by route and status code.",
+    "finrag_http_errors_total": "HTTP requests that ended in an unhandled exception.",
+    "finrag_http_request_duration_seconds": "HTTP request latency in seconds.",
+    "finrag_inflight_requests": "Requests currently being processed.",
+    "finrag_qa_outcomes_total": "QA answers by outcome (answered/refused/no_answer).",
+    "finrag_qa_citations": "Number of citations attached to each QA answer.",
+    "finrag_ingest_total": "Document ingest jobs by format and status.",
+    "finrag_span_duration_seconds": "Pipeline span latency in seconds.",
+    "finrag_span_total": "Pipeline spans by name and status.",
+    "finrag_retrieval_routes_total": "Retrieval routing decisions by route.",
+}
+
 
 def _key(name: str, labels: LabelItems = ()) -> _MetricKey:
     return name, tuple(sorted((str(k), str(v)) for k, v in labels))
@@ -165,23 +180,30 @@ class MetricsRegistry:
             }
 
         lines: list[str] = []
+
+        def _metadata(name: str, type_name: str) -> None:
+            help_text = _HELP.get(name)
+            if help_text is not None:
+                lines.append(f"# HELP {name} {help_text}")
+            lines.append(f"# TYPE {name} {type_name}")
+
         counter_names = sorted({key[0] for key in counters})
         for name in counter_names:
-            lines.append(f"# TYPE {name} counter")
+            _metadata(name, "counter")
             for key, value in counters.items():
                 if key[0] == name:
                     lines.append(f"{name}{_render_labels(key[1])} {value:g}")
 
         gauge_names = sorted({key[0] for key in gauges})
         for name in gauge_names:
-            lines.append(f"# TYPE {name} gauge")
+            _metadata(name, "gauge")
             for key, value in gauges.items():
                 if key[0] == name:
                     lines.append(f"{name}{_render_labels(key[1])} {value:g}")
 
         histogram_names = sorted({key[0] for key in histograms})
         for name in histogram_names:
-            lines.append(f"# TYPE {name} histogram")
+            _metadata(name, "histogram")
             for key, (count, total, bucket_counts) in histograms.items():
                 if key[0] != name:
                     continue

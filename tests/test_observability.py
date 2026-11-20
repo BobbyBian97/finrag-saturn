@@ -181,6 +181,9 @@ def test_metrics_snapshot_and_prometheus(tmp_path) -> None:
 
     text = monitor.render_prometheus()
     assert "# TYPE finrag_http_requests_total counter" in text
+    # exposition 0.0.4 元数据：已知指标族带 # HELP（单行、无正文/身份/密钥）。
+    assert "# HELP finrag_http_requests_total " in text
+    assert "# HELP finrag_http_request_duration_seconds " in text
     assert (
         'finrag_http_requests_total{method="GET",path="/healthz",status="200"} 1'
         in text
@@ -304,15 +307,20 @@ def test_prometheus_metrics_unauthenticated_format(api) -> None:
 
 def test_prod_monitor_requires_viewer_role(tmp_path) -> None:
     app, container = _make_api(tmp_path, env="prod")
-    # secadmin 可登录管理端但不在监控查看角色内（三员分立的负例）。
+    # secadmin 可登录管理端但不在监控查看角色内（三员分立的负例）；
+    # auditor 与 sysadmin 同为监控查看角色。
     container.store.save_user(User(id="sec", username="sec", role="secadmin"))
     container.store.set_password("sec", hash_password(PASSWORD))
+    container.store.save_user(User(id="aud", username="aud", role="auditor"))
+    container.store.set_password("aud", hash_password(PASSWORD))
     with TestClient(app) as client:
-        # prod fail-closed：伪造身份头不再被采信。
+        # 管理面口径：无 Bearer 一律 401，伪造身份头不再被采信
+        # （与其他管理端点语义一致，绝不落入匿名）。
         forged = client.get(
             "/api/v1/monitor/traces", headers={"X-FinRAG-User": "admin"}
         )
-        assert forged.status_code == 403
+        assert forged.status_code == 401
+        assert client.get("/api/v1/monitor/traces").status_code == 401
 
         sysadmin = _login(client, "admin")
         assert (
@@ -320,9 +328,21 @@ def test_prod_monitor_requires_viewer_role(tmp_path) -> None:
         )
         assert client.get("/api/v1/monitor/metrics", headers=sysadmin).status_code == 200
 
+        auditor = _login(client, "aud")
+        assert (
+            client.get("/api/v1/monitor/traces", headers=auditor).status_code == 200
+        )
+
         secadmin = _login(client, "sec")
         assert (
             client.get("/api/v1/monitor/traces", headers=secadmin).status_code == 403
+        )
+        assert (
+            client.get("/api/v1/monitor/traces/none", headers=secadmin).status_code
+            == 403
+        )
+        assert (
+            client.get("/api/v1/monitor/metrics", headers=secadmin).status_code == 403
         )
 
         # 采集入口在 prod 同样无鉴权（只读聚合值，无正文/身份/密钥）。
@@ -330,3 +350,149 @@ def test_prod_monitor_requires_viewer_role(tmp_path) -> None:
         assert anonymous.status_code == 200
         assert "finrag_http_requests_total" in anonymous.text
     container.store.close()
+
+
+def test_monitor_ui_navigation_subset_of_api_viewer_roles() -> None:
+    """UI 可导航集合 ⊆ API 放行集合：监控页两端口径必须一致。
+
+    锚定 T3 集成回归（曾因合并冲突给 secadmin 开了 UI monitor 而 API
+    仍拒绝，点进监控页必然 403）：UI 给某角色开 monitor，API 的
+    ``_VIEWER_ROLES`` 必须放行该角色。
+    """
+    from finrag_saturn.api.routers.monitor import _VIEWER_ROLES
+    from finrag_saturn.ui.admin_app import _ROLE_PAGES
+
+    # 监控查看权收敛为生产真实角色：sysadmin + auditor（无 admin 死条目）。
+    assert _VIEWER_ROLES == frozenset({"sysadmin", "auditor"})
+    for role, pages in _ROLE_PAGES.items():
+        if "monitor" in pages:
+            assert role in _VIEWER_ROLES, (
+                f"UI 给 {role} 开了 monitor 页但 API 不放行，点入必然 403"
+            )
+    # secadmin 只管账号治理：UI 不开监控页，API 同样拒绝。
+    assert "monitor" not in _ROLE_PAGES["secadmin"]
+
+
+def test_http_errors_total_counts_unhandled_exception(tmp_path) -> None:
+    """finrag_http_errors_total：未处理异常（5xx）在 /metrics 单独可见。"""
+    app, container = _make_api(tmp_path)
+
+    @app.get("/boom")
+    def _boom() -> dict[str, str]:
+        raise RuntimeError("boom")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.get("/boom").status_code == 500
+        text = client.get("/metrics").text
+    assert 'finrag_http_errors_total{method="GET"} 1' in text
+    # 异常路径中间件不做路由归一，path 标签保持 unmatched。
+    assert 'finrag_http_requests_total{method="GET",path="unmatched",status="500"}' in text
+    assert "# HELP finrag_http_errors_total " in text
+    container.store.close()
+
+
+def test_access_log_user_field_sanitized(tmp_path) -> None:
+    """访问日志 user 字段防注入：可伪造 X-FinRAG-User 去控制字符并截断。"""
+    import logging
+
+    from finrag_saturn.api.monitoring import sanitize_log_value
+
+    assert sanitize_log_value(None) == "-"
+    assert sanitize_log_value("") == "-"
+    hostile = "alice\r\n2000-01-01 INFO FAKE-LOG-LINE admin=x\t" + "A" * 200
+    cleaned = sanitize_log_value(hostile)
+    assert "\n" not in cleaned and "\r" not in cleaned and "\t" not in cleaned
+    assert len(cleaned) == 64
+
+    class _Collector(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__()
+            self.users: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.__dict__.get("event") == "http_request":
+                self.users.append(record.__dict__.get("user", "?"))
+
+    collector = _Collector()
+    access = logging.getLogger("finrag.access")
+    access.addHandler(collector)
+    app, container = _make_api(tmp_path)
+    try:
+        with TestClient(app) as client:
+            client.get("/healthz", headers={"X-FinRAG-User": hostile})
+            client.get("/healthz")
+    finally:
+        access.removeHandler(collector)
+        container.store.close()
+
+    # 中间件真实链路：伪造值清洗后单行有界；未携带时落 "-"。
+    assert len(collector.users) == 2
+    assert collector.users[0] == cleaned
+    assert "\n" not in collector.users[0]
+    assert collector.users[1] == "-"
+
+
+def test_log_file_rotation_handler(tmp_path) -> None:
+    """monitoring_log_file 落盘通道按大小轮转（RotatingFileHandler 50MB x 5）。"""
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    from finrag_saturn.observability.logging_setup import configure_logging
+
+    log_file = tmp_path / "finrag.log"
+    try:
+        configure_logging(
+            level="INFO", env="prod", log_format="json", log_file=str(log_file)
+        )
+        rotating = [
+            handler
+            for handler in logging.getLogger("finrag").handlers
+            if isinstance(handler, RotatingFileHandler)
+        ]
+        assert len(rotating) == 1
+        assert rotating[0].maxBytes == 50 * 1024 * 1024
+        assert rotating[0].backupCount == 5
+
+        logging.getLogger("finrag").info("rotation-check")
+        rotating[0].flush()
+        assert log_file.exists()
+    finally:
+        # 恢复套件常用形态（dev 文本、无文件通道），避免污染其他用例。
+        configure_logging(level="INFO", env="dev", log_format="auto", log_file="")
+
+
+def test_context_restore_cross_thread_fallback() -> None:
+    """SSE 跨线程收尾：他线程/拷贝上下文里 token 失效时回退 set(previous)。
+
+    Starlette ``iterate_in_threadpool`` 每次迭代各自拷贝上下文，跨 yield
+    的生成器在另一线程 ``reset`` 时抛 ValueError——_restore 必须退化为
+    ``set`` 回原值（T3 流式链路收尾回归，见 tracing._restore docstring）。
+    """
+    import contextvars
+    import threading
+
+    from finrag_saturn.observability.tracing import _restore
+
+    var = contextvars.ContextVar("t3_restore_test", default="")
+    previous = ""
+    token = var.set("in-flight")
+    result: dict[str, str] = {}
+
+    def worker() -> None:
+        _restore(var, token, previous)
+        result["value"] = var.get()
+
+    # 拷贝上下文（线程池迭代的真实形态）。
+    contextvars.copy_context().run(worker)
+    assert result["value"] == previous
+
+    # 裸新线程同样走回退路径。
+    result["value"] = "unset"
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert result["value"] == previous
+
+    # 原线程内 token 仍有效：正常 reset 恢复 previous，不破坏语义。
+    _restore(var, token, previous)
+    assert var.get() == previous
