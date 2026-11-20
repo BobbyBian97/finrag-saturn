@@ -24,14 +24,33 @@ Start-Process -FilePath $ollama -ArgumentList @("serve") `
     -RedirectStandardOutput (Join-Path $logDir "ollama.out.log") `
     -RedirectStandardError (Join-Path $logDir "ollama.err.log")
 
-# Wait for the server, then warm the model in the background so the first
-# user question does not pay the (slow HDD) model load time.
-for ($i = 0; $i -lt 30; $i++) {
+# Wait for the server, then warm ONLY the embedding model in the background.
+# R4/T3（R3 验收报告 §4-O1）：6GB 显存下 `ollama run qwen2.5-8k` 预热会把
+# LLM 钉在显存（OLLAMA_KEEP_ALIVE=-1），bge-m3 无法驻留、接入期 embedding
+# 超时，且预热客户端自身卡死不释放。接入窗口只预热 embedding；生成模型
+# 在首次问答时按需冷加载（实测约 30-70s），绝不在启动期抢显存。
+for ($i = 0; $i -lt 60; $i++) {
     if (Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction SilentlyContinue) { break }
     Start-Sleep -Milliseconds 500
 }
-Start-Process -FilePath $ollama -ArgumentList @("run", "qwen2.5-8k", "你好") `
-    -WorkingDirectory $root -WindowStyle Hidden `
-    -RedirectStandardOutput (Join-Path $logDir "ollama-warmup.out.log") `
-    -RedirectStandardError (Join-Path $logDir "ollama-warmup.err.log")
-Write-Host "Ollama starting on http://127.0.0.1:11434 (model warmup in background)"
+$warmScript = @'
+$ErrorActionPreference = "Continue"
+$log = "D:\workspace\AI-RAGFinance\finrag-saturn\data\ollama-warmup.out.log"
+$deadline = (Get-Date).AddSeconds(180)
+while ((Get-Date) -lt $deadline) {
+    try {
+        $body = '{"model":"bge-m3","input":"warmup"}'
+        Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/embed" -Method Post `
+            -Body $body -ContentType "application/json" -TimeoutSec 120 | Out-Null
+        "embedding warmup ok $(Get-Date -Format o)" | Out-File -Append -Encoding utf8 $log
+        exit 0
+    } catch {
+        Start-Sleep -Seconds 2
+    }
+}
+"embedding warmup timeout $(Get-Date -Format o)" | Out-File -Append -Encoding utf8 $log
+'@
+Start-Process -FilePath "powershell.exe" `
+    -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $warmScript) `
+    -WindowStyle Hidden
+Write-Host "Ollama starting on http://127.0.0.1:11434 (embedding warmup only; LLM loads on first QA)"
