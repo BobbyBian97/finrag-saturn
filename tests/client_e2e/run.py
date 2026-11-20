@@ -3,17 +3,24 @@
 用法：
     .venv\\Scripts\\python.exe tests\\client_e2e\\run.py
     .venv\\Scripts\\python.exe tests\\client_e2e\\run.py --no-live
-    .venv\\Scripts\\python.exe tests\\client_e2e\\run.py --start-live
+    .venv\\Scripts\\python.exe tests\\client_e2e\\run.py --live-base http://127.0.0.1:9000
 
-流程：重置 e2e 数据库 → 生成确定性语料 → 播种用户/授权 → 启动隔离 API →
-执行在线冒烟 + 隔离全量用例 → 重启验证持久化 → 启动 prod 通道隔离实例
-（T0-3/T0-4 fail-closed 安全用例）→ 生成 HTML/JSON 报告。
+隔离硬护栏（R4/T3）：
+- 绝不触碰在产演示（127.0.0.1:8010）：任何通道端口与 --live-base 都先经
+  ``support.assert_safe_base`` 校验，命中 8010/非 loopback 直接终止；
+- 不再提供 --start-live：deploy/start-api.ps1 硬编码主仓库根目录与 8010，
+  从测试编排里拉起它会指向生产配置，一律改为自管隔离实例；
+- 流程：重置 e2e 数据库 → 生成确定性语料 → 播种用户/授权 → 启动隔离 API
+  （127.0.0.1:18011）→ 执行隔离全量用例 → 启动 prod 通道隔离实例
+  （127.0.0.1:18012，共享 e2e SQLite，T0-3/T0-4 fail-closed 安全用例）→
+  重启验证持久化 → 自管启动在线通道隔离实例（127.0.0.1:18010，独立 SQLite
+  副本，语料快照取自隔离实例跑完状态；--live-base 可指向受控外部实例）→
+  在线冒烟用例 → 生成 HTML/JSON 报告。
 """
 from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -26,47 +33,21 @@ import cases  # noqa: E402
 import report  # noqa: E402
 import support  # noqa: E402
 
-DEFAULT_LIVE = support.DEFAULT_LIVE_BASE
-
 
 def _reachable(base: str) -> bool:
     resp = support.http("GET", base.rstrip("/") + "/healthz", timeout=3)
     return bool(resp.ok)
 
 
-def _start_live(base: str, notes: list[str]) -> bool:
-    script = support.ROOT / "deploy" / "start-api.ps1"
-    if not script.exists():
-        notes.append("未找到 deploy/start-api.ps1，无法自动启动在线实例")
-        return False
-    notes.append("在线实例不可达，调用 deploy/start-api.ps1 尝试启动")
-    try:
-        subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(script),
-            ],
-            cwd=str(support.ROOT),
-            check=False,
-            timeout=90,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception as exc:  # noqa: BLE001 - startup issues are reported in the report
-        notes.append(f"启动在线实例失败：{type(exc).__name__}: {exc}")
-        return False
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        if _reachable(base):
-            notes.append("在线实例已启动并通过健康检查")
-            return True
-        time.sleep(1)
-    notes.append("在线实例启动后 60s 内未通过健康检查")
-    return False
+def _pick_port(preferred: int, notes: list[str]) -> int:
+    """固定隔离端口优先；被占用时退回随机空闲口（绝不使用生产端口）。"""
+    if preferred in support.PRODUCTION_PORTS:
+        raise RuntimeError(f"隔离端口配置错误：{preferred} 是在产演示端口")
+    if not support._port_in_use(preferred):
+        return preferred
+    fallback = support._free_port()
+    notes.append(f"固定隔离端口 {preferred} 已被占用，退回随机空闲端口 {fallback}")
+    return fallback
 
 
 def _maybe_reexec_venv() -> None:
@@ -86,9 +67,12 @@ def _maybe_reexec_venv() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="FinRAG-Saturn 客户端黑盒测试")
-    parser.add_argument("--live-base", default=DEFAULT_LIVE, help="在线实例地址（默认 http://127.0.0.1:8010）")
+    parser.add_argument(
+        "--live-base",
+        default=None,
+        help="外部在线实例地址；必须 loopback 且非 8010。缺省时自管启动 127.0.0.1:18010 隔离实例",
+    )
     parser.add_argument("--no-live", action="store_true", help="跳过在线实例测试")
-    parser.add_argument("--start-live", action="store_true", help="在线实例不可达时调用 deploy/start-api.ps1 启动")
     args = parser.parse_args()
 
     notes: list[str] = []
@@ -98,56 +82,112 @@ def main() -> int:
     fixtures: dict[str, Path] = fixtures_payload["paths"]
     notes.append(f"生成确定性测试语料 {len(fixtures)} 个文件：{support.FIXTURES}")
     notes.append("播种用户/授权：admin、alice(analyst/public)、bob(dept=risk/public+internal+sensitive)、auditor、frozen(disabled)")
+    notes.append(
+        "隔离护栏生效：e2e 仅连本机隔离实例（SQLite 单机栈，绝不连 PG/Qdrant/Meili/Valkey/MinIO）；"
+        f"任何通道拒绝 8010（在产演示端口 {sorted(support.PRODUCTION_PORTS)}）"
+    )
 
-    live_base: str | None = None
+    external_live: str | None = None
+    self_live = False
     if args.no_live:
         notes.append("按 --no-live 跳过在线实例测试")
-    else:
+    elif args.live_base:
+        support.assert_safe_base(args.live_base)
         if _reachable(args.live_base):
-            live_base = args.live_base
-            notes.append(f"在线实例可达：{live_base}")
-        elif args.start_live and _start_live(args.live_base, notes):
-            live_base = args.live_base
+            external_live = args.live_base
+            notes.append(f"外部在线实例可达：{external_live}（护栏校验通过：loopback 且非 8010）")
         else:
-            notes.append(f"在线实例不可达（{args.live_base}），跳过在线用例；隔离实例继续执行")
+            notes.append(f"外部在线实例不可达（{args.live_base}），跳过在线用例；隔离实例继续执行")
+    else:
+        self_live = True
 
-    server = support.ApiServer()
+    iso_port = _pick_port(support.ISO_PORT, notes)
+    server = support.ApiServer(port=iso_port, log_name="api.out.log")
     notes.append(f"隔离实例：{server.base}（端口 {server.port}，独立 SQLite {support.DB_PATH}）")
+    if self_live:
+        notes.append(
+            f"未指定 --live-base：在线通道将自管隔离实例 127.0.0.1:{support.LIVE_PORT}"
+            f"（独立 SQLite 副本 {support.LIVE_DB_PATH}，语料快照取自隔离实例跑完状态）"
+        )
     print("启动隔离 API …")
     server.start()
     print(f"隔离 API 已就绪：{server.base}")
 
-    suite = support.Suite(live_base, server.base)
+    suite = support.Suite(external_live, server.base)
     suite.state["fixtures"] = fixtures
     suite.state["source_text"] = fixtures_payload["source_text"]
     suite.setup_notes.extend(notes)
 
+    # 管理端 Bearer 登录（T0-3 后管理面仅接受会话令牌）：
+    # admin/auditor 正常登录；alice(analyst) 由 AUTH-05 现场验证 403 角色边界。
+    for username in ("admin", "auditor"):
+        login = suite.login(username, support.LOGIN_PASSWORD)
+        if not login.ok or username not in suite.tokens:
+            print(f"[ERROR] {username} 登录失败：HTTP {login.status} {login.text[:200]}")
+            return 1
+        notes.append(f"Bearer 登录成功：{username}（管理端会话令牌已缓存）")
+    notes.append("alice(analyst) 刻意不登录：AUTH-05 验证其登录被 403 角色策略拒绝")
+
     started = time.time()
     prod_server: support.ApiServer | None = None
+    live_server: support.ApiServer | None = None
+    live_base_final: str | None = external_live
     try:
         cases.run_all(suite, fixtures, server)
 
         # T0-3/T0-4 prod 通道：fail-closed 身份 + API 面安全用例（共享同一 e2e
         # SQLite；FINRAG_E2E_ENV=prod 可整包按 prod 跑，默认仅此段走 prod）。
         print("\n--- 安全（prod 通道）---")
-        prod_server = support.ApiServer(env="prod")
+        prod_port = _pick_port(support.PROD_PORT, notes)
+        prod_server = support.ApiServer(port=prod_port, env="prod", log_name="api-prod.out.log")
         print(f"启动 prod 通道隔离 API …（端口 {prod_server.port}）")
         prod_server.start()
-        notes.append(f"prod 通道隔离实例：{prod_server.base}（FINRAG_ENV=prod，共享 e2e SQLite）")
+        notes.append(
+            f"prod 通道隔离实例：{prod_server.base}（FINRAG_ENV=prod，共享 e2e SQLite，"
+            "端口与在产 8010 物理分离）"
+        )
         cases.run_security_prod(suite, prod_server.base)
+
+        # 在线通道：缺省自管隔离实例（语料快照自隔离实例），--live-base 指向
+        # 受控外部实例。放在全量隔离用例之后执行，使自管实例带上真实语料，
+        # 在线清单/统计/问答/匿名隔离用例具备实际数据面。
+        if self_live or external_live:
+            print("\n--- 在线演示服务（隔离通道）---")
+            if self_live:
+                support.clone_database(support.DB_PATH, support.LIVE_DB_PATH)
+                live_port = _pick_port(support.LIVE_PORT, notes)
+                live_server = support.ApiServer(
+                    port=live_port,
+                    db_path=support.LIVE_DB_PATH,
+                    log_name="api-live.out.log",
+                )
+                print(f"启动自管在线通道隔离 API …（端口 {live_server.port}）")
+                live_server.start()
+                suite.live_base = live_server.base
+                live_base_final = live_server.base
+                notes.append(
+                    f"自管在线通道实例：{live_server.base}（独立 SQLite 副本 "
+                    f"{support.LIVE_DB_PATH}；绝不触碰 8010 在产演示）"
+                )
+            cases.run_live(suite)
     except KeyboardInterrupt:
         print("\n收到中断，停止测试并生成已完成的报告 …")
     finally:
-        env = support.environment_info(live_base, server.base)
+        env = support.environment_info(live_base_final, server.base)
         env["chat_model"] = "qwen2.5-8k (Ollama OpenAI-compatible)"
         env["embedding"] = "disabled"
         env["rerank"] = "disabled"
         env["timeout_s"] = 120
         env["prod_base"] = prod_server.base if prod_server else "(未启动)"
+        env["live_base_kind"] = (
+            "self-managed isolated (18010)" if self_live else ("external" if external_live else "disabled")
+        )
         log_tail = server.log_tail(80)
         server.stop()
         if prod_server is not None:
             prod_server.stop()
+        if live_server is not None:
+            live_server.stop()
 
     elapsed = time.time() - started
     paths = report.write_reports(

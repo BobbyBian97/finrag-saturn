@@ -2,6 +2,15 @@
 
 The suite talks to the RAG service only over HTTP.  A dedicated API process and
 SQLite database are used for mutating tests so the running demo is never altered.
+
+隔离硬护栏（R4/T3）：
+- e2e 的任何 HTTP 目标都必须是 loopback 且绝不允许 8010（在产演示端口），
+  ``assert_safe_base`` 在运行前拒绝生产地址；
+- ApiServer 启动的 API 进程一律钉死单机后端（SQLite/本地索引/进程内队列/
+  本地文件存储），并清空 FINRAG_ENV_FILE，绝不连 PG/Qdrant/Meili/Valkey/MinIO，
+  也绝不复用主仓库 .env；
+- 默认自管 live 通道实例跑在 127.0.0.1:18010（独立 SQLite 副本），隔离实例
+  18011、prod 通道实例 18012，与生产 8010 物理分离。
 """
 from __future__ import annotations
 
@@ -10,13 +19,14 @@ import os
 import platform
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import requests
 
@@ -25,10 +35,47 @@ DATA_DIR = ROOT / "data" / "e2e"
 FIXTURES = DATA_DIR / "fixtures"
 REPORTS = ROOT.parent / "reports"
 DB_PATH = DATA_DIR / "finrag-e2e.db"
+LIVE_DB_PATH = DATA_DIR / "finrag-e2e-live.db"
 SERVER_LOG = DATA_DIR / "api.out.log"
 
-DEFAULT_LIVE_BASE = "http://127.0.0.1:8010"
+# 生产演示服务监听 8010（deploy/start-api.ps1）；e2e 任何通道绝不触碰。
+PRODUCTION_PORTS = frozenset({8010})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+# e2e 自管实例固定端口（与生产 8010 错开；被占用时 run.py 会退回随机空闲口）。
+LIVE_PORT = 18010
+ISO_PORT = 18011
+PROD_PORT = 18012
+
+DEFAULT_LIVE_BASE = f"http://127.0.0.1:{LIVE_PORT}"
 DISCLAIMER = "由 AI 生成，仅供参考，以原文为准"
+
+
+def assert_safe_base(base: str, label: str = "live-base") -> None:
+    """运行前硬护栏：HTTP 目标必须是 loopback 且端口不得为生产端口。
+
+    - 非 http(s):// 完整地址、缺主机/端口 → 拒绝；
+    - 非 127.0.0.1/localhost/::1 → 拒绝（e2e 只打本机隔离实例）；
+    - 端口命中 PRODUCTION_PORTS（8010）→ 拒绝，绝不打在产演示。
+    """
+    parsed = urlparse(base)
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if parsed.scheme not in ("http", "https") or not host or port is None:
+        raise RuntimeError(f"{label} 必须是 http://127.0.0.1:<port> 形式的完整地址，当前：{base}")
+    if host not in _LOOPBACK_HOSTS:
+        raise RuntimeError(
+            f"{label} 拒绝非 loopback 地址 {host}：e2e 仅允许本机隔离实例，"
+            "绝不对外部服务发起请求"
+        )
+    if port in PRODUCTION_PORTS:
+        raise RuntimeError(
+            f"{label} 拒绝端口 {port}：该端口是在产演示服务，e2e 绝不触碰生产；"
+            f"自管隔离实例请用 {LIVE_PORT}/{ISO_PORT}/{PROD_PORT}"
+        )
 
 # prod 通道登录用固定口令（T0-3/T0-4 安全用例）：prepare_database 为 admin
 # 预置该口令；dev 通道从不登录，不受影响。
@@ -275,11 +322,19 @@ class CaseResult:
 
 
 class Suite:
-    """Collects case outcomes and exposes convenience API helpers."""
+    """Collects case outcomes and exposes convenience API helpers.
+
+    认证模型（T0-3/T0-4 后的管理面）：管理端（documents/index/audit/users）
+    仅接受 ``Authorization: Bearer``；``tokens`` 保存登录所得令牌，
+    ``api``/``live`` 默认为已登录用户自动附加 Bearer；``bearer=False``
+    显式降级为 X-FinRAG-User 头（伪造/回退场景专用）。问答端在 dev 通道
+    保留请求头回退，bob/frozen 等未登录用户仍走 X-FinRAG-User。
+    """
 
     def __init__(self, live_base: str | None, iso_base: str):
         self.live_base = live_base.rstrip("/") if live_base else None
         self.iso_base = iso_base.rstrip("/")
+        self.tokens: dict[str, str] = {}
         self.results: list[CaseResult] = []
         self.state: dict[str, Any] = {
             "docs": {},
@@ -291,15 +346,51 @@ class Suite:
         self.started_at = time.time()
         self.setup_notes: list[str] = []
 
+    # -- auth ---------------------------------------------------------------
+
+    def login(
+        self,
+        username: str,
+        password: str,
+        *,
+        base: str | None = None,
+        timeout: float = 30,
+    ) -> Resp:
+        """POST /api/v1/auth/login；成功时把 token 存入 ``tokens``。"""
+        resp = http(
+            "POST",
+            (base or self.iso_base) + "/api/v1/auth/login",
+            json_body={"username": username, "password": password},
+            timeout=timeout,
+        )
+        if resp.ok and isinstance(resp.body, dict) and resp.body.get("token"):
+            self.tokens[username] = str(resp.body["token"])
+        return resp
+
+    def _auth_headers(self, user: str | None, bearer: bool | None) -> dict[str, str]:
+        if user is None:
+            return {}
+        attach = bearer is True or (bearer is None and user in self.tokens)
+        if attach:
+            token = self.tokens.get(user)
+            if not token:
+                raise RuntimeError(f"用户 {user} 未登录，无法附加 Bearer 令牌")
+            return {"Authorization": f"Bearer {token}"}
+        return {"X-FinRAG-User": user}
+
     # -- HTTP wrappers ------------------------------------------------------
 
-    def api(self, method: str, path: str, **kwargs: Any) -> Resp:
-        return http(method, self.iso_base + path, **kwargs)
+    def api(self, method: str, path: str, *, user: str | None = None, bearer: bool | None = None, **kwargs: Any) -> Resp:
+        headers: dict[str, str] = dict(kwargs.pop("headers", None) or {})
+        headers.update(self._auth_headers(user, bearer))
+        return http(method, self.iso_base + path, headers=headers or None, **kwargs)
 
-    def live(self, method: str, path: str, **kwargs: Any) -> Resp:
+    def live(self, method: str, path: str, *, user: str | None = None, bearer: bool | None = None, **kwargs: Any) -> Resp:
         if not self.live_base:
             raise RuntimeError("live service disabled")
-        return http(method, self.live_base + path, **kwargs)
+        headers: dict[str, str] = dict(kwargs.pop("headers", None) or {})
+        headers.update(self._auth_headers(user, bearer))
+        return http(method, self.live_base + path, headers=headers or None, **kwargs)
 
     def ask(
         self,
@@ -352,20 +443,23 @@ class Suite:
     def stats(self, user: str | None = "admin") -> Resp:
         return self.api("GET", "/api/v1/index/stats", user=user, timeout=30)
 
-    def doc_status(self, doc_id: str, user: str | None = "admin") -> Resp:
-        return self.api("GET", f"/api/v1/documents/{doc_id}/status", user=user, timeout=30)
+    def doc_status(self, doc_id: str, user: str | None = "admin", *, bearer: bool | None = None) -> Resp:
+        return self.api("GET", f"/api/v1/documents/{doc_id}/status", user=user, bearer=bearer, timeout=30)
 
-    def delete_doc(self, doc_id: str, user: str | None = "admin") -> Resp:
-        return self.api("DELETE", f"/api/v1/documents/{doc_id}", user=user, timeout=60)
+    def delete_doc(self, doc_id: str, user: str | None = "admin", *, bearer: bool | None = None) -> Resp:
+        return self.api("DELETE", f"/api/v1/documents/{doc_id}", user=user, bearer=bearer, timeout=60)
 
-    def rebuild(self, corpus_id: str = "*", user: str | None = "admin") -> Resp:
-        return self.api("POST", "/api/v1/index/rebuild", user=user, json_body={"corpus_id": corpus_id}, timeout=120)
+    def rebuild(self, corpus_id: str = "*", user: str | None = "admin", *, bearer: bool | None = None) -> Resp:
+        return self.api(
+            "POST", "/api/v1/index/rebuild", user=user, bearer=bearer,
+            json_body={"corpus_id": corpus_id}, timeout=120,
+        )
 
-    def audit(self, user: str | None = "auditor", **params: Any) -> Resp:
+    def audit(self, user: str | None = "auditor", *, bearer: bool | None = None, **params: Any) -> Resp:
         clean = {k: v for k, v in params.items() if v is not None}
         query = urlencode(clean)
         path = "/api/v1/audit/events" + (f"?{query}" if query else "")
-        return self.api("GET", path, user=user, timeout=30)
+        return self.api("GET", path, user=user, bearer=bearer, timeout=30)
 
     def create_session(self, user: str, title: str = "") -> Resp:
         return self.api("POST", "/api/v1/qa/sessions", user=user, json_body={"title": title}, timeout=30)
@@ -452,11 +546,31 @@ class ApiServer:
     未显式传入时读 FINRAG_E2E_ENV 环境变量（便于整包按 prod 跑），仍缺省 dev。
     无论档位，e2e 通道 embedding/rerank 恒为 false——安全用例只验证身份与
     API 面，不依赖 Ollama（生产向量通道由部署脚本/实测通道负责）。
+
+    隔离硬约束：
+    - 端口绝不允许 8010（在产演示）；
+    - ``db_path`` 钉死在 e2e 数据目录内的 SQLite（默认共享 finrag-e2e.db，
+      live 通道用独立副本 finrag-e2e-live.db）；
+    - 启动环境显式覆盖全部分布式后端开关（sqlite/local/local/local）并清空
+      FINRAG_ENV_FILE：继承的 shell 变量或任何 .env 都无法把 e2e 实例指向
+      PG/Qdrant/Meili/Valkey/MinIO。
     """
 
-    def __init__(self, port: int | None = None, env: str | None = None):
-        self.port = port or _free_port()
+    def __init__(
+        self,
+        port: int | None = None,
+        env: str | None = None,
+        db_path: Path | None = None,
+        log_name: str = "api.out.log",
+    ):
+        self.port = port if port is not None else _free_port()
+        if self.port in PRODUCTION_PORTS:
+            raise RuntimeError(
+                f"e2e 隔离实例拒绝使用生产端口 {self.port}（8010 为在产演示服务）"
+            )
         self.env = env if env is not None else os.environ.get("FINRAG_E2E_ENV", "dev")
+        self.db_path = Path(db_path) if db_path is not None else DB_PATH
+        self.log_path = DATA_DIR / log_name
         self.base = f"http://127.0.0.1:{self.port}"
         self.proc: subprocess.Popen[bytes] | None = None
         self.log_handle = None
@@ -465,13 +579,23 @@ class ApiServer:
         if self.proc is not None and self.proc.poll() is None:
             return
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        self.log_handle = open(SERVER_LOG, "ab")
+        (DATA_DIR / "tmp").mkdir(parents=True, exist_ok=True)
+        self.log_handle = open(self.log_path, "ab")
         env = os.environ.copy()
         env.update(
             {
                 "FINRAG_ENV": self.env,
+                # 击落可能继承的 env 文件指向（防主仓库 .env / FINRAG_ENV_FILE 泄入）。
+                "FINRAG_ENV_FILE": "",
                 "FINRAG_DATA_DIR": str(DATA_DIR),
-                "FINRAG_DB_PATH": str(DB_PATH),
+                "FINRAG_DB_PATH": str(self.db_path),
+                # e2e 恒为单机栈：绝不连 PG / Qdrant / Meili / Valkey / MinIO。
+                "FINRAG_STORE_BACKEND": "sqlite",
+                "FINRAG_INDEX_BACKEND": "local",
+                "FINRAG_QUEUE_BACKEND": "local",
+                "FINRAG_STORAGE_BACKEND": "local",
+                "FINRAG_STORAGE_LOCAL_ROOT": str(DATA_DIR / "files"),
+                "FINRAG_UPLOAD_TEMP_DIR": str(DATA_DIR / "tmp"),
                 "FINRAG_EMBEDDING_ENABLE": "false",
                 "FINRAG_RERANK_ENABLE": "false",
                 "FINRAG_BASE_URL": "http://127.0.0.1:11434/v1",
@@ -480,6 +604,14 @@ class ApiServer:
                 "FINRAG_TIMEOUT": "120",
                 "FINRAG_MAX_RETRIES": "1",
                 "FINRAG_REFUSAL_MIN_SCORE": "0.0",
+                # e2e 套件自身是单用户（admin）高频管理调用：默认 auth 60 CPM 会被
+                # 套件耗尽，把 QA 面用例误伤成 429（round2 QA-10..14/PERS-01）。
+                # 放宽认证限流仅为隔离实例配置；匿名 QPM 保持默认 10，SEC-06 的
+                # 匿名限流用例不受影响；限流机制本体由单测覆盖。
+                "FINRAG_RATE_LIMIT_AUTH_CPM": "2000",
+                # 共享 venv 里 finrag-saturn 是主仓库的 editable 安装；
+                # 子进程必须以本 worktree 的 src 为准（绝对路径，覆盖继承值）。
+                "PYTHONPATH": str(ROOT / "src"),
                 "NO_PROXY": "127.0.0.1,localhost",
                 "no_proxy": "127.0.0.1,localhost",
             }
@@ -538,7 +670,7 @@ class ApiServer:
 
     def log_tail(self, lines: int = 25) -> str:
         try:
-            text = SERVER_LOG.read_text(encoding="utf-8", errors="replace")
+            text = self.log_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
         return "\n".join(text.splitlines()[-lines:])
@@ -566,9 +698,26 @@ def reset_environment() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     FIXTURES.mkdir(parents=True, exist_ok=True)
     REPORTS.mkdir(parents=True, exist_ok=True)
-    for suffix in ("", "-wal", "-shm"):
-        Path(str(DB_PATH) + suffix).unlink(missing_ok=True)
+    for db in (DB_PATH, LIVE_DB_PATH):
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(db) + suffix).unlink(missing_ok=True)
     SERVER_LOG.unlink(missing_ok=True)
+    (DATA_DIR / "api-prod.out.log").unlink(missing_ok=True)
+    (DATA_DIR / "api-live.out.log").unlink(missing_ok=True)
+
+
+def clone_database(src: Path, dst: Path) -> None:
+    """在线一致性复制 e2e SQLite（sqlite3 backup API，正确处理 WAL）。"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        Path(str(dst) + suffix).unlink(missing_ok=True)
+    source = sqlite3.connect(str(src))
+    target = sqlite3.connect(str(dst))
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
 
 
 def prepare_database() -> None:
@@ -585,8 +734,11 @@ def prepare_database() -> None:
         store.save_user(User(id="bob", username="bob", dept="risk", role=""))
         store.save_user(User(id="auditor", username="auditor", role="auditor"))
         store.save_user(User(id="frozen", username="frozen", role="analyst", disabled=True))
-        # prod 通道登录用例需要可登录账号；dev 通道不登录，预置口令无副作用。
-        store.set_password("admin", hash_password(LOGIN_PASSWORD))
+        # 管理端仅接受 Bearer 会话：admin(sysadmin)/auditor(auditor) 供登录取证；
+        # alice(analyst) 预置口令用于验证「角色不允许登录」的 fail-closed 边界
+        # （口令合法但角色被拒 → 403 role_not_allowed，而非 401 口令错误）。
+        for username in ("admin", "alice", "auditor"):
+            store.set_password(username, hash_password(LOGIN_PASSWORD))
         store.add_grant(
             PermissionGrant(
                 subject="analyst",
