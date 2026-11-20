@@ -29,7 +29,7 @@ from fastapi import Depends, Header, HTTPException, Request
 
 from finrag_saturn.bootstrap import Container, build_container
 from finrag_saturn.config import Settings
-from finrag_saturn.core.exceptions import AuthenticationError
+from finrag_saturn.core.exceptions import AuthenticationError, PermissionDeniedError
 from finrag_saturn.services.auth_service import SCOPE_FULL
 from finrag_saturn.types import AuthSession, User
 
@@ -41,6 +41,21 @@ SESSION_COOKIE_NAME = "finrag_session"
 
 # prod 无凭证请求的合成匿名身份；bootstrap 预置 role=anonymous 的公开级 grant。
 ANONYMOUS_ROLE = "anonymous"
+
+# 会话归属豁免：sysadmin 可跨用户管理会话（三权分立下的运维通道）。
+SESSION_OWNER_EXEMPT_ROLE = "sysadmin"
+
+
+def ensure_session_owner(container: Container, session_id: str, user: User) -> None:
+    """校验会话归属（F-07 IDOR 防护）：仅会话属主与 sysadmin 可操作。
+
+    ``/api/v1/qa/sessions`` 各端点与 ``/api/v1/qa/ask``、``/qa/stream`` 的
+    ``session_id`` 通道共用此校验——否则任意身份可携带他人会话 ID 经
+    单轮问答入口读写他人会话历史。
+    """
+    session = container.sessions.get(session_id)
+    if session.user_id != user.id and user.role != SESSION_OWNER_EXEMPT_ROLE:
+        raise PermissionDeniedError("只能访问自己的会话")
 
 
 def get_container() -> Container:

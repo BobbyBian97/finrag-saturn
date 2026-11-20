@@ -78,6 +78,8 @@ class DistributedChunkSource(Protocol):
 
     def count_documents(self, corpus_id: str | None = None) -> int: ...
 
+    def count_indexed_documents(self, corpus_id: str | None = None) -> int: ...
+
     def count_chunks(self, corpus_id: str | None = None) -> int: ...
 
     def save_index_stats(self, stats: IndexStats) -> None: ...
@@ -391,9 +393,10 @@ class DistributedIndex:
         )
 
     def _refresh_stats(self, corpus_id: str) -> IndexStats:
+        # 与 HybridIndex 相同的索引口径（e2e IDX-04）：仅统计有切片的文档。
         return IndexStats(
             corpus_id=corpus_id or "*",
-            doc_count=self.store.count_documents(corpus_id or None),
+            doc_count=self.store.count_indexed_documents(corpus_id or None),
             chunk_count=self.store.count_chunks(corpus_id or None),
             phase="indexed",
             updated_at=None,

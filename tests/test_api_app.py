@@ -243,3 +243,47 @@ def test_api_error_mapping(api) -> None:
         client.get(f"/api/v1/qa/sessions/{session_id}/messages", headers=other).status_code
         == 403
     )
+
+
+def test_ask_with_foreign_session_id_denied(api) -> None:
+    """/qa/ask 携带他人 session_id 必须拒绝（IDOR，e2e SES-08）。
+
+    会话端点早有属主校验，但单轮问答入口曾直接把消息写入他人会话——
+    修复后 ask/stream 与 sessions 端点共用 ensure_session_owner。
+    """
+    client, _, _, tokens = api
+    admin = _admin(tokens)
+    session = client.post("/api/v1/qa/sessions", json={"title": "私有"}, headers=admin)
+    session_id = session.json()["id"]
+
+    other = {"X-FinRAG-User": "hacker"}
+    hijack = client.post(
+        "/api/v1/qa/ask",
+        json={"question": "营业收入是多少？", "session_id": session_id},
+        headers=other,
+    )
+    assert hijack.status_code == 403
+    assert hijack.json()["code"] == "PermissionDeniedError"
+
+    # 非属主的流式入口同样拒绝。
+    with client.stream(
+        "POST",
+        "/api/v1/qa/stream",
+        json={"question": "营业收入是多少？", "session_id": session_id},
+        headers=other,
+    ) as response:
+        assert response.status_code == 403
+
+    # 会话历史保持 0 条：越权请求未留下任何写入。
+    messages = client.get(
+        f"/api/v1/qa/sessions/{session_id}/messages", headers=admin
+    ).json()
+    assert messages == []
+
+    # 未知会话 id 在 ask 通道上仍表现为 404（与 sessions 端点一致）。
+    missing = client.post(
+        "/api/v1/qa/ask",
+        json={"question": "营业收入是多少？", "session_id": "no-such-session"},
+        headers=admin,
+    )
+    assert missing.status_code == 404

@@ -694,6 +694,22 @@ class SqliteStore:
             rows = self._query("SELECT COUNT(*) AS n FROM documents")
         return int(rows[0]["n"])
 
+    def count_indexed_documents(self, corpus_id: str | None = None) -> int:
+        """索引口径文档数：只统计已产生切片（已入索引）的文档。
+
+        登记但解析失败（parse_status=failed、无切片行）的文档不属于索引
+        内容，不得出现在 /index/stats 或 rebuild 响应里——否则接入失败后
+        重建会让同一语料的 doc_count 在两个管理端点间漂移（e2e IDX-04）。
+        """
+        if corpus_id:
+            rows = self._query(
+                "SELECT COUNT(DISTINCT doc_id) AS n FROM chunks WHERE corpus_id = ?",
+                (corpus_id,),
+            )
+        else:
+            rows = self._query("SELECT COUNT(DISTINCT doc_id) AS n FROM chunks")
+        return int(rows[0]["n"])
+
     def count_chunks(self, corpus_id: str | None = None) -> int:
         if corpus_id:
             rows = self._query(
