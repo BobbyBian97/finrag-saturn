@@ -161,6 +161,42 @@ def test_users_and_security_fields(store) -> None:
         store.record_login_failure("ghost", max_failures=3, lock_minutes=1)
 
 
+def test_totp_fields_lifecycle(store) -> None:
+    """T3：users.totp_* 列（t3t0001）读写与重放锚点单调推进。"""
+    store.save_user(User(id="u1", username="alice", role="sysadmin"))
+    assert store.get_user_totp("u1") == {
+        "totp_secret": None,
+        "totp_enabled": False,
+        "totp_confirmed_at": None,
+        "totp_last_step": None,
+    }
+    assert store.get_user_totp("ghost") is None
+
+    store.set_user_totp_secret("u1", "KRSXG5CT")
+    state = store.get_user_totp("u1")
+    assert state["totp_secret"] == "KRSXG5CT" and not state["totp_enabled"]
+
+    # 同一步只允许确认一次；低步不可回写。
+    assert store.confirm_user_totp("u1", confirmed_at="t0", last_step=100) is True
+    assert store.confirm_user_totp("u1", confirmed_at="t1", last_step=100) is False
+    state = store.get_user_totp("u1")
+    assert state["totp_enabled"] and state["totp_confirmed_at"] == "t0"
+    assert state["totp_last_step"] == 100
+
+    assert store.advance_totp_last_step("u1", 101) is True
+    assert store.advance_totp_last_step("u1", 101) is False
+    assert store.advance_totp_last_step("u1", 50) is False
+
+    store.disable_user_totp("u1")
+    assert store.get_user_totp("u1")["totp_secret"] is None
+    assert store.get_user_totp("u1")["totp_enabled"] is False
+
+    with pytest.raises(NotFoundError):
+        store.set_user_totp_secret("ghost", "x")
+    with pytest.raises(NotFoundError):
+        store.disable_user_totp("ghost")
+
+
 def test_auth_sessions_lifecycle(store) -> None:
     store.save_user(User(id="u1", username="alice"))
     moment = datetime.now(timezone.utc)

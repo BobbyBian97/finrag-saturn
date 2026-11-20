@@ -130,7 +130,11 @@ CREATE TABLE IF NOT EXISTS users (
     must_change_password INTEGER NOT NULL DEFAULT 0,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
     locked_until TEXT,
-    last_login_at TEXT
+    last_login_at TEXT,
+    totp_secret TEXT,
+    totp_enabled INTEGER NOT NULL DEFAULT 0,
+    totp_confirmed_at TEXT,
+    totp_last_step INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS password_history (
@@ -248,6 +252,11 @@ class SqliteStore:
             ("failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
             ("locked_until", "TEXT"),
             ("last_login_at", "TEXT"),
+            # T3 TOTP：老库无 migration 体系，启动时幂等补列（值语义同建表默认）。
+            ("totp_secret", "TEXT"),
+            ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("totp_confirmed_at", "TEXT"),
+            ("totp_last_step", "INTEGER"),
         ):
             if name not in user_columns:
                 self._conn.execute(f"ALTER TABLE users ADD COLUMN {name} {decl}")
@@ -946,6 +955,76 @@ class SqliteStore:
             "last_login_at = COALESCE(?, last_login_at) WHERE id = ?",
             (last_login_at, user_id),
         )
+
+    # ---- TOTP 双因素（T3）----
+    # 安全说明：totp_secret 以 base32 明文落库（项目无既有加密设施；
+    # 不自创弱加密）。风险与缓解见服务层注释——泄露该列 + 持续口令才
+    # 可伪造动态码，列值绝不回显到日志/审计/普通查询。
+
+    def get_user_totp(self, user_id: str) -> dict[str, Any] | None:
+        rows = self._query(
+            "SELECT totp_secret, totp_enabled, totp_confirmed_at, totp_last_step "
+            "FROM users WHERE id = ?",
+            (user_id,),
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "totp_secret": row["totp_secret"],
+            "totp_enabled": bool(row["totp_enabled"]),
+            "totp_confirmed_at": row["totp_confirmed_at"],
+            "totp_last_step": (
+                int(row["totp_last_step"])
+                if row["totp_last_step"] is not None
+                else None
+            ),
+        }
+
+    def set_user_totp_secret(self, user_id: str, secret: str) -> None:
+        """enroll/重新 enroll：写入新密钥并复位启用状态与重放锚点。"""
+        cur = self._execute(
+            "UPDATE users SET totp_secret = ?, totp_enabled = 0, "
+            "totp_confirmed_at = NULL, totp_last_step = NULL WHERE id = ?",
+            (secret, user_id),
+        )
+        if cur.rowcount == 0:
+            raise NotFoundError(f"用户不存在：{user_id}")
+
+    def confirm_user_totp(
+        self, user_id: str, *, confirmed_at: str, last_step: int
+    ) -> bool:
+        """验证成功即启用；同一步只能确认一次（条件更新防并发重放）。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET totp_enabled = 1, totp_confirmed_at = ?, "
+                "totp_last_step = ? WHERE id = ? "
+                "AND (totp_last_step IS NULL OR totp_last_step < ?)",
+                (confirmed_at, last_step, user_id, last_step),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def disable_user_totp(self, user_id: str) -> None:
+        """禁用并清空密钥（含 confirmed_at 与重放锚点）。"""
+        cur = self._execute(
+            "UPDATE users SET totp_secret = NULL, totp_enabled = 0, "
+            "totp_confirmed_at = NULL, totp_last_step = NULL WHERE id = ?",
+            (user_id,),
+        )
+        if cur.rowcount == 0:
+            raise NotFoundError(f"用户不存在：{user_id}")
+
+    def advance_totp_last_step(self, user_id: str, step: int) -> bool:
+        """重放锚点单调推进：仅当 step 严格大于现存锚点才更新。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE users SET totp_last_step = ? WHERE id = ? "
+                "AND (totp_last_step IS NULL OR totp_last_step < ?)",
+                (step, user_id, step),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
 
     def add_password_history(
         self,

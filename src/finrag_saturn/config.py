@@ -72,6 +72,7 @@ _BOOL_FIELDS = frozenset({
     "chunk_context_prefix_enable",
     "chunk_keep_table_whole",
     "stream_enable",
+    "totp_enable",
 })
 _STORAGE_BACKENDS = frozenset({"local", "minio"})
 _STORE_BACKENDS = frozenset({"sqlite", "postgres"})
@@ -186,6 +187,11 @@ class Settings:
     auth_mode: str = "local"  # local | sso（TQ-6）
     audit_retention_days: int = 180
     disclaimer_text: str = "由 AI 生成，仅供参考，以原文为准"
+
+    # T3 TOTP 双因素（RFC 6238）：默认关闭；仅 sysadmin/secadmin 可绑定。
+    # 关闭时登录/接口行为与现状逐字节一致（不产生任何 TOTP 查询）。
+    totp_enable: bool = False
+    totp_issuer: str = "FinRAG-Saturn"  # otpauth 展示名（管理端绑定用）
 
     # 认证与会话（等保三级；.env.example 注明的下限不得调低）
     auth_session_hours: int = 8
