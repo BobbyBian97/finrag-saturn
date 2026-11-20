@@ -10,7 +10,11 @@ SQLite database are used for mutating tests so the running demo is never altered
   本地文件存储），并清空 FINRAG_ENV_FILE，绝不连 PG/Qdrant/Meili/Valkey/MinIO，
   也绝不复用主仓库 .env；
 - 默认自管 live 通道实例跑在 127.0.0.1:18010（独立 SQLite 副本），隔离实例
-  18011、prod 通道实例 18012，与生产 8010 物理分离。
+  18011、prod 通道实例 18012，与生产 8010 物理分离；
+- 档位（dev/prod）只认 run.py ``--e2e-env`` 显式传参：shell 继承的
+  FINRAG_E2E_ENV 一律忽略（``normalize_e2e_env``/``ApiServer`` 均不读环境
+  变量），残留变量不能静默把隔离实例翻成 prod 档。护栏本身由
+  ``tests/test_e2e_guardrails.py`` 单测锚定。
 """
 from __future__ import annotations
 
@@ -76,6 +80,30 @@ def assert_safe_base(base: str, label: str = "live-base") -> None:
             f"{label} 拒绝端口 {port}：该端口是在产演示服务，e2e 绝不触碰生产；"
             f"自管隔离实例请用 {LIVE_PORT}/{ISO_PORT}/{PROD_PORT}"
         )
+
+
+# e2e 档位（T0-3/T0-4）：只认 run.py --e2e-env 显式传参，默认 dev；
+# shell 继承的 FINRAG_E2E_ENV 一律忽略——残留变量不能静默把隔离实例
+# 翻成 prod 档（仍 SQLite/独立端口，但整包行为会变，故必须显式）。
+E2E_ENV_PROFILES = ("dev", "prod")
+
+
+def normalize_e2e_env(value: str | None) -> str:
+    """校验并归一 e2e 档位（纯函数，不读任何环境变量）。
+
+    - ``None`` → "dev"（默认档位）；
+    - 大小写不敏感（"PROD" 归一为 "prod"）；
+    - 非法取值 fail-fast 拒绝，整包按 prod 跑必须显式传 ``--e2e-env prod``。
+    """
+    if value is None:
+        return "dev"
+    normalized = str(value).strip().lower()
+    if normalized not in E2E_ENV_PROFILES:
+        raise RuntimeError(
+            f"e2e 档位只能是 {'/'.join(E2E_ENV_PROFILES)}，当前：{value!r}；"
+            "整包按 prod 跑必须显式传 --e2e-env prod（shell 的 FINRAG_E2E_ENV 不生效）"
+        )
+    return normalized
 
 # prod 通道登录用固定口令（T0-3/T0-4 安全用例）：prepare_database 为 admin
 # 预置该口令；dev 通道从不登录，不受影响。
@@ -543,7 +571,9 @@ class ApiServer:
 
     - "dev"（默认）：保留 X-FinRAG-User 回退，既有用例全部基于此档；
     - "prod"：fail-closed 身份矩阵 + 匿名公开级授权，用于 prod 通道安全用例。
-    未显式传入时读 FINRAG_E2E_ENV 环境变量（便于整包按 prod 跑），仍缺省 dev。
+    档位只认构造参数显式传入（run.py 由 --e2e-env 传参）；缺省一律 dev，
+    **绝不读 shell 继承的 FINRAG_E2E_ENV**——残留变量不能静默翻转整包档位，
+    整包按 prod 跑必须显式 ``--e2e-env prod``（启动横幅会打印生效档位）。
     无论档位，e2e 通道 embedding/rerank 恒为 false——安全用例只验证身份与
     API 面，不依赖 Ollama（生产向量通道由部署脚本/实测通道负责）。
 
@@ -568,19 +598,22 @@ class ApiServer:
             raise RuntimeError(
                 f"e2e 隔离实例拒绝使用生产端口 {self.port}（8010 为在产演示服务）"
             )
-        self.env = env if env is not None else os.environ.get("FINRAG_E2E_ENV", "dev")
+        # 显式档位：构造传参 → normalize_e2e_env（非法值 fail-fast）；
+        # 缺省 dev。不再读 os.environ 的 FINRAG_E2E_ENV（shell 残留变量无效）。
+        self.env = normalize_e2e_env(env)
         self.db_path = Path(db_path) if db_path is not None else DB_PATH
         self.log_path = DATA_DIR / log_name
         self.base = f"http://127.0.0.1:{self.port}"
         self.proc: subprocess.Popen[bytes] | None = None
         self.log_handle = None
 
-    def start(self, timeout: float = 40) -> None:
-        if self.proc is not None and self.proc.poll() is None:
-            return
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        (DATA_DIR / "tmp").mkdir(parents=True, exist_ok=True)
-        self.log_handle = open(self.log_path, "ab")
+    def build_subprocess_env(self) -> dict[str, str]:
+        """构造 e2e 子进程环境（纯函数语义：只依赖 self/常量，无任何 I/O）。
+
+        单测（tests/test_e2e_guardrails.py）直接调用本方法锚定：
+        单机栈钉死、FINRAG_ENV_FILE 击落、auth_cpm=2000 仅此子进程生效
+        （生产默认 60 由 finrag_saturn.config.Settings 锚定，不受影响）。
+        """
         env = os.environ.copy()
         env.update(
             {
@@ -616,6 +649,15 @@ class ApiServer:
                 "no_proxy": "127.0.0.1,localhost",
             }
         )
+        return env
+
+    def start(self, timeout: float = 40) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        (DATA_DIR / "tmp").mkdir(parents=True, exist_ok=True)
+        self.log_handle = open(self.log_path, "ab")
+        env = self.build_subprocess_env()
         self.proc = subprocess.Popen(
             [
                 sys.executable,

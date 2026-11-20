@@ -4,12 +4,16 @@
     .venv\\Scripts\\python.exe tests\\client_e2e\\run.py
     .venv\\Scripts\\python.exe tests\\client_e2e\\run.py --no-live
     .venv\\Scripts\\python.exe tests\\client_e2e\\run.py --live-base http://127.0.0.1:9000
+    .venv\\Scripts\\python.exe tests\\client_e2e\\run.py --e2e-env prod
 
 隔离硬护栏（R4/T3）：
 - 绝不触碰在产演示（127.0.0.1:8010）：任何通道端口与 --live-base 都先经
   ``support.assert_safe_base`` 校验，命中 8010/非 loopback 直接终止；
 - 不再提供 --start-live：deploy/start-api.ps1 硬编码主仓库根目录与 8010，
   从测试编排里拉起它会指向生产配置，一律改为自管隔离实例；
+- 档位显式化：整包应用档位只认 ``--e2e-env`` 传参（默认 dev）；shell 继承
+  的 FINRAG_E2E_ENV 一律忽略并在启动横幅提示——残留变量不能静默把隔离
+  实例翻成 prod 档（prod 通道实例仍固定显式 env="prod"，见下）；
 - 流程：重置 e2e 数据库 → 生成确定性语料 → 播种用户/授权 → 启动隔离 API
   （127.0.0.1:18011）→ 执行隔离全量用例 → 启动 prod 通道隔离实例
   （127.0.0.1:18012，共享 e2e SQLite，T0-3/T0-4 fail-closed 安全用例）→
@@ -23,6 +27,7 @@ import argparse
 import os
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -32,6 +37,19 @@ if str(HERE) not in sys.path:
 import cases  # noqa: E402
 import report  # noqa: E402
 import support  # noqa: E402
+
+
+def resolve_e2e_env(cli_value: str | None, environ: Mapping[str, str]) -> tuple[str, str | None]:
+    """显式档位解析（纯函数，单测锚定 tests/test_e2e_guardrails.py）。
+
+    返回 ``(生效档位, 被忽略的 FINRAG_E2E_ENV 残留值或 None)``：
+    - 生效档位只来自 CLI 传参（``--e2e-env``），缺省 dev；
+    - ``environ`` 中的 FINRAG_E2E_ENV **只用于提示已被忽略**，绝不参与
+      档位决策——残留变量不能静默把隔离实例翻成 prod 档。
+    """
+    profile = support.normalize_e2e_env(cli_value)
+    ignored = environ.get("FINRAG_E2E_ENV")
+    return profile, ignored
 
 
 def _reachable(base: str) -> bool:
@@ -73,7 +91,20 @@ def main() -> int:
         help="外部在线实例地址；必须 loopback 且非 8010。缺省时自管启动 127.0.0.1:18010 隔离实例",
     )
     parser.add_argument("--no-live", action="store_true", help="跳过在线实例测试")
+    parser.add_argument(
+        "--e2e-env",
+        choices=support.E2E_ENV_PROFILES,
+        default="dev",
+        help=(
+            "整包应用档位（显式传参才生效，默认 dev）：prod = 隔离/在线通道也按"
+            " fail-closed 身份矩阵跑。shell 继承的 FINRAG_E2E_ENV 一律忽略"
+        ),
+    )
     args = parser.parse_args()
+
+    # 档位显式化（P2 修复）：只认 --e2e-env；FINRAG_E2E_ENV 残留变量仅提示、
+    # 绝不生效，避免 shell 环境静默把隔离实例翻成 prod 档。
+    e2e_env, ignored_env = resolve_e2e_env(args.e2e_env, os.environ)
 
     notes: list[str] = []
     support.reset_environment()
@@ -86,6 +117,12 @@ def main() -> int:
         "隔离护栏生效：e2e 仅连本机隔离实例（SQLite 单机栈，绝不连 PG/Qdrant/Meili/Valkey/MinIO）；"
         f"任何通道拒绝 8010（在产演示端口 {sorted(support.PRODUCTION_PORTS)}）"
     )
+    if ignored_env is not None:
+        notes.append(
+            f"忽略 shell 继承的 FINRAG_E2E_ENV={ignored_env!r}：档位只认 --e2e-env 显式传参"
+            f"（本次生效 {e2e_env}），残留变量不能静默翻转隔离实例档位"
+        )
+    notes.append(f"e2e 生效档位：{e2e_env}（--e2e-env 显式传参；prod 通道实例固定 env=prod）")
 
     external_live: str | None = None
     self_live = False
@@ -102,13 +139,24 @@ def main() -> int:
         self_live = True
 
     iso_port = _pick_port(support.ISO_PORT, notes)
-    server = support.ApiServer(port=iso_port, log_name="api.out.log")
+    server = support.ApiServer(port=iso_port, env=e2e_env, log_name="api.out.log")
     notes.append(f"隔离实例：{server.base}（端口 {server.port}，独立 SQLite {support.DB_PATH}）")
     if self_live:
         notes.append(
             f"未指定 --live-base：在线通道将自管隔离实例 127.0.0.1:{support.LIVE_PORT}"
             f"（独立 SQLite 副本 {support.LIVE_DB_PATH}，语料快照取自隔离实例跑完状态）"
         )
+    # 启动横幅：生效档位 + 隔离端口一览（8010 在产演示绝不触碰）。
+    env_hint = (
+        f"忽略 shell FINRAG_E2E_ENV={ignored_env!r}"
+        if ignored_env is not None
+        else "--e2e-env 未传，默认 dev"
+    )
+    print(
+        f"生效档位：{e2e_env}（{env_hint}）；"
+        f"隔离端口 iso={iso_port}/prod={support.PROD_PORT}/live={support.LIVE_PORT}"
+        "（生产 8010 绝不触碰）"
+    )
     print("启动隔离 API …")
     server.start()
     print(f"隔离 API 已就绪：{server.base}")
@@ -136,7 +184,7 @@ def main() -> int:
         cases.run_all(suite, fixtures, server)
 
         # T0-3/T0-4 prod 通道：fail-closed 身份 + API 面安全用例（共享同一 e2e
-        # SQLite；FINRAG_E2E_ENV=prod 可整包按 prod 跑，默认仅此段走 prod）。
+        # SQLite；此段固定显式 env="prod"，整包按 prod 跑则用 --e2e-env prod）。
         print("\n--- 安全（prod 通道）---")
         prod_port = _pick_port(support.PROD_PORT, notes)
         prod_server = support.ApiServer(port=prod_port, env="prod", log_name="api-prod.out.log")
@@ -158,6 +206,7 @@ def main() -> int:
                 live_port = _pick_port(support.LIVE_PORT, notes)
                 live_server = support.ApiServer(
                     port=live_port,
+                    env=e2e_env,
                     db_path=support.LIVE_DB_PATH,
                     log_name="api-live.out.log",
                 )
@@ -174,6 +223,8 @@ def main() -> int:
         print("\n收到中断，停止测试并生成已完成的报告 …")
     finally:
         env = support.environment_info(live_base_final, server.base)
+        env["e2e_env"] = e2e_env
+        env["e2e_env_ignored_shell"] = ignored_env if ignored_env is not None else "(无残留)"
         env["chat_model"] = "qwen2.5-8k (Ollama OpenAI-compatible)"
         env["embedding"] = "disabled"
         env["rerank"] = "disabled"
