@@ -340,6 +340,15 @@ class DocumentStore(Protocol):
         ...
 
     def count_documents(self, corpus_id: str | None = None) -> int:
+        """登记文档行数（含解析失败登记；持久层行计数口径）。"""
+        ...
+
+    def count_indexed_documents(self, corpus_id: str | None = None) -> int:
+        """索引口径文档数：仅统计已产生切片（已入索引）的文档。
+
+        /index/stats 与 rebuild 响应统一采用此口径，避免接入失败登记行
+        让同一语料的 doc_count 在两个管理端点间漂移（e2e IDX-04）。
+        """
         ...
 
 

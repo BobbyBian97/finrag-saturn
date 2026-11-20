@@ -187,9 +187,11 @@ class HybridIndex(Indexer):
             return stats
 
     def _refresh_stats(self, corpus_id: str) -> IndexStats:
+        # doc_count 用索引口径（有切片的文档数，e2e IDX-04）：接入失败登记行
+        # 不属于索引内容，避免 stats 与 rebuild 在失败接入后互相漂移。
         return IndexStats(
             corpus_id=corpus_id or "*",
-            doc_count=self.store.count_documents(corpus_id or None),
+            doc_count=self.store.count_indexed_documents(corpus_id or None),
             chunk_count=self.store.count_chunks(corpus_id or None),
             phase="indexed",
             updated_at=None,

@@ -651,8 +651,8 @@ def _appendix_section(server_log_tail: str, report_name: str) -> str:
       <div class="card pad">
         <p><b>复现命令：</b></p>
         <pre>python tests/client_e2e/run.py</pre>
-        <p><b>可选参数：</b> <code>--no-live</code>（跳过在线实例）、<code>--start-live</code>（在线实例未启动时调用 deploy/start-api.ps1）、<code>--live-base URL</code>。</p>
-        <p><b>产物：</b>本报告 <code>{esc(report_name)}</code>；隔离数据库 <code>data/e2e/finrag-e2e.db</code>；测试语料 <code>data/e2e/fixtures/</code>；服务端日志 <code>data/e2e/api.out.log</code>。</p>
+        <p><b>可选参数：</b> <code>--no-live</code>（跳过在线实例）、<code>--live-base URL</code>（受控外部在线实例；必须 loopback 且非 8010，缺省自管隔离实例 127.0.0.1:18010）。</p>
+        <p><b>产物：</b>本报告 <code>{esc(report_name)}</code>；隔离数据库 <code>data/e2e/finrag-e2e.db</code>；在线通道副本 <code>data/e2e/finrag-e2e-live.db</code>；测试语料 <code>data/e2e/fixtures/</code>；服务端日志 <code>data/e2e/api*.log</code>。</p>
         {log_block}
       </div>
     </section>

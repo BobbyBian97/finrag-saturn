@@ -8,7 +8,11 @@ from collections.abc import Iterator
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 
-from finrag_saturn.api.deps import get_container, get_current_user
+from finrag_saturn.api.deps import (
+    ensure_session_owner,
+    get_container,
+    get_current_user,
+)
 from finrag_saturn.api.schemas import (
     AskRequest,
     AskResponse,
@@ -63,6 +67,10 @@ def ask(
     container: Container = Depends(get_container),
 ) -> AskResponse:
     """单轮问答（携带 session_id 时复用会话历史）。"""
+    if payload.session_id is not None:
+        # IDOR 防护：经单轮入口携带他人会话 ID 与会话端点同罪，必须校验归属
+        #（不存在 → 404；非属主 → 403；sysadmin 运维豁免）。
+        ensure_session_owner(container, payload.session_id, user)
     answer = container.qa.ask(
         payload.question,
         user,
@@ -93,6 +101,9 @@ def ask_stream(
 
     同步生成器交由 Starlette 线程池消费，不阻塞事件循环。
     """
+    if payload.session_id is not None:
+        # 与 /ask 相同的 IDOR 防护：流式入口不得绕过会话归属校验。
+        ensure_session_owner(container, payload.session_id, user)
     disclaimer = container.settings.disclaimer_text
     session_id = payload.session_id
 
