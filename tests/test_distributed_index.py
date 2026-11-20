@@ -207,6 +207,16 @@ class FakeStore:
             return sum(1 for d in self.documents.values() if d.corpus_id == corpus_id)
         return len(self.documents)
 
+    def count_indexed_documents(self, corpus_id: str | None = None) -> int:
+        # 索引口径（e2e IDX-04）：只统计已产生切片的文档。
+        doc_ids = {c.doc_id for c, _, _, _ in self.rows.values()}
+        if corpus_id:
+            return sum(
+                1 for d in self.documents.values()
+                if d.corpus_id == corpus_id and d.id in doc_ids
+            )
+        return sum(1 for d in self.documents.values() if d.id in doc_ids)
+
     def count_chunks(self, corpus_id: str | None = None) -> int:
         if corpus_id:
             return sum(1 for _, c, _, _ in self.rows.values() if c == corpus_id)

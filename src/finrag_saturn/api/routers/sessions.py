@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends
 
-from finrag_saturn.api.deps import get_container, get_current_user
+from finrag_saturn.api.deps import ensure_session_owner, get_container, get_current_user
 from finrag_saturn.api.schemas import (
     AskRequest,
     AskResponse,
@@ -13,18 +13,15 @@ from finrag_saturn.api.schemas import (
     to_ask_response,
 )
 from finrag_saturn.bootstrap import Container
-from finrag_saturn.core.exceptions import PermissionDeniedError
-from finrag_saturn.core.security.authz import RoleBasedAuthorizer
 from finrag_saturn.types import Session, User
 
 router = APIRouter(prefix="/api/v1/qa/sessions", tags=["sessions"])
 
 
 def _ensure_owner(container: Container, session_id: str, user: User) -> Session:
-    session = container.sessions.get(session_id)
-    if session.user_id != user.id and user.role != RoleBasedAuthorizer.ADMIN_ROLE:
-        raise PermissionDeniedError("只能访问自己的会话")
-    return session
+    """归属校验 + 取回会话（不存在的 404 由 ``container.sessions.get`` 抛出）。"""
+    ensure_session_owner(container, session_id, user)
+    return container.sessions.get(session_id)
 
 
 @router.post("", response_model=SessionOut)
