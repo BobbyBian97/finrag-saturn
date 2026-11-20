@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import inspect
 import time
 from typing import Any
 
@@ -22,6 +23,20 @@ from finrag_saturn.core.ingest.formats import UPLOAD_FORMATS
 from finrag_saturn.ui import browser_state, theme
 from finrag_saturn.ui.api_client import api_error_message, api_request
 from finrag_saturn.ui.components import admin_ui, brand
+from finrag_saturn.ui.monitor_view import (
+    HELP_MARKDOWN,
+    build_waterfall,
+    chain_flows_html,
+    extract_stage_metrics,
+    glossary_rows,
+    metric_chart_rows,
+    metric_table_rows,
+    monitor_css,
+    stage_overlay,
+    trace_rows,
+    trace_table_rows,
+    waterfall_html,
+)
 
 _SUPPORTED = sorted(UPLOAD_FORMATS)
 _DATA_LEVELS = ("internal", "public", "sensitive")
@@ -64,6 +79,7 @@ _NAV_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...]], ...] = (
     ),
     ("就绪", "让知识可被检索", (("index", "索引状态", ":material/layers:"),)),
     ("质量", "证明问答可信", (("eval", "评测看板", ":material/query_stats:"),)),
+    ("观测", "看清问答链路的每一步", (("monitor", "链路监控", ":material/monitoring:"),)),
     ("反馈", "回看真实问答", (("audit", "审计检索", ":material/manage_search:"),)),
     (
         "安全",
@@ -74,9 +90,9 @@ _NAV_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...]], ...] = (
 
 # 双层限制的前端一半：服务端按角色鉴权，UI 同时过滤导航并校验 dispatch。
 _ROLE_PAGES: dict[str, frozenset[str]] = {
-    "sysadmin": frozenset({"ingest", "documents", "index", "eval"}),
+    "sysadmin": frozenset({"ingest", "documents", "index", "eval", "monitor"}),
     "secadmin": frozenset({"users"}),
-    "auditor": frozenset({"audit"}),
+    "auditor": frozenset({"audit", "monitor"}),
 }
 _ROLE_DEFAULT_PAGE = {
     "sysadmin": "ingest",
@@ -2492,6 +2508,165 @@ def _users_page(settings: Settings, user: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 链路监控（观测）
+# ---------------------------------------------------------------------------
+def _monitor_page(settings: Settings, user: str) -> None:
+    token = str(st.session_state.get("admin_token") or "")
+    admin_ui.render_page_header(
+        "观测 · OBSERVABILITY / 07",
+        "链路监控",
+        "看清问答全链路的阶段耗时、慢点与缺失点位。",
+    )
+    admin_ui.render_impact(
+        "链路监控回看问答端的真实请求：每个阶段的耗时与缺失点位一目了然，"
+        "用于定位变慢或答不出的环节。监控未开启时不会采集任何数据。"
+    )
+    status, payload = api_request(settings, "GET", "/api/v1/monitor/status", token=token)
+    if status != 200:
+        st.error(api_error_message(payload))
+        return
+    if not payload.get("enabled"):
+        st.info("链路监控未启用（FINRAG_MONITORING_ENABLE=false）。")
+        return
+    slow_ms = int(payload.get("slow_ms") or 0)
+    st.caption(
+        f"环境 {payload.get('env')} · 采样率 {payload.get('sample_rate')} · 慢阈值 {slow_ms} ms · "
+        f"缓存链路 {payload.get('trace_count')} 条 · Prometheus {payload.get('prometheus_path')}"
+    )
+
+    # 「最近链路」快照 + 手动刷新：仅在首次进入或点击刷新时请求，
+    # 其余 rerun 复用快照，保证表格行号与 trace_id 的映射稳定。
+    if "fsm_traces" not in st.session_state:
+        status, payload = api_request(
+            settings, "GET", "/api/v1/monitor/traces", token=token, params={"limit": 100}
+        )
+        if status != 200:
+            st.error(api_error_message(payload))
+            return
+        st.session_state["fsm_traces"] = (
+            payload.get("traces", []) if isinstance(payload, dict) else []
+        )
+    if "fsm_table_epoch" not in st.session_state:
+        st.session_state["fsm_table_epoch"] = 0
+    if "fsm_trace_failed" not in st.session_state:
+        st.session_state["fsm_trace_failed"] = set()
+
+    traces = st.session_state["fsm_traces"]
+    rows = trace_rows(traces)
+    row_ids = {row.trace_id for row in rows}
+    selected = str(st.session_state.get("fsm_trace_id") or "")
+    if selected and selected not in row_ids:
+        selected = ""
+        st.session_state.pop("fsm_trace_id", None)
+    detail: dict[str, Any] = {}
+    waterfall = None
+    overlay: dict[str, str] = {}
+    if selected:
+        status, detail = api_request(
+            settings, "GET", f"/api/v1/monitor/traces/{selected}", token=token
+        )
+        if status == 200:
+            spans = detail.get("spans", [])
+            waterfall = build_waterfall(spans, slow_ms, total_ms=detail.get("duration_ms"))
+            overlay = stage_overlay(spans, slow_ms, waterfall)
+        else:
+            st.error(api_error_message(detail))
+            st.session_state.pop("fsm_trace_id", None)
+            # 记住取详情失败的链路，避免表格选择事件反复触发 rerun 死循环。
+            st.session_state["fsm_trace_failed"].add(selected)
+            detail = {}
+    map_kind = waterfall.kind if waterfall is not None else ""
+    st.markdown("#### 全链路流程图")
+    st.html(monitor_css() + chain_flows_html(overlay, kind=map_kind))
+    st.markdown("#### 最近链路")
+    if st.button("刷新链路数据"):
+        status, payload = api_request(
+            settings, "GET", "/api/v1/monitor/traces", token=token, params={"limit": 100}
+        )
+        if status != 200:
+            st.error(api_error_message(payload))
+        else:
+            fresh = payload.get("traces", []) if isinstance(payload, dict) else []
+            st.session_state["fsm_traces"] = fresh
+            st.session_state["fsm_table_epoch"] = (
+                int(st.session_state["fsm_table_epoch"]) + 1
+            )
+            st.session_state["fsm_trace_failed"] = set()
+            fresh_ids = {row.trace_id for row in trace_rows(fresh)}
+            if st.session_state.get("fsm_trace_id") not in fresh_ids:
+                st.session_state.pop("fsm_trace_id", None)
+            st.rerun()
+    if rows:
+        epoch = st.session_state["fsm_table_epoch"]
+        event = st.dataframe(
+            trace_table_rows(rows), hide_index=True, use_container_width=True,
+            on_select="rerun", selection_mode="single-row",
+            key=f"fsm_trace_table_{epoch}",
+        )
+        picked = getattr(getattr(event, "selection", None), "rows", None) or []
+        picked_id = ""
+        if picked and 0 <= int(picked[0]) < len(rows):
+            picked_id = rows[int(picked[0])].trace_id
+        if (
+            picked_id
+            and picked_id not in st.session_state["fsm_trace_failed"]
+            and picked_id != st.session_state.get("fsm_trace_id", "")
+        ):
+            st.session_state["fsm_trace_id"] = picked_id
+            st.rerun()
+    else:
+        st.info("暂无链路数据，先在问答端发起一次提问。")
+    st.markdown("#### 单链路阶段瀑布")
+    if waterfall is None:
+        st.caption("在上方表格选择一条链路，查看阶段瀑布与缺失点位。")
+    else:
+        st.html(waterfall_html(waterfall))
+    status, snapshot = api_request(
+        settings, "GET", "/api/v1/monitor/metrics", token=token
+    )
+    if status != 200:
+        st.error(api_error_message(snapshot))
+        return
+    metrics = extract_stage_metrics(snapshot)
+    st.markdown("#### 点位聚合耗时")
+    if metrics:
+        st.dataframe(metric_table_rows(metrics), hide_index=True, use_container_width=True)
+        chart_rows = metric_chart_rows(metrics)
+        # P95 横向柱状图按链路顺序排列而非按数值排序；Altair 不可用时退回原生 bar_chart。
+        try:
+            import altair as alt
+            import pandas as pd
+
+            labels = [row["点位"] for row in chart_rows]
+            chart = (
+                alt.Chart(pd.DataFrame(chart_rows))
+                .mark_bar()
+                .encode(
+                    x=alt.X("P95（毫秒）:Q", title="P95（毫秒）"),
+                    y=alt.Y("点位:N", sort=labels, title=None),
+                    tooltip=["点位:N", "P95（毫秒）:Q"],
+                )
+            )
+            st.altair_chart(chart, use_container_width=True)
+        except Exception:
+            if "horizontal" in inspect.signature(st.bar_chart).parameters:
+                st.bar_chart(chart_rows, x="P95（毫秒）", y="点位", horizontal=True)
+            else:
+                st.bar_chart(chart_rows, x="P95（毫秒）", y="点位")
+    else:
+        st.info("暂无点位耗时指标，先发起一次请求。")
+    st.markdown(HELP_MARKDOWN)
+    st.markdown("#### 点位术语表")
+    st.dataframe(glossary_rows(), hide_index=True, use_container_width=True)
+    raw_items = [("原始数据：链路列表", traces), ("原始数据：指标快照", snapshot)]
+    if detail:
+        raw_items.insert(1, ("原始数据：spans", detail.get("spans", [])))
+    for title, raw in raw_items:
+        with st.expander(title):
+            st.json(raw)
+
+
+# ---------------------------------------------------------------------------
 # 页面入口
 # ---------------------------------------------------------------------------
 def main() -> None:
@@ -2578,6 +2753,8 @@ def main() -> None:
         _eval_page(settings, user)
     elif page == "users":
         _users_page(settings, user)
+    elif page == "monitor":
+        _monitor_page(settings, user)
     else:
         _audit_page(settings, user)
 
