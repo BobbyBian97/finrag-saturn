@@ -1,0 +1,46 @@
+# FinRAG-Saturn T3 - Promtail 采集配置（模板）
+#
+# install-monitoring.sh 会把 __FINRAG_LOG_DIR__ 替换为 Windows 侧日志目录
+# 的 WSL 路径（默认 /mnt/d/workspace/AI-RAGFinance/finrag-saturn/data，可用
+# LOG_DIR=... 覆盖），安装到 /etc/finrag/monitoring/promtail-config.yml。
+#
+# 数据源：API/worker 进程的 stdout/stderr 重定向文件（deploy/start-api.ps1
+# 与 deploy/start-worker.ps1 落 D 盘 data/），以只读挂载进容器。
+# 有意**不做 json/regex 解析**：dev 是可读文本、prod 是单行 JSON，两种
+# 格式都以原始行进 Loki（标签 job/source/level 粗分），任何解析失败都不
+# 丢日志——简单可靠优先；prod JSON 行可直接在 Loki 里全文检索。
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /positions/positions.yaml
+
+clients:
+  - url: http://finrag-loki:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: finrag-api
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: finrag-api
+          source: stdout
+          __path__: /var/log/finrag/api.out.log
+      - targets: [localhost]
+        labels:
+          job: finrag-api
+          source: stderr
+          __path__: /var/log/finrag/api.err.log
+  - job_name: finrag-worker
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: finrag-worker
+          source: stdout
+          __path__: /var/log/finrag/worker.out.log
+      - targets: [localhost]
+        labels:
+          job: finrag-worker
+          source: stderr
+          __path__: /var/log/finrag/worker.err.log

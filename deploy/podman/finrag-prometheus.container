@@ -1,0 +1,27 @@
+# FinRAG-Saturn T3 - Prometheus (rootful Quadlet unit)
+# Installed to /etc/containers/systemd/ by deploy/monitoring/install-monitoring.sh.
+# Config /etc/finrag/monitoring/prometheus.yml is rendered by the installer
+# (scrape target = Windows-host API 8010, deploy-time overridable via API_TARGET).
+# New service/ports only; existing finrag-* T1 units are untouched.
+[Unit]
+Description=FinRAG-Saturn T3: Prometheus (finrag-prometheus)
+
+[Container]
+Image=docker.io/prom/prometheus:v3.1.0
+ContainerName=finrag-prometheus
+Network=finrag-monitor
+PublishPort=127.0.0.1:9090:9090
+Volume=/etc/finrag/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+Volume=finrag-prometheus-data:/prometheus
+HealthCmd=wget -q -O /dev/null http://127.0.0.1:9090/-/ready
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=30s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

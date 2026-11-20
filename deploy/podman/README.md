@@ -140,3 +140,10 @@ MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 bash -lc '<命令>'   # 从 Windows �
   `deploy/t1-power-drill.ps1 -Confirm` 演练验证：四核心服务随 systemd 自动拉起，
   `finrag-minio` / `maxkb` 由 `podman-restart.service` 自动恢复（中断窗口 139.4s，
   目标 ≤180s）；演练脚本仍保留 `podman start` 兜底以防单元退化。
+
+## T3 监控栈（新增单元，独立网络）
+
+`finrag-{prometheus,grafana,loki,promtail}` 四个 Quadlet 单元由
+`deploy/monitoring/install-monitoring.sh` 安装到同目录，端口 9090/3000/3100
+仅绑回环，数据落 WSL 命名卷，挂在独立的 `finrag-monitor` podman 网络上；
+与上表 T1 单元零交集。详见 `deploy/monitoring/README.md`。

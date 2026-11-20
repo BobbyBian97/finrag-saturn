@@ -1,0 +1,193 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "panels": [],
+      "title": "服务存活",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "Prometheus 对 finrag-api 抓取目标是否存活（1=up）。FINRAG_MONITORING_ENABLE=false 时 /metrics 返回 404，目标显示 DOWN，即为显式关闭信号。",
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "options": { "0": { "text": "DOWN", "color": "red", "index": 0 }, "1": { "text": "UP", "color": "green", "index": 1 } }, "type": "value" }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 1 } ] }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 1 },
+      "id": 1,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "up{job=\"finrag-api\"}", "instant": true, "legendFormat": "finrag-api", "refId": "A" } ],
+      "title": "API 目标存活 (up)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "进程内当前在途 HTTP 请求数（gauge finrag_inflight_requests）。",
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null } ] } }, "overrides": [] },
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 1 },
+      "id": 2,
+      "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "finrag_inflight_requests", "legendFormat": "在途请求", "refId": "A" } ],
+      "title": "在途请求",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 6 },
+      "id": 101,
+      "panels": [],
+      "title": "API 流量 / 延迟 / 错误",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "按路由聚合的请求速率（counter finrag_http_requests_total）。",
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 7 },
+      "id": 3,
+      "options": { "legend": { "calcs": ["mean"], "displayMode": "table", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "sum(rate(finrag_http_requests_total[5m])) by (path)", "legendFormat": "{{path}}", "refId": "A" } ],
+      "title": "请求量（按路由，QPS）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "HTTP 总耗时直方图 finrag_http_request_duration_seconds 的 P50/P95/P99。",
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 7 },
+      "id": 4,
+      "options": { "legend": { "calcs": ["lastNotNull"], "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "histogram_quantile(0.50, sum(rate(finrag_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "P50", "refId": "A" },
+        { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "histogram_quantile(0.95, sum(rate(finrag_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "P95", "refId": "B" },
+        { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "histogram_quantile(0.99, sum(rate(finrag_http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "P99", "refId": "C" }
+      ],
+      "title": "请求延迟分位",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "业务异常计数 finrag_http_errors_total（按 method）与 5xx 占比。",
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [ { "matcher": { "id": "byName", "options": "5xx 占比" }, "properties": [ { "id": "unit", "value": "percentunit" } ] } ] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 7 },
+      "id": 5,
+      "options": { "legend": { "calcs": ["mean"], "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "sum(rate(finrag_http_errors_total[5m])) by (method)", "legendFormat": "{{method}}", "refId": "A" },
+        { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "sum(rate(finrag_http_requests_total{status=~\"5..\"}[5m])) / sum(rate(finrag_http_requests_total[5m]))", "legendFormat": "5xx 占比", "refId": "B" }
+      ],
+      "title": "错误率",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 },
+      "id": 102,
+      "panels": [],
+      "title": "问答质量：拒答 / 引用",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "finrag_qa_outcomes_total 按 outcome（answered/refused）的速率。",
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
+      "id": 6,
+      "options": { "legend": { "calcs": ["mean"], "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "sum(rate(finrag_qa_outcomes_total[15m])) by (outcome)", "legendFormat": "{{outcome}}", "refId": "A" } ],
+      "title": "问答结局（answered / refused）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "拒答率 = refused / 全部结局（15m 窗口）。",
+      "fieldConfig": { "defaults": { "unit": "percentunit", "max": 1, "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 0.3 }, { "color": "red", "value": 0.6 } ] } }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
+      "id": 7,
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "showThresholdLabels": false, "showThresholdMarkers": true },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "sum(rate(finrag_qa_outcomes_total{outcome=\"refused\"}[15m])) / sum(rate(finrag_qa_outcomes_total[15m]))", "legendFormat": "拒答率", "refId": "A" } ],
+      "title": "拒答率",
+      "type": "gauge"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "平均每问引用条数 = finrag_qa_citations_sum / finrag_qa_citations_count。",
+      "fieldConfig": { "defaults": { "decimals": 2, "thresholds": { "mode": "absolute", "steps": [ { "color": "blue", "value": null } ] } }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
+      "id": 8,
+      "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "finrag_qa_citations_sum / finrag_qa_citations_count", "legendFormat": "平均引用数", "refId": "A" } ],
+      "title": "平均引用条数",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 },
+      "id": 103,
+      "panels": [],
+      "title": "文档接入 / 链路阶段",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "finrag_ingest_total 按 status 的速率；右侧累计失败按 format。",
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 25 },
+      "id": 9,
+      "options": { "legend": { "calcs": ["mean"], "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "sum(rate(finrag_ingest_total[30m])) by (status)", "legendFormat": "{{status}}", "refId": "A" },
+        { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "sum(finrag_ingest_total{status=\"failed\"}) by (format)", "legendFormat": "累计失败 {{format}}", "refId": "B" }
+      ],
+      "title": "接入速率与累计失败",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "接入三阶段 span（finrag_span_duration_seconds{span=~\"ingest\\..*\"}）P95 耗时。注意：FINRAG_QUEUE_BACKEND=arq 时接入在 worker 进程内执行，指标在 worker 的注册表里，需从 worker 进程采集才能看到（见 deploy/monitoring/README.md 的已知限制）。",
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 25 },
+      "id": 10,
+      "options": { "legend": { "calcs": ["lastNotNull"], "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "histogram_quantile(0.95, sum(rate(finrag_span_duration_seconds_bucket{span=~\"ingest\\\\..*\"}[30m])) by (le, span))", "legendFormat": "{{span}}", "refId": "A" } ],
+      "title": "接入阶段耗时 P95（load/chunk/index）",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "finrag-prometheus" },
+      "description": "链路各阶段吞吐 top10（finrag_span_total）：http.request / qa.* / retrieval.* / generation.* / ingest.* / audit.record。",
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 25 },
+      "id": 11,
+      "options": { "legend": { "calcs": ["mean"], "displayMode": "table", "placement": "right" }, "tooltip": { "mode": "multi" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "finrag-prometheus" }, "expr": "topk(10, sum(rate(finrag_span_total[5m])) by (span))", "legendFormat": "{{span}}", "refId": "A" } ],
+      "title": "链路阶段吞吐 Top10",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["finrag", "observability"],
+  "templating": { "list": [] },
+  "time": { "from": "now-3h", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "FinRAG-Saturn 全链路观测",
+  "uid": "finrag-overview",
+  "version": 1,
+  "weekStart": ""
+}

@@ -1,0 +1,25 @@
+# FinRAG-Saturn T3 - Promtail log shipper (rootful Quadlet unit)
+# Installed to /etc/containers/systemd/ by deploy/monitoring/install-monitoring.sh.
+# Scrapes the Windows-side API/worker stdout/stderr logs (deploy/start-api.ps1,
+# deploy/start-worker.ps1 redirect into <repo>/data/*.log on D:) via a read-only
+# /mnt/d mount, and pushes to finrag-loki over the finrag-monitor network.
+[Unit]
+Description=FinRAG-Saturn T3: Promtail (finrag-promtail)
+After=finrag-loki.service
+
+[Container]
+Image=docker.io/grafana/promtail:3.4.2
+ContainerName=finrag-promtail
+Network=finrag-monitor
+Volume=/etc/finrag/monitoring/promtail-config.yml:/etc/promtail/config.yml:ro
+Volume=finrag-promtail-positions:/positions
+# Windows 侧日志目录只读挂载（drvfs）。若用 LOG_DIR= 覆盖了采集目录，
+# 需同步修改下面这行 Volume= 的左侧路径（两者必须指向同一目录）。
+Volume=/mnt/d/workspace/AI-RAGFinance/finrag-saturn/data:/var/log/finrag:ro
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
