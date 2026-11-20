@@ -1,0 +1,33 @@
+# FinRAG-Saturn T3 - Grafana (rootful Quadlet unit)
+# Installed to /etc/containers/systemd/ by deploy/monitoring/install-monitoring.sh.
+# Admin password: podman secret gf_security_admin_password injected as the env
+# var via target= (podman 4.6.2 keeps the secret name lowercase with type=env,
+# so an explicit target is REQUIRED). Generated at deploy time by the
+# installer - no plaintext in the repo or unit file.
+[Unit]
+Description=FinRAG-Saturn T3: Grafana (finrag-grafana)
+
+[Container]
+Image=docker.io/grafana/grafana:11.5.2
+ContainerName=finrag-grafana
+Network=finrag-monitor
+PublishPort=127.0.0.1:3000:3000
+Volume=/etc/finrag/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+Volume=/etc/finrag/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+Volume=finrag-grafana-data:/var/lib/grafana
+Secret=gf_security_admin_password,type=env,target=GF_SECURITY_ADMIN_PASSWORD
+Environment=GF_SECURITY_ADMIN_USER=admin
+Environment=GF_USERS_ALLOW_SIGN_UP=false
+# Grafana 镜像无 wget/curl；用 bash 的 /dev/tcp 探活。
+HealthCmd=bash -c "cat < /dev/null > /dev/tcp/127.0.0.1/3000"
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=30s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

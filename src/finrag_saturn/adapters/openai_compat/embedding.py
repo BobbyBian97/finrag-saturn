@@ -8,6 +8,7 @@ import httpx
 
 from finrag_saturn.core.exceptions import ProviderError
 from finrag_saturn.core.protocols import EmbeddingProvider
+from finrag_saturn.observability import monitor
 
 
 class OpenAICompatEmbeddingProvider(EmbeddingProvider):
@@ -50,22 +51,26 @@ class OpenAICompatEmbeddingProvider(EmbeddingProvider):
         if not texts:
             return []
         payload = {"model": self.model, "input": list(texts)}
-        last_error: Exception | None = None
-        for attempt in range(self.max_retries):
-            try:
-                response = httpx.post(
-                    self._url(),
-                    json=payload,
-                    headers=self._headers(),
-                    timeout=self.timeout,
-                )
-                response.raise_for_status()
-                items = sorted(
-                    response.json()["data"], key=lambda item: item.get("index", 0)
-                )
-                return [list(item["embedding"]) for item in items]
-            except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-                last_error = exc
-                if attempt + 1 < self.max_retries:
-                    time.sleep(min(0.5 * (attempt + 1), 2.0))
-        raise ProviderError(f"Embedding 调用失败：{last_error}")
+        with monitor.span(
+            "provider.embedding", provider="openai_compat", model=self.model, batch=len(texts)
+        ) as span:
+            last_error: Exception | None = None
+            for attempt in range(self.max_retries):
+                span.set_attribute("attempts", attempt + 1)
+                try:
+                    response = httpx.post(
+                        self._url(),
+                        json=payload,
+                        headers=self._headers(),
+                        timeout=self.timeout,
+                    )
+                    response.raise_for_status()
+                    items = sorted(
+                        response.json()["data"], key=lambda item: item.get("index", 0)
+                    )
+                    return [list(item["embedding"]) for item in items]
+                except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+                    last_error = exc
+                    if attempt + 1 < self.max_retries:
+                        time.sleep(min(0.5 * (attempt + 1), 2.0))
+            raise ProviderError(f"Embedding 调用失败：{last_error}")

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from finrag_saturn.core.protocols import AuditLogger
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import AuditEvent
 
 
@@ -54,17 +55,18 @@ class AuditService:
         detail: dict[str, Any] | None = None,
         outcome: str = "ok",
     ) -> None:
-        self.logger.log(
-            AuditEvent(
-                id=uuid.uuid4().hex,
-                ts=datetime.now(timezone.utc).isoformat(),
-                user_id=user_id,
-                action=action,
-                resource=resource,
-                detail=detail or {},
-                outcome=outcome,
+        with monitor.span("audit.record", action=action, outcome=outcome):
+            self.logger.log(
+                AuditEvent(
+                    id=uuid.uuid4().hex,
+                    ts=datetime.now(timezone.utc).isoformat(),
+                    user_id=user_id,
+                    action=action,
+                    resource=resource,
+                    detail=detail or {},
+                    outcome=outcome,
+                )
             )
-        )
 
     def query(
         self,

@@ -8,6 +8,7 @@ from typing import Any
 from finrag_saturn.core.exceptions import ConflictError, NotFoundError
 from finrag_saturn.core.protocols import AuditLogger, Indexer, PersistentStore
 from finrag_saturn.core.security.audit import AuditAction, AuditService
+from finrag_saturn.observability import monitor
 from finrag_saturn.services.files_service import FilesService
 from finrag_saturn.types import Document, IndexStats, ParseStatus
 
@@ -205,7 +206,11 @@ class CorpusService:
         }
 
     def rebuild_index(self, corpus_id: str = "*", *, user_id: str = "system") -> IndexStats:
-        stats = self.indexer.rebuild(corpus_id or "*")
+        with monitor.span("index.rebuild", corpus_id=corpus_id or "*") as span:
+            stats = self.indexer.rebuild(corpus_id or "*")
+            span.set_attributes(
+                {"doc_count": stats.doc_count, "chunk_count": stats.chunk_count}
+            )
         if self._audit is not None:
             self._audit.record(
                 user_id=user_id,

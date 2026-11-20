@@ -25,6 +25,7 @@ from finrag_saturn.core.generation.streaming import (
     StreamEvent,
 )
 from finrag_saturn.core.protocols import ChatProvider, Generator
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import Answer, ChatMessage, RetrievalHit
 
 
@@ -63,7 +64,9 @@ class GroundedGenerator(Generator):
             prefix_enabled=self.prefix_enabled,
         )
         hits = fitted.hits
-        refused, reason = self.refusal.should_refuse(question, hits)
+        with monitor.span("generation.refusal_check", hits=len(hits)) as span:
+            refused, reason = self.refusal.should_refuse(question, hits)
+            span.set_attribute("refused", refused)
         if refused:
             return self._refuse(hits, reason, started)
 
@@ -75,14 +78,23 @@ class GroundedGenerator(Generator):
             prefix_enabled=self.prefix_enabled,
             material_texts=fitted.render_texts,
         )
-        output = self.chat.chat(messages, stream=False)
-        content = output if isinstance(output, str) else "".join(output)
+        with monitor.span(
+            "generation.llm", messages=len(messages), hits=len(hits)
+        ) as span:
+            output = self.chat.chat(messages, stream=False)
+            content = output if isinstance(output, str) else "".join(output)
+            span.set_attribute("chars", len(content))
 
-        if self.refusal.should_refuse_answer(content):
+        with monitor.span("generation.refusal_check_answer") as span:
+            should_refuse = self.refusal.should_refuse_answer(content)
+            span.set_attribute("refused", should_refuse)
+        if should_refuse:
             return self._refuse(hits, REASON_NO_BASIS, started)
 
         content = content.replace(NO_EVIDENCE_MARKER, "")
-        content, citations = self.citations.align(content, hits)
+        with monitor.span("generation.citations", hits=len(hits)) as span:
+            content, citations = self.citations.align(content, hits)
+            span.set_attribute("citations", len(citations))
         return Answer(
             content=content.strip(),
             citations=citations,
@@ -115,7 +127,9 @@ class GroundedGenerator(Generator):
         )
         hits = fitted.hits
         # 拒答判定基于检索原始分（T0-2 口径：本分支沿用 score 字段语义）。
-        refused, reason = self.refusal.should_refuse(question, hits)
+        with monitor.span("generation.refusal_check", hits=len(hits)) as span:
+            refused, reason = self.refusal.should_refuse(question, hits)
+            span.set_attribute("refused", refused)
         if refused:
             yield StreamEvent(
                 kind=EVT_REFUSAL, answer=self._refuse(hits, reason, started)
@@ -130,33 +144,39 @@ class GroundedGenerator(Generator):
             prefix_enabled=self.prefix_enabled,
             material_texts=fitted.render_texts,
         )
-        stream = self.chat.chat(messages, stream=True)
-        if isinstance(stream, str):
-            # 防御：Provider 忽略 stream 标志返回完整文本（测试替身/降级态）。
-            stream = iter([stream])
+        with monitor.span(
+            "generation.llm", messages=len(messages), hits=len(hits), stream=True
+        ) as span:
+            stream = self.chat.chat(messages, stream=True)
+            if isinstance(stream, str):
+                # 防御：Provider 忽略 stream 标志返回完整文本（测试替身/降级态）。
+                stream = iter([stream])
 
-        scanner = MarkerStreamScanner()
-        emitted: list[str] = []
-        aborted = False
-        try:
-            for piece in stream:
-                result = scanner.feed(piece if isinstance(piece, str) else str(piece))
-                if result.marker_hit and not scanner.has_substantive():
-                    # 标记先于任何实质内容：立即中止生成，半截标记未放行。
-                    aborted = True
-                    break
-                if result.text:
-                    emitted.append(result.text)
-                    yield StreamEvent(kind=EVT_DELTA, text=result.text)
-            if not aborted:
-                rest = scanner.flush()
-                if rest:
-                    emitted.append(rest)
-                    yield StreamEvent(kind=EVT_DELTA, text=rest)
-        finally:
-            # 正常结束、拒答中止、异常与消费方提前关闭（GeneratorExit）
-            # 都要立即释放底层迭代器/连接。
-            GroundedGenerator._close(stream)
+            scanner = MarkerStreamScanner()
+            emitted: list[str] = []
+            aborted = False
+            try:
+                for piece in stream:
+                    result = scanner.feed(
+                        piece if isinstance(piece, str) else str(piece)
+                    )
+                    if result.marker_hit and not scanner.has_substantive():
+                        # 标记先于任何实质内容：立即中止生成，半截标记未放行。
+                        aborted = True
+                        break
+                    if result.text:
+                        emitted.append(result.text)
+                        yield StreamEvent(kind=EVT_DELTA, text=result.text)
+                if not aborted:
+                    rest = scanner.flush()
+                    if rest:
+                        emitted.append(rest)
+                        yield StreamEvent(kind=EVT_DELTA, text=rest)
+            finally:
+                # 正常结束、拒答中止、异常与消费方提前关闭（GeneratorExit）
+                # 都要立即释放底层迭代器/连接。
+                GroundedGenerator._close(stream)
+            span.set_attribute("chars", len("".join(emitted)))
 
         if aborted:
             yield StreamEvent(
@@ -166,7 +186,9 @@ class GroundedGenerator(Generator):
             return
 
         content = "".join(emitted)
-        content, citations = self.citations.align(content, hits)
+        with monitor.span("generation.citations", hits=len(hits)) as span:
+            content, citations = self.citations.align(content, hits)
+            span.set_attribute("citations", len(citations))
         yield StreamEvent(
             kind=EVT_DONE,
             answer=Answer(

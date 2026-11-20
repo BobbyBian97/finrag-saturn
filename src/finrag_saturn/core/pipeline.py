@@ -30,6 +30,7 @@ from finrag_saturn.core.protocols import (
     SessionStore,
 )
 from finrag_saturn.core.security.audit import AuditAction, AuditService
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import Answer, ChatMessage, RetrievalHit, User
 
 
@@ -74,11 +75,14 @@ class QAPipeline:
         """ask/ask_stream 共用前置：会话校验与历史 → 先落用户问题 → 检索/精排/裁剪。"""
         history: list[ChatMessage] = []
         if session_id is not None:
-            if self.session_store is None:
-                raise NotFoundError("会话功能未启用")
-            if self.session_store.get_session(session_id) is None:
-                raise NotFoundError(f"会话不存在：{session_id}")
-            history = self.session_store.history(session_id)[-self.max_history_messages :]
+            with monitor.span("qa.history", session_id=session_id):
+                if self.session_store is None:
+                    raise NotFoundError("会话功能未启用")
+                if self.session_store.get_session(session_id) is None:
+                    raise NotFoundError(f"会话不存在：{session_id}")
+                history = self.session_store.history(session_id)[
+                    -self.max_history_messages :
+                ]
 
         if (
             persist_user_question
@@ -90,12 +94,17 @@ class QAPipeline:
                 session_id, ChatMessage(role="user", content=question)
             )
 
-        access = self.authorizer.access_filter(user)
-        hits = self.retriever.retrieve(question, top_k=self.candidate_k, access=access)
-        if self.reranker is not None:
-            hits = self.reranker.rerank(question, hits, top_k=self.top_k)
-        else:
-            hits = list(hits)[: self.top_k]
+        with monitor.span("qa.authorize", role=user.role):
+            access = self.authorizer.access_filter(user)
+        with monitor.span("qa.retrieve", candidate_k=self.candidate_k):
+            hits = self.retriever.retrieve(
+                question, top_k=self.candidate_k, access=access
+            )
+        with monitor.span("qa.rerank", hits=len(hits), top_k=self.top_k):
+            if self.reranker is not None:
+                hits = self.reranker.rerank(question, hits, top_k=self.top_k)
+            else:
+                hits = list(hits)[: self.top_k]
 
         # P0-5：生成前按 max_context_chars 裁剪；裁剪后的 hits 同时供生成与
         # CitationBuilder 使用，保持 [n] 一一对应。
@@ -121,6 +130,35 @@ class QAPipeline:
                 detail={"question": question, "session_id": session_id},
             )
 
+    def _generate_and_persist(
+        self,
+        question: str,
+        hits: list[RetrievalHit],
+        history: list[ChatMessage],
+        answer: Answer,
+        *,
+        session_id: str | None,
+    ) -> None:
+        """ask/ask_stream 共用后段：指标计数 + 会话落库（含 span 观测）。"""
+        monitor.metrics.inc_counter(
+            "finrag_qa_outcomes_total",
+            labels=(("outcome", "refused" if answer.refused else "answered"),),
+        )
+        # 引用条数直方图：Grafana 面板用 sum/count 得平均引用数。
+        monitor.metrics.observe("finrag_qa_citations", float(len(answer.citations)))
+        if session_id is not None and self.session_store is not None:
+            with monitor.span("qa.persist_session", session_id=session_id):
+                self.session_store.append_message(
+                    session_id,
+                    ChatMessage(
+                        role="assistant",
+                        content=answer.content,
+                        citations=answer.citations,
+                        refused=answer.refused,
+                        latency_ms=answer.latency_ms,
+                    ),
+                )
+
     def ask(
         self,
         question: str,
@@ -144,20 +182,19 @@ class QAPipeline:
             session_id=session_id,
             persist_user_question=persist_question,
         )
-        answer = self.generator.generate(question, hits, history)
-        answer.latency_ms = (time.perf_counter() - started) * 1000
-
-        if session_id is not None and self.session_store is not None:
-            self.session_store.append_message(
-                session_id,
-                ChatMessage(
-                    role="assistant",
-                    content=answer.content,
-                    citations=answer.citations,
-                    refused=answer.refused,
-                    latency_ms=answer.latency_ms,
-                ),
+        with monitor.span(
+            "qa.generate", hits=len(hits), history=len(history)
+        ) as span:
+            answer = self.generator.generate(question, hits, history)
+            span.set_attributes(
+                {
+                    "refused": answer.refused,
+                    "citations": len(answer.citations),
+                    "refusal_reason": answer.refusal_reason or "",
+                }
             )
+        answer.latency_ms = (time.perf_counter() - started) * 1000
+        self._generate_and_persist(question, hits, history, answer, session_id=session_id)
 
         if audit is not None:
             audit.record(
@@ -188,20 +225,23 @@ class QAPipeline:
         terminal: StreamEvent | None = None
         try:
             history, hits = self._prepare(question, user, session_id=session_id)
-            generate_stream = getattr(self.generator, "generate_stream", None)
-            if generate_stream is None:
-                # Generator 仅实现非流式契约（protocols.Generator 最小集）：
-                # 降级为一次性 delta + 终止事件，链路语义不变。
-                events: Iterator[StreamEvent] = self._single_shot_events(
-                    question, hits, history
-                )
-            else:
-                events = generate_stream(question, hits, history)
-            for event in events:
-                if event.kind == EVT_DELTA:
-                    yield event
+            with monitor.span(
+                "qa.generate", hits=len(hits), history=len(history), stream=True
+            ):
+                generate_stream = getattr(self.generator, "generate_stream", None)
+                if generate_stream is None:
+                    # Generator 仅实现非流式契约（protocols.Generator 最小集）：
+                    # 降级为一次性 delta + 终止事件，链路语义不变。
+                    events: Iterator[StreamEvent] = self._single_shot_events(
+                        question, hits, history
+                    )
                 else:
-                    terminal = event
+                    events = generate_stream(question, hits, history)
+                for event in events:
+                    if event.kind == EVT_DELTA:
+                        yield event
+                    else:
+                        terminal = event
         except Exception as exc:
             # 异常路径同样审计；对外事件不泄漏内部细节与堆栈。
             if audit is not None:
@@ -232,17 +272,7 @@ class QAPipeline:
 
         answer = terminal.answer
         answer.latency_ms = (time.perf_counter() - started) * 1000
-        if session_id is not None and self.session_store is not None:
-            self.session_store.append_message(
-                session_id,
-                ChatMessage(
-                    role="assistant",
-                    content=answer.content,
-                    citations=answer.citations,
-                    refused=answer.refused,
-                    latency_ms=answer.latency_ms,
-                ),
-            )
+        self._generate_and_persist(question, hits, history, answer, session_id=session_id)
         if audit is not None:
             audit.record(
                 user_id=user.id,

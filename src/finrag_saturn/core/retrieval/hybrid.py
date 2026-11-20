@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from finrag_saturn.core.protocols import Retriever
 from finrag_saturn.core.retrieval.fusion import rrf_fuse
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import AccessFilter, RetrievalHit
 
 
@@ -26,12 +27,23 @@ class HybridRetriever(Retriever):
         self, query: str, *, top_k: int, access: AccessFilter
     ) -> list[RetrievalHit]:
         candidate = max(top_k, self.candidate_k)
-        result_lists: list[list[RetrievalHit]] = [
-            self.bm25.retrieve(query, top_k=candidate, access=access)
-        ]
+        with monitor.span("retrieval.bm25", top_k=candidate) as span:
+            bm25_hits = self.bm25.retrieve(query, top_k=candidate, access=access)
+            span.set_attribute("hits", len(bm25_hits))
+        result_lists: list[list[RetrievalHit]] = [bm25_hits]
         if self.vector is not None:
-            result_lists.append(self.vector.retrieve(query, top_k=candidate, access=access))
+            with monitor.span("retrieval.vector", top_k=candidate) as span:
+                vector_hits = self.vector.retrieve(
+                    query, top_k=candidate, access=access
+                )
+                span.set_attribute("hits", len(vector_hits))
+            result_lists.append(vector_hits)
 
+        monitor.metrics.inc_counter(
+            "finrag_retrieval_routes_total",
+            labels=(("route", "hybrid" if len(result_lists) > 1 else "bm25"),),
+        )
         if len(result_lists) == 1:
             return result_lists[0][:top_k]
-        return rrf_fuse(result_lists, rrf_k=self.rrf_k)[:top_k]
+        with monitor.span("retrieval.fusion", rrf_k=self.rrf_k):
+            return rrf_fuse(result_lists, rrf_k=self.rrf_k)[:top_k]

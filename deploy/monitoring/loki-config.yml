@@ -1,0 +1,38 @@
+# FinRAG-Saturn T3 - Loki 3.x 单机配置（rootful Quadlet，仅回环发布）。
+# 数据落命名卷 finrag-loki-data（WSL ext4.vhdx，D 盘），不触碰 C 盘。
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: info
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: "2024-01-01"
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  # 单机默认即可：保留 168h（7 天）足够排障；更久留存走备份链路。
+  retention_period: 168h
+  reject_old_samples: true
+  reject_old_samples_max_age: 24h
+# 注意：Loki 3.x 已移除 analytics.reports_enabled（3.4.2 实测解析报错）；
+# 镜像默认即不回传 usage 统计，无需配置。
