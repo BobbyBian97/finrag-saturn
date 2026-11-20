@@ -51,6 +51,9 @@ _ACTION_OPTIONS = [
     "USER_CREATE",
     "USER_UPDATE",
     "ACCOUNT_UNLOCK",
+    "TOTP_ENROLL",
+    "TOTP_ENABLE",
+    "TOTP_DISABLE",
 ]
 
 _NAV_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...]], ...] = (
@@ -68,14 +71,17 @@ _NAV_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...]], ...] = (
     (
         "安全",
         "三员分立 · 账号治理",
-        (("users", "用户与安全", ":material/manage_accounts:"),),
+        (
+            ("users", "用户与安全", ":material/manage_accounts:"),
+            ("totp", "双因素认证", ":material/security:"),
+        ),
     ),
 )
 
 # 双层限制的前端一半：服务端按角色鉴权，UI 同时过滤导航并校验 dispatch。
 _ROLE_PAGES: dict[str, frozenset[str]] = {
-    "sysadmin": frozenset({"ingest", "documents", "index", "eval"}),
-    "secadmin": frozenset({"users"}),
+    "sysadmin": frozenset({"ingest", "documents", "index", "eval", "totp"}),
+    "secadmin": frozenset({"users", "totp"}),
     "auditor": frozenset({"audit"}),
 }
 _ROLE_DEFAULT_PAGE = {
@@ -315,6 +321,27 @@ def _handle_logout(settings: Settings) -> None:
     st.rerun()
 
 
+def _accept_login_payload(payload: dict[str, Any]) -> None:
+    """登录成功：写入会话并复位门禁表单（账号密码 / TOTP 两步共用）。"""
+    identity = payload.get("user")
+    st.session_state.admin_token = str(payload["token"])
+    st.session_state.admin_identity = identity if isinstance(identity, dict) else {}
+    st.session_state.admin_expires = payload.get("expires_at")
+    st.session_state.admin_must_change = bool(
+        payload.get("must_change_password")
+        or (isinstance(identity, dict) and identity.get("must_change_password"))
+    )
+    st.session_state.pop("admin_gate_error", None)
+    # TOTP 二次输入态只服务当轮登录，成功即清除。
+    st.session_state.pop("admin_totp_pending", None)
+    # T0-4：token 只留 session_state；此处仅清除历史遗留 Cookie。
+    _queue_admin_cookie_clear()
+    st.session_state["_gate_form_nonce"] = (
+        int(st.session_state.get("_gate_form_nonce") or 0) + 1
+    )
+    _clear_health_cache()
+
+
 def _submit_login(settings: Settings) -> None:
     """登录表单回调：先于 rerun 写入会话，成功时不再重绘登录页。
 
@@ -335,25 +362,58 @@ def _submit_login(settings: Settings) -> None:
         json={"username": name, "password": password},
     )
     if status == 200 and isinstance(payload, dict) and payload.get("token"):
-        identity = payload.get("user")
-        st.session_state.admin_token = str(payload["token"])
-        st.session_state.admin_identity = (
-            identity if isinstance(identity, dict) else {}
-        )
-        st.session_state.admin_expires = payload.get("expires_at")
-        st.session_state.admin_must_change = bool(
-            payload.get("must_change_password")
-            or (
-                isinstance(identity, dict)
-                and identity.get("must_change_password")
-            )
-        )
-        st.session_state.pop("admin_gate_error", None)
-        # T0-4：token 只留 session_state；此处仅清除历史遗留 Cookie。
-        _queue_admin_cookie_clear()
-        st.session_state["_gate_form_nonce"] = nonce + 1
-        _clear_health_cache()
+        _accept_login_payload(payload)
         return
+    if (
+        status == 401
+        and isinstance(payload, dict)
+        and payload.get("code") == "totp_required"
+    ):
+        # 口令已验证、账号启用 TOTP：进入动态码二次输入。口令仅暂存于
+        # 服务端 session_state（不下发浏览器），完成/失败即清除。
+        st.session_state["admin_totp_pending"] = {
+            "username": name,
+            "password": password,
+        }
+        st.session_state.pop("admin_gate_error", None)
+        return
+    st.session_state["admin_gate_error"] = _login_error(payload)
+
+
+def _submit_totp_login(settings: Settings) -> None:
+    """TOTP 二次登录回调：携带暂存口令 + 动态码完成登录。"""
+    pending = st.session_state.get("admin_totp_pending")
+    pending = pending if isinstance(pending, dict) else {}
+    nonce = int(st.session_state.get("_gate_form_nonce") or 0)
+    code = str(st.session_state.get(f"fs-login-totp-{nonce}") or "").strip()
+    if not pending.get("username") or not code:
+        st.session_state["admin_gate_error"] = "请输入验证器中的 6 位动态验证码。"
+        return
+    status, payload = api_request(
+        settings,
+        "POST",
+        "/api/v1/auth/login",
+        json={
+            "username": str(pending["username"]),
+            "password": str(pending.get("password") or ""),
+            "totp_code": code,
+        },
+    )
+    if status == 200 and isinstance(payload, dict) and payload.get("token"):
+        _accept_login_payload(payload)
+        return
+    if (
+        status == 401
+        and isinstance(payload, dict)
+        and payload.get("code") in {"totp_required", "invalid_totp"}
+    ):
+        # 动态码错/重放：保留二次输入态，输入新码即可重试。
+        st.session_state["admin_gate_error"] = (
+            api_error_message(payload).strip() or "动态口令错误或已失效，请重试。"
+        )
+        return
+    # 其余失败（口令已变更/账号锁定等）：退回账号密码表单。
+    st.session_state.pop("admin_totp_pending", None)
     st.session_state["admin_gate_error"] = _login_error(payload)
 
 
@@ -376,27 +436,65 @@ def _render_login_page(settings: Settings) -> None:
             _render_gate_notice()
             nonce = int(st.session_state.get("_gate_form_nonce") or 0)
             error = st.session_state.pop("admin_gate_error", None)
-            with st.form(f"fs_admin_login_form_{nonce}", border=False):
-                st.text_input(
-                    "用户名",
-                    placeholder="用户名",
-                    key=f"fs-login-username-{nonce}",
-                    label_visibility="collapsed",
+            totp_pending = st.session_state.get("admin_totp_pending")
+            if isinstance(totp_pending, dict):
+                # 第二步：账号口令已验证，等待动态码（RFC 6238，T3）。
+                pending_name = html.escape(
+                    str(totp_pending.get("username") or "")
                 )
-                st.text_input(
-                    "密码",
-                    type="password",
-                    placeholder="密码",
-                    key=f"fs-login-password-{nonce}",
-                    label_visibility="collapsed",
+                st.markdown(
+                    '<div class="fs-gate__eyebrow">MFA · TOTP SECOND STEP</div>'
+                    f'<p class="fs-gate__text">账号 <b>{pending_name}</b> '
+                    "已启用双因素认证。请打开验证器 App，输入当前的 6 位"
+                    "动态验证码完成登录。</p>",
+                    unsafe_allow_html=True,
+                    anchors=False,
                 )
-                st.form_submit_button(
-                    "登录管理端",
-                    type="primary",
+                with st.form(f"fs_admin_totp_form_{nonce}", border=False):
+                    st.text_input(
+                        "动态验证码",
+                        placeholder="6 位动态验证码",
+                        key=f"fs-login-totp-{nonce}",
+                        label_visibility="collapsed",
+                    )
+                    st.form_submit_button(
+                        "验证并登录",
+                        type="primary",
+                        width="stretch",
+                        on_click=_submit_totp_login,
+                        args=(settings,),
+                    )
+                if st.button(
+                    "返回账号密码登录",
+                    key=f"fs-login-totp-back-{nonce}",
+                    type="tertiary",
                     width="stretch",
-                    on_click=_submit_login,
-                    args=(settings,),
-                )
+                ):
+                    st.session_state.pop("admin_totp_pending", None)
+                    st.session_state["_gate_form_nonce"] = nonce + 1
+                    st.rerun()
+            else:
+                with st.form(f"fs_admin_login_form_{nonce}", border=False):
+                    st.text_input(
+                        "用户名",
+                        placeholder="用户名",
+                        key=f"fs-login-username-{nonce}",
+                        label_visibility="collapsed",
+                    )
+                    st.text_input(
+                        "密码",
+                        type="password",
+                        placeholder="密码",
+                        key=f"fs-login-password-{nonce}",
+                        label_visibility="collapsed",
+                    )
+                    st.form_submit_button(
+                        "登录管理端",
+                        type="primary",
+                        width="stretch",
+                        on_click=_submit_login,
+                        args=(settings,),
+                    )
             if error:
                 st.markdown(
                     f'<div class="fs-gate__error" role="alert">{html.escape(str(error))}</div>',
@@ -2492,6 +2590,214 @@ def _users_page(settings: Settings, user: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 双因素认证（T3，TOTP）：enroll / 验证启用 / 禁用
+# ---------------------------------------------------------------------------
+def _submit_totp_verify(settings: Settings) -> None:
+    """验证启用表单回调：6 位码正确即 enabled=true。"""
+    token = st.session_state.get("admin_token")
+    code = str(st.session_state.get("fs-totp-verify-code") or "").strip()
+    if not token or not code:
+        st.session_state["admin_totp_error"] = "请输入验证器中的 6 位动态验证码。"
+        return
+    status, payload = _api(
+        settings, "POST", "/api/v1/auth/totp/verify", json={"code": code}
+    )
+    if status == 200:
+        st.session_state.pop("admin_totp_material", None)
+        st.session_state.pop("admin_totp_error", None)
+        _set_flash(
+            "双因素已启用",
+            "TOTP 绑定完成。下次登录除账号口令外，还需输入动态验证码。",
+        )
+        return
+    if status == 401:
+        st.session_state["admin_totp_error"] = (
+            api_error_message(payload).strip() or "动态口令错误或已失效，请重试。"
+        )
+        return
+    st.session_state["admin_totp_error"] = (
+        api_error_message(payload).strip() or "启用失败，请稍后重试。"
+    )
+
+
+def _submit_totp_disable(settings: Settings) -> None:
+    """禁用表单回调：需当前有效动态码。"""
+    token = st.session_state.get("admin_token")
+    code = str(st.session_state.get("fs-totp-disable-code") or "").strip()
+    if not token or not code:
+        st.session_state["admin_totp_error"] = "请输入验证器中的 6 位动态验证码。"
+        return
+    status, payload = _api(
+        settings, "POST", "/api/v1/auth/totp/disable", json={"code": code}
+    )
+    if status == 200:
+        st.session_state.pop("admin_totp_material", None)
+        st.session_state.pop("admin_totp_error", None)
+        _set_flash("双因素已禁用", "TOTP 绑定已解除，登录恢复为账号口令单因素。")
+        return
+    if status == 401:
+        st.session_state["admin_totp_error"] = (
+            api_error_message(payload).strip() or "动态口令错误或已失效，请重试。"
+        )
+        return
+    st.session_state["admin_totp_error"] = (
+        api_error_message(payload).strip() or "禁用失败，请稍后重试。"
+    )
+
+
+def _render_totp_error() -> None:
+    error = st.session_state.pop("admin_totp_error", None)
+    if error:
+        st.error(str(error))
+
+
+def _render_totp_enroll_flow(settings: Settings, *, pending: bool) -> None:
+    material = st.session_state.get("admin_totp_material")
+    if not isinstance(material, dict) or not material.get("secret"):
+        if pending:
+            st.info(
+                "该账号曾生成过绑定密钥但尚未完成验证；重新生成将覆盖旧密钥。"
+            )
+        else:
+            st.info(
+                "该账号尚未绑定双因素。绑定后登录须额外输入验证器 App 中的"
+                " 6 位动态码（RFC 6238，30 秒一换）。"
+            )
+        if st.button(
+            "生成绑定密钥",
+            key="fs-totp-enroll",
+            type="primary",
+        ):
+            status, payload = _api(settings, "POST", "/api/v1/auth/totp/enroll")
+            if status == 200 and isinstance(payload, dict) and payload.get("secret"):
+                # 绑定材料须跨本轮 rerun 存续到验证完成；仅存服务端
+                # session_state，验证成功或禁用时立即清除，绝不写日志。
+                st.session_state["admin_totp_material"] = {
+                    "secret": str(payload["secret"]),
+                    "otpauth_url": str(payload.get("otpauth_url") or ""),
+                }
+                st.rerun()
+            else:
+                st.error(
+                    f"生成密钥失败：{api_error_message(payload).strip() or '服务不可用'}"
+                )
+        return
+
+    secret = str(material.get("secret") or "")
+    otpauth = str(material.get("otpauth_url") or "")
+    st.success(
+        "密钥已生成。请立即导入验证器 App（扫码或手动输入），完成后输入"
+        "当前动态码启用。密钥仅此一次完整展示，启用或刷新前请完成绑定。"
+    )
+    with st.container(border=True):
+        st.caption("Base32 密钥 · 验证器手动输入用")
+        st.code(secret, language=None)
+        st.caption("otpauth 绑定串 · 扫码导入用")
+        st.code(otpauth, language=None)
+    with st.form("fs_totp_verify_form", border=False):
+        st.text_input(
+            "6 位动态码",
+            placeholder="验证器当前显示的 6 位数字",
+            key="fs-totp-verify-code",
+        )
+        st.form_submit_button(
+            "验证并启用",
+            type="primary",
+            width="stretch",
+            on_click=_submit_totp_verify,
+            args=(settings,),
+        )
+    _render_totp_error()
+
+
+def _render_totp_disable_flow(settings: Settings) -> None:
+    st.warning(
+        "该账号已启用双因素：登录时须输入动态验证码。如需解绑，请输入"
+        "当前验证器中的 6 位动态码确认。"
+    )
+    with st.form("fs_totp_disable_form", border=False):
+        st.text_input(
+            "6 位动态码",
+            placeholder="验证器当前显示的 6 位数字",
+            key="fs-totp-disable-code",
+        )
+        st.form_submit_button(
+            "校验并禁用",
+            type="primary",
+            width="stretch",
+            on_click=_submit_totp_disable,
+            args=(settings,),
+        )
+    _render_totp_error()
+
+
+def _totp_page(settings: Settings, user: str) -> None:
+    admin_ui.render_page_header(
+        "安全 · MFA / 06",
+        "双因素认证",
+        "为账号绑定 TOTP 动态口令（RFC 6238）：口令之外再加一道验证器码。",
+    )
+    admin_ui.render_impact(
+        "双因素开启后，仅凭口令无法登录管理端；验证器码 30 秒一换、"
+        "同一步只能使用一次（防重放）。仅系统管理员与安全管理员可绑定。"
+    )
+
+    status, payload = _api(settings, "GET", "/api/v1/auth/totp/status")
+    if status == 404:
+        admin_ui.render_warn_card(
+            "双因素认证未启用",
+            "服务端未开启 TOTP（FINRAG_TOTP_ENABLE=false）。"
+            "开启后本页可绑定动态口令。",
+        )
+        return
+    if status == 403:
+        admin_ui.render_warn_card(
+            "无权管理双因素认证",
+            "仅系统管理员与安全管理员可绑定 TOTP；当前账号角色不适用。",
+        )
+        return
+    if status != 200 or not isinstance(payload, dict):
+        st.error(
+            "绑定状态不可用："
+            f"{api_error_message(payload).strip() or f'HTTP {status}'}"
+        )
+        return
+
+    enabled = bool(payload.get("enabled"))
+    pending = bool(payload.get("pending"))
+    confirmed_at = str(payload.get("confirmed_at") or "")
+    issuer = str(payload.get("issuer") or "FinRAG-Saturn")
+    if enabled:
+        state_label, tone, hint = "已启用", "", "登录须输入动态验证码"
+    elif pending:
+        state_label, tone, hint = "待验证", "muted", "已生成密钥，尚未启用"
+    else:
+        state_label, tone, hint = "未绑定", "muted", "登录仅凭账号口令"
+    admin_ui.render_stat_cards(
+        (
+            {"label": "绑定状态", "value": state_label, "hint": hint, "tone": tone},
+            {
+                "label": "启用时间",
+                "value": confirmed_at.replace("T", " ")[:19] or "—",
+                "hint": "验证启用时刻（UTC）",
+                "tone": "ice",
+            },
+            {
+                "label": "验证器应用名",
+                "value": issuer,
+                "hint": "otpauth 绑定串中的展示名",
+                "tone": "ice",
+            },
+        )
+    )
+
+    if enabled:
+        _render_totp_disable_flow(settings)
+    else:
+        _render_totp_enroll_flow(settings, pending=pending)
+
+
+# ---------------------------------------------------------------------------
 # 页面入口
 # ---------------------------------------------------------------------------
 def main() -> None:
@@ -2578,6 +2884,8 @@ def main() -> None:
         _eval_page(settings, user)
     elif page == "users":
         _users_page(settings, user)
+    elif page == "totp":
+        _totp_page(settings, user)
     else:
         _audit_page(settings, user)
 
