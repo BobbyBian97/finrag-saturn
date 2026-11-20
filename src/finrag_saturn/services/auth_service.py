@@ -1,8 +1,14 @@
-"""认证用例（等保三级）：登录、会话校验、修改口令与登出。
+"""认证用例（等保三级）：登录、会话校验、修改口令与登出、TOTP 双因素。
 
 - 口令 PBKDF2-HMAC-SHA256（600k，随机盐）；
 - 连续失败锁定、90 天轮换、首登/重置强制改密；
-- 服务端仅存会话令牌 SHA-256 哈希，支持即时吊销与并发上限。
+- 服务端仅存会话令牌 SHA-256 哈希，支持即时吊销与并发上限；
+- TOTP（T3，RFC 6238）：仅 sysadmin/secadmin，默认关闭（FINRAG_TOTP_ENABLE）；
+  ±1 步容忍、totp_last_step 单调锚点防重放（同一步的码只接受一次）。
+
+secret 存储说明：``totp_secret`` 以 base32 明文落库——项目无既有加密
+设施，不自创弱加密；泄露该列须同时持有持续口令才可伪造动态码。
+所有日志/审计 detail 绝不含 secret 或 otpauth URL。
 """
 from __future__ import annotations
 
@@ -15,13 +21,25 @@ from datetime import datetime, timedelta, timezone
 from finrag_saturn.config import Settings
 from finrag_saturn.core.exceptions import (
     AuthenticationError,
+    ConflictError,
+    NotFoundError,
     PermissionDeniedError,
+    TotpInvalidError,
+    TotpRequiredError,
     ValidationError,
 )
 from finrag_saturn.core.protocols import AuditLogger, AuthStore
 from finrag_saturn.core.security.audit import AuditAction, AuditService
 from finrag_saturn.core.security.password_policy import validate_password
 from finrag_saturn.core.security.passwords import hash_password, verify_password
+from finrag_saturn.core.totp import (
+    DEFAULT_DRIFT_STEPS,
+    DEFAULT_PERIOD,
+    generate_secret,
+    otpauth_url,
+    step_for,
+    verify_totp,
+)
 from finrag_saturn.types import AuthSession, User
 
 SCOPE_FULL = "full"
@@ -30,6 +48,10 @@ PASSWORD_CHANGE_MINUTES = 10
 MAX_SESSIONS_PER_USER = 3
 LOGIN_ERROR_MESSAGE = "用户名或密码错误"
 ALLOWED_LOGIN_ROLES = frozenset({"sysadmin", "secadmin", "auditor"})
+# TOTP 双因素仅面向系统管理员/安全管理员（auditor 不绑定）。
+TOTP_ROLES = frozenset({"sysadmin", "secadmin"})
+TOTP_REQUIRED_MESSAGE = "该账号已启用动态口令（TOTP），请输入验证码后重新登录"
+TOTP_INVALID_MESSAGE = "动态口令错误或已失效，请确认后重试"
 # 未知/禁用/锁定账号也执行一次等价 PBKDF2 校验，避免以响应时间枚举账号状态。
 _DUMMY_PASSWORD_HASH = (
     "pbkdf2_sha256$600000$0kzg+I70NdZGPzXD9HGs4g==$"
@@ -77,6 +99,16 @@ class LoginResult:
     must_change_password: bool
     profile: UserProfile
     scope: str = SCOPE_FULL
+
+
+@dataclass(frozen=True)
+class TotpStatus:
+    """当前账号 TOTP 绑定状态（不含 secret）。"""
+
+    enabled: bool
+    pending: bool
+    confirmed_at: str | None = None
+    issuer: str = ""
 
 
 class AuthService:
@@ -132,6 +164,7 @@ class AuthService:
         *,
         ip: str = "",
         user_agent: str = "",
+        totp_code: str | None = None,
     ) -> LoginResult:
         clean_username = (username or "").strip()
         user = self.store.get_user_by_username(clean_username) if clean_username else None
@@ -231,6 +264,13 @@ class AuthService:
             )
             raise PermissionDeniedError("该账号角色不允许登录管理端")
 
+        # T3 TOTP 登录门：仅在全局开关开启时生效；关闭时零额外查询，
+        # 登录行为与现状逐字节一致。
+        if self.settings.totp_enable:
+            self._login_totp_gate(
+                user, code=totp_code, ip=ip, user_agent=user_agent
+            )
+
         self.store.reset_login_failure(user.id, last_login_at=now.isoformat())
         profile = self.profile_for(user)
         scope = SCOPE_PASSWORD_CHANGE if profile.must_change_password else SCOPE_FULL
@@ -294,6 +334,282 @@ class AuthService:
             resource="auth",
             detail=detail,
             outcome="failed",
+        )
+
+    # ---- TOTP 双因素（T3）----
+
+    def _totp_step(self) -> int:
+        """当前步计数器（与注入时钟一致，测试可冻结时间）。"""
+        return step_for(self._now().timestamp(), period=DEFAULT_PERIOD)
+
+    def _totp_fail_reason(self, secret: str, code: str, *, step: int) -> str:
+        """区分错码与重放：去掉锚点后可匹配 = 该码对应步已被消费。"""
+        replayed = verify_totp(secret, code, step=step, last_step=None) is not None
+        return "totp_replay" if replayed else "bad_totp"
+
+    def _login_totp_gate(
+        self,
+        user: User,
+        *,
+        code: str | None,
+        ip: str = "",
+        user_agent: str = "",
+    ) -> None:
+        """已启用 TOTP 的账号：口令通过后必须提供有效且未消费的动态码。
+
+        - 缺码 → TotpRequiredError（路由层转写 401 ``totp_required``）；
+        - 错码/重放 → 计入登录失败（走既有锁定阈值）并 TotpInvalidError
+          （401 ``invalid_totp``）；
+        - 命中后 ``totp_last_step`` 单调推进到实际匹配步（±1 步容忍）。
+        审计 detail 绝不含 secret/验证码原文。
+        """
+        totp = self.store.get_user_totp(user.id) or {}
+        secret = str(totp.get("totp_secret") or "")
+        if not totp.get("totp_enabled") or not secret:
+            return
+        if not code:
+            raise TotpRequiredError(TOTP_REQUIRED_MESSAGE)
+        step = self._totp_step()
+        matched = verify_totp(
+            secret,
+            code,
+            step=step,
+            last_step=totp.get("totp_last_step"),
+            drift_steps=DEFAULT_DRIFT_STEPS,
+        )
+        if matched is None:
+            reason = self._totp_fail_reason(secret, code, step=step)
+            state = self.store.record_login_failure(
+                user.id,
+                max_failures=self.settings.auth_max_failures,
+                lock_minutes=self.settings.auth_lock_minutes,
+            )
+            detail = {
+                "username": user.username,
+                "reason": reason,
+                "failed_attempts": state["failed_attempts"],
+                "ip": ip,
+                "user_agent": user_agent,
+            }
+            if state["locked_until"]:
+                self.store.prune_user_auth_sessions(user.id, keep=0)
+                self._record(
+                    user_id=user.id,
+                    action=AuditAction.ACCOUNT_LOCKED,
+                    resource="auth",
+                    detail={**detail, "locked_until": state["locked_until"]},
+                    outcome="locked",
+                )
+            self._record(
+                user_id=user.id,
+                action=AuditAction.LOGIN_FAILED,
+                resource="auth",
+                detail=detail,
+                outcome="failed",
+            )
+            raise TotpInvalidError(TOTP_INVALID_MESSAGE)
+        if not self.store.advance_totp_last_step(user.id, matched):
+            # 并发请求已消费同一验证码：按重放处理（同样计入锁定阈值）。
+            state = self.store.record_login_failure(
+                user.id,
+                max_failures=self.settings.auth_max_failures,
+                lock_minutes=self.settings.auth_lock_minutes,
+            )
+            self._record(
+                user_id=user.id,
+                action=AuditAction.LOGIN_FAILED,
+                resource="auth",
+                detail={
+                    "username": user.username,
+                    "reason": "totp_replay",
+                    "failed_attempts": state["failed_attempts"],
+                    "ip": ip,
+                    "user_agent": user_agent,
+                },
+                outcome="failed",
+            )
+            raise TotpInvalidError(TOTP_INVALID_MESSAGE)
+
+    def totp_status(self, user: User) -> TotpStatus:
+        """当前账号绑定状态；pending = 已生成密钥但尚未验证启用。"""
+        totp = self.store.get_user_totp(user.id) or {}
+        has_secret = bool(totp.get("totp_secret"))
+        enabled = bool(totp.get("totp_enabled")) and has_secret
+        return TotpStatus(
+            enabled=enabled,
+            pending=has_secret and not enabled,
+            confirmed_at=totp.get("totp_confirmed_at"),
+            issuer=self.settings.totp_issuer,
+        )
+
+    def _totp_manage_gate(self, user: User) -> None:
+        """管理端 TOTP 操作的公共前置：开关关闭 404、角色不符 403。"""
+        if not self.settings.totp_enable:
+            raise NotFoundError("TOTP 双因素认证未启用")
+        if user.role not in TOTP_ROLES:
+            raise PermissionDeniedError("仅系统管理员/安全管理员可管理 TOTP")
+
+    def totp_enroll(
+        self,
+        user: User,
+        *,
+        ip: str = "",
+        user_agent: str = "",
+    ) -> tuple[str, str]:
+        """生成新密钥（未启用可重复 enroll 覆盖；已启用需先 disable）。
+
+        返回 (secret, otpauth_url)；二者仅通过本响应一次性下发给绑定
+        用户，绝不写入日志/审计。
+        """
+        self._totp_manage_gate(user)
+        existing = self.store.get_user_totp(user.id) or {}
+        if existing.get("totp_enabled") and existing.get("totp_secret"):
+            raise ConflictError("TOTP 已启用，请先禁用后再重新绑定")
+        secret = generate_secret()
+        self.store.set_user_totp_secret(user.id, secret)
+        url = otpauth_url(
+            secret, account=user.username, issuer=self.settings.totp_issuer
+        )
+        self._record(
+            user_id=user.id,
+            action=AuditAction.TOTP_ENROLL,
+            resource="auth",
+            detail={
+                "username": user.username,
+                "role": user.role,
+                "ip": ip,
+                "user_agent": user_agent,
+            },
+        )
+        return secret, url
+
+    def totp_verify(
+        self,
+        user: User,
+        code: str,
+        *,
+        ip: str = "",
+        user_agent: str = "",
+    ) -> None:
+        """校验 6 位码 → enabled=true 并记录 confirmed_at；失败 401。"""
+        self._totp_manage_gate(user)
+        totp = self.store.get_user_totp(user.id) or {}
+        secret = str(totp.get("totp_secret") or "")
+        if not secret:
+            raise ValidationError("尚未生成 TOTP 密钥，请先绑定（enroll）")
+        step = self._totp_step()
+        matched = verify_totp(
+            secret,
+            code,
+            step=step,
+            last_step=totp.get("totp_last_step"),
+            drift_steps=DEFAULT_DRIFT_STEPS,
+        )
+        if matched is None:
+            self._record(
+                user_id=user.id,
+                action=AuditAction.TOTP_ENABLE,
+                resource="auth",
+                detail={
+                    "username": user.username,
+                    "reason": self._totp_fail_reason(secret, code, step=step),
+                    "ip": ip,
+                    "user_agent": user_agent,
+                },
+                outcome="failed",
+            )
+            raise TotpInvalidError(TOTP_INVALID_MESSAGE)
+        confirmed_at = self._now().isoformat()
+        if not self.store.confirm_user_totp(
+            user.id, confirmed_at=confirmed_at, last_step=matched
+        ):
+            # 该步已被并发请求消费：按重放处理，不启用。
+            self._record(
+                user_id=user.id,
+                action=AuditAction.TOTP_ENABLE,
+                resource="auth",
+                detail={
+                    "username": user.username,
+                    "reason": "totp_replay",
+                    "ip": ip,
+                    "user_agent": user_agent,
+                },
+                outcome="failed",
+            )
+            raise TotpInvalidError(TOTP_INVALID_MESSAGE)
+        self._record(
+            user_id=user.id,
+            action=AuditAction.TOTP_ENABLE,
+            resource="auth",
+            detail={
+                "username": user.username,
+                "confirmed_at": confirmed_at,
+                "ip": ip,
+                "user_agent": user_agent,
+            },
+        )
+
+    def totp_disable(
+        self,
+        user: User,
+        code: str,
+        *,
+        ip: str = "",
+        user_agent: str = "",
+    ) -> None:
+        """需有效动态码 → 清空 secret 并置 enabled=false。"""
+        self._totp_manage_gate(user)
+        totp = self.store.get_user_totp(user.id) or {}
+        secret = str(totp.get("totp_secret") or "")
+        if not secret:
+            raise ConflictError("该账号未绑定 TOTP")
+        step = self._totp_step()
+        matched = verify_totp(
+            secret,
+            code,
+            step=step,
+            last_step=totp.get("totp_last_step"),
+            drift_steps=DEFAULT_DRIFT_STEPS,
+        )
+        if matched is None:
+            self._record(
+                user_id=user.id,
+                action=AuditAction.TOTP_DISABLE,
+                resource="auth",
+                detail={
+                    "username": user.username,
+                    "reason": self._totp_fail_reason(secret, code, step=step),
+                    "ip": ip,
+                    "user_agent": user_agent,
+                },
+                outcome="failed",
+            )
+            raise TotpInvalidError(TOTP_INVALID_MESSAGE)
+        if not self.store.advance_totp_last_step(user.id, matched):
+            # 该步已被并发请求消费：按重放处理，不执行禁用。
+            self._record(
+                user_id=user.id,
+                action=AuditAction.TOTP_DISABLE,
+                resource="auth",
+                detail={
+                    "username": user.username,
+                    "reason": "totp_replay",
+                    "ip": ip,
+                    "user_agent": user_agent,
+                },
+                outcome="failed",
+            )
+            raise TotpInvalidError(TOTP_INVALID_MESSAGE)
+        self.store.disable_user_totp(user.id)
+        self._record(
+            user_id=user.id,
+            action=AuditAction.TOTP_DISABLE,
+            resource="auth",
+            detail={
+                "username": user.username,
+                "ip": ip,
+                "user_agent": user_agent,
+            },
         )
 
     # ---- 会话校验 ----

@@ -171,6 +171,30 @@ class UserOut(BaseModel):
 class LoginRequest(BaseModel):
     username: str
     password: str
+    # T3 TOTP：账号已启用 TOTP 且全局开关开启时必填；其余场景忽略。
+    totp_code: str | None = None
+
+
+class TotpVerifyRequest(BaseModel):
+    code: str
+
+
+class TotpDisableRequest(BaseModel):
+    code: str
+
+
+class TotpStatusResponse(BaseModel):
+    enabled: bool
+    pending: bool
+    confirmed_at: str | None = None
+    issuer: str
+
+
+class TotpEnrollResponse(BaseModel):
+    """绑定材料仅经本响应一次性下发；勿缓存/转发/写日志。"""
+
+    secret: str
+    otpauth_url: str
 
 
 class LoginResponse(BaseModel):

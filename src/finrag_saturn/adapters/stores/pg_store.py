@@ -863,6 +863,76 @@ class PgStore:
             (last_login_at, user_id),
         )
 
+    # ---- TOTP 双因素（T3）----
+    # 列由 Alembic t3t0001 添加（users.totp_secret/totp_enabled/
+    # totp_confirmed_at/totp_last_step）。读取仅在 FINRAG_TOTP_ENABLE=true
+    # 的登录门与 /auth/totp/* 端点发生：开关关闭（默认）时不查询这些列，
+    # 未执行迁移的库行为与现状一致。
+    #
+    # 安全说明：totp_secret 以 base32 明文落库（项目无既有加密设施，不
+    # 自创弱加密）；泄露该列 + 持续口令才可伪造动态码，列值绝不回显。
+
+    def get_user_totp(self, user_id: str) -> dict[str, Any] | None:
+        rows = self._query(
+            "SELECT totp_secret, totp_enabled, totp_confirmed_at, totp_last_step "
+            "FROM users WHERE id = %s",
+            (user_id,),
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "totp_secret": row["totp_secret"],
+            "totp_enabled": bool(row["totp_enabled"]),
+            "totp_confirmed_at": row["totp_confirmed_at"],
+            "totp_last_step": (
+                int(row["totp_last_step"])
+                if row["totp_last_step"] is not None
+                else None
+            ),
+        }
+
+    def set_user_totp_secret(self, user_id: str, secret: str) -> None:
+        """enroll/重新 enroll：写入新密钥并复位启用状态与重放锚点。"""
+        rowcount = self._execute(
+            "UPDATE users SET totp_secret = %s, totp_enabled = FALSE, "
+            "totp_confirmed_at = NULL, totp_last_step = NULL WHERE id = %s",
+            (secret, user_id),
+        )
+        if rowcount == 0:
+            raise NotFoundError(f"用户不存在：{user_id}")
+
+    def confirm_user_totp(
+        self, user_id: str, *, confirmed_at: str, last_step: int
+    ) -> bool:
+        """验证成功即启用；同一步只能确认一次（条件更新防并发重放）。"""
+        rowcount = self._execute(
+            "UPDATE users SET totp_enabled = TRUE, totp_confirmed_at = %s, "
+            "totp_last_step = %s WHERE id = %s "
+            "AND (totp_last_step IS NULL OR totp_last_step < %s)",
+            (confirmed_at, last_step, user_id, last_step),
+        )
+        return rowcount > 0
+
+    def disable_user_totp(self, user_id: str) -> None:
+        """禁用并清空密钥（含 confirmed_at 与重放锚点）。"""
+        rowcount = self._execute(
+            "UPDATE users SET totp_secret = NULL, totp_enabled = FALSE, "
+            "totp_confirmed_at = NULL, totp_last_step = NULL WHERE id = %s",
+            (user_id,),
+        )
+        if rowcount == 0:
+            raise NotFoundError(f"用户不存在：{user_id}")
+
+    def advance_totp_last_step(self, user_id: str, step: int) -> bool:
+        """重放锚点单调推进：仅当 step 严格大于现存锚点才更新。"""
+        rowcount = self._execute(
+            "UPDATE users SET totp_last_step = %s WHERE id = %s "
+            "AND (totp_last_step IS NULL OR totp_last_step < %s)",
+            (step, user_id, step),
+        )
+        return rowcount > 0
+
     def add_password_history(
         self,
         user_id: str,
