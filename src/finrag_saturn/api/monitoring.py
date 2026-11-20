@@ -19,6 +19,19 @@ logger = logging.getLogger("finrag.access")
 
 _FORCE_VALUES = {"1", "true", "yes", "on"}
 
+# 访问日志 user 字段的防注入上限：X-FinRAG-User 可被客户端任意伪造，
+# 只保留可打印字符并截断，杜绝换行伪造日志行 / 超长灌水（dev 回退身份
+# 本就仅用于本地联调，截断不影响排障语义）。
+_LOG_VALUE_MAX = 64
+
+
+def sanitize_log_value(raw: str | None, *, max_len: int = _LOG_VALUE_MAX) -> str:
+    """请求头 → 结构化日志字段的统一清洗：去控制字符、截断。"""
+    if not raw:
+        return "-"
+    cleaned = "".join(ch for ch in raw if ch.isprintable()).strip()
+    return cleaned[:max_len] or "-"
+
 
 class MonitoringMiddleware:
     """纯 ASGI 中间件；监控关闭时直接透传，无额外开销。"""
@@ -105,6 +118,6 @@ class MonitoringMiddleware:
                     "route": route_path,
                     "status": status_code,
                     "duration_ms": round(duration_ms, 1),
-                    "user": headers.get("x-finrag-user", "-"),
+                    "user": sanitize_log_value(headers.get("x-finrag-user")),
                 },
             )

@@ -5,8 +5,15 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-api.ps1 -Env prod
 # The effective env is recorded in data\api-env.txt so an idempotent re-run can
 # warn when the requested env differs from what is actually listening.
+# Monitoring scrape: the API always keeps its loopback listener on 127.0.0.1:8010
+# and additionally binds the WSL virtual-adapter IP (auto-probed below) so the
+# Prometheus container inside WSL can scrape /metrics through the NAT gateway.
+# Pass -NoMonitorBind to skip the extra bind (loopback only).
 # Logs: data\api.out.log, data\api.err.log
-param([string]$Env = $(if ($env:FINRAG_ENV) { $env:FINRAG_ENV } else { "dev" }))
+param(
+    [string]$Env = $(if ($env:FINRAG_ENV) { $env:FINRAG_ENV } else { "dev" }),
+    [switch]$NoMonitorBind
+)
 $ErrorActionPreference = "Continue"
 if (-not $Env) { $Env = "dev" }
 $root = "D:\workspace\AI-RAGFinance\finrag-saturn"
@@ -67,11 +74,49 @@ $env:FINRAG_MAX_RETRIES = "1"
 $env:NO_PROXY = "127.0.0.1,localhost"
 $env:no_proxy = "127.0.0.1,localhost"
 
+# Monitoring scrape link (T3): probe the WSL virtual adapter's host-side IPv4
+# address. WSL reaches the Windows host through this NAT gateway IP, so binding
+# it lets the Prometheus container inside WSL scrape /metrics while the API
+# keeps its loopback listener untouched (deploy\serve_api.py binds 127.0.0.1
+# first and only *tries* the extra host - a failed bind is a warning, never a
+# startup failure). No firewall changes; nothing listens on 0.0.0.0.
+if (-not $NoMonitorBind) {
+    $wslIp = $null
+    try {
+        $wslIp = (Get-NetIPAddress -InterfaceAlias 'vEthernet (WSL)' `
+            -AddressFamily IPv4 -ErrorAction Stop |
+            Where-Object { $_.IPAddress } |
+            Select-Object -First 1).IPAddress
+    } catch {
+        # Older/custom WSL networking may not expose this adapter: warn and
+        # fall back to loopback-only (Prometheus target stays DOWN until the
+        # operator passes FINRAG_API_EXTRA_HOSTS manually).
+        Write-Host "WARN: WSL adapter 'vEthernet (WSL)' not found; API stays loopback-only. Prometheus target will be DOWN."
+    }
+    if ($wslIp) {
+        $env:FINRAG_API_EXTRA_HOSTS = "$wslIp"
+        Write-Host "Monitoring bind: extra host $wslIp (WSL NAT gateway; disable with -NoMonitorBind)"
+    } else {
+        Write-Host "WARN: no WSL gateway IP detected; continuing loopback-only."
+    }
+} else {
+    # Honor the switch even when the operator's environment already carries
+    # FINRAG_API_EXTRA_HOSTS: clear it so serve_api.py binds loopback only.
+    $env:FINRAG_API_EXTRA_HOSTS = $null
+    Write-Host "Monitoring extra bind skipped (-NoMonitorBind); API loopback-only."
+}
+
+# deploy\serve_api.py keeps the exact uvicorn semantics (127.0.0.1:8010 primary,
+# factory app) and additionally binds FINRAG_API_EXTRA_HOSTS when set above.
+$serveScript = Join-Path $root "deploy\serve_api.py"
 Start-Process -FilePath $python `
-    -ArgumentList @("-m", "uvicorn", "finrag_saturn.api.app:create_app", "--factory",
-                    "--host", "127.0.0.1", "--port", "8010") `
+    -ArgumentList @($serveScript, "--host", "127.0.0.1", "--port", "8010") `
     -WorkingDirectory $root -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logDir "api.out.log") `
     -RedirectStandardError (Join-Path $logDir "api.err.log")
 Set-Content -Path $marker -Value $Env -NoNewline -Encoding ascii
-Write-Host "API starting on http://127.0.0.1:8010 (env: $Env)"
+if ($env:FINRAG_API_EXTRA_HOSTS) {
+    Write-Host "API starting on http://127.0.0.1:8010 + http://$($env:FINRAG_API_EXTRA_HOSTS):8010 (env: $Env)"
+} else {
+    Write-Host "API starting on http://127.0.0.1:8010 (env: $Env)"
+}

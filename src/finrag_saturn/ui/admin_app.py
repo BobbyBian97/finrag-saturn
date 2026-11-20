@@ -89,6 +89,9 @@ _NAV_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...]], ...] = (
 )
 
 # 双层限制的前端一半：服务端按角色鉴权，UI 同时过滤导航并校验 dispatch。
+# 「monitor」页可见角色必须 ⊆ api/routers/monitor.py::_VIEWER_ROLES
+# （监控查看权 = sysadmin + auditor；secadmin 只管账号治理，不看链路），
+# tests/test_observability.py 锚定该一致性——合并冲突时勿给 secadmin 开 monitor。
 _ROLE_PAGES: dict[str, frozenset[str]] = {
     "sysadmin": frozenset({"ingest", "documents", "index", "eval", "monitor"}),
     "secadmin": frozenset({"users"}),
