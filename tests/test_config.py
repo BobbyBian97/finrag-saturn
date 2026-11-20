@@ -18,6 +18,10 @@ def test_defaults() -> None:
     assert s.audit_retention_days == 180
     assert s.max_context_chars == 8000
     assert s.chunk_keep_table_whole is True
+    assert s.monitoring_enable is True
+    assert s.monitoring_log_format == "auto"
+    assert s.monitoring_sample_rate == -1.0
+    assert s.monitoring_slow_ms == 3000
 
 
 def test_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -27,6 +31,9 @@ def test_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FINRAG_DISCLAIMER_TEXT", "测试声明")
     monkeypatch.setenv("FINRAG_MAX_CONTEXT_CHARS", "4000")
     monkeypatch.setenv("FINRAG_CHUNK_KEEP_TABLE_WHOLE", "false")
+    monkeypatch.setenv("FINRAG_MONITORING_ENABLE", "false")
+    monkeypatch.setenv("FINRAG_MONITORING_SLOW_MS", "1500")
+    monkeypatch.setenv("FINRAG_MONITORING_SAMPLE_RATE", "0.25")
     s = Settings.from_env()
     assert s.top_k == 7
     assert s.embedding_enable is False
@@ -34,6 +41,9 @@ def test_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.disclaimer_text == "测试声明"
     assert s.max_context_chars == 4000
     assert s.chunk_keep_table_whole is False
+    assert s.monitoring_enable is False
+    assert s.monitoring_slow_ms == 1500
+    assert s.monitoring_sample_rate == 0.25
 
 
 def test_auth_defaults() -> None:

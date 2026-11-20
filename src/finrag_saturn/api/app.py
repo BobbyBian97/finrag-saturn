@@ -8,6 +8,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from finrag_saturn import __version__
 from finrag_saturn.api import deps
+from finrag_saturn.api.monitoring import MonitoringMiddleware
 from finrag_saturn.api.routers import (
     audit,
     auth,
@@ -19,6 +20,7 @@ from finrag_saturn.api.routers import (
     sessions,
     users,
 )
+from finrag_saturn.api.routers import monitor as monitor_routes
 from finrag_saturn.api.security_middleware import (
     RateLimitMiddleware,
     SecurityHeadersMiddleware,
@@ -130,6 +132,10 @@ def create_app(
     if max_upload_bytes is None:
         max_upload_bytes = settings.max_upload_bytes
     is_prod = settings.env == "prod"
+    from finrag_saturn.observability import monitor
+
+    # 工厂路径先行生效（uvicorn --factory 无请求也会构建应用）；容器装配时再校准。
+    monitor.configure(settings)
     app = FastAPI(
         title="FinRAG-Saturn",
         version=__version__,
@@ -140,15 +146,16 @@ def create_app(
     )
     app.state.max_upload_bytes = max_upload_bytes
     app.state.finrag_settings = settings
-    # 中间件栈（后添加者在最外层）：SecurityHeaders 最外，保证 413/429/CORS
-    # 等短路响应也携带安全头；SSE 响应的缓存头不被覆盖（中间件内部跳过）。
+    # 中间件栈（后添加者在最外层）：Monitoring 最外，413/429/CORS/安全头等
+    # 短路响应也计入请求指标；监控关闭时直接透传，无额外开销。
     app.add_middleware(UploadSizeLimitMiddleware)
     app.add_middleware(
         RateLimitMiddleware,
         auth_cpm=settings.rate_limit_auth_cpm,
         anon_qpm=settings.rate_limit_anonymous_qpm,
         anon_paths=("/api/v1/qa/ask", "/api/v1/qa/stream"),
-        exempt_paths=("/healthz",),
+        # /metrics 供 Prometheus 回环采集：与 /healthz 同样免限流（无鉴权只读）。
+        exempt_paths=("/healthz", "/metrics"),
         trust_proxy=settings.trust_proxy,
         container_provider=_middleware_container,
     )
@@ -164,8 +171,11 @@ def create_app(
             max_age=600,
         )
     app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(MonitoringMiddleware)
     for module in (health, auth, users, qa, sessions, documents, files, audit, eval):
         app.include_router(module.router)
+    app.include_router(monitor_routes.router)
+    app.include_router(monitor_routes.metrics_router)
 
     @app.exception_handler(FinragError)
     async def _finrag_error_handler(request: Request, exc: FinragError) -> JSONResponse:

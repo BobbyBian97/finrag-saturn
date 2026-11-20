@@ -36,6 +36,7 @@ from finrag_saturn.core.protocols import (
     StorageProvider,
 )
 from finrag_saturn.core.security.audit import AuditAction, AuditService
+from finrag_saturn.observability import monitor
 from finrag_saturn.types import (
     Chunk,
     ChunkPolicy,
@@ -407,10 +408,12 @@ class IngestService:
                     self._resolve_temp_dir(),
                     filename=file_record.original_name,
                 ) as local_path:
-                    loaded = loader.load(local_path, meta=loader_meta)
+                    with monitor.span("ingest.load", format=str(fmt or "")):
+                        loaded = loader.load(local_path, meta=loader_meta)
             else:
                 loader = self._select_loader(pending.format)
-                loaded = loader.load(Path(pending.source_uri), meta=loader_meta)
+                with monitor.span("ingest.load", format=str(pending.format or "")):
+                    loaded = loader.load(Path(pending.source_uri), meta=loader_meta)
 
             # 身份字段以库中 PENDING 行为准；解析结果只补充标题/正文/meta。
             loaded.id = pending.id
@@ -436,7 +439,11 @@ class IngestService:
             # 解析结果只留在内存，不写回旧行：解析期间行保持 prepare 时的旧业务
             # 字段（标题/版本/旧产物），提交阶段才落 INDEXING/INDEXED。
 
-            chunks = self.chunker.chunk(loaded, policy=self.policy)
+            with monitor.span(
+                "ingest.chunk", format=str(pending.format or "")
+            ) as span:
+                chunks = self.chunker.chunk(loaded, policy=self.policy)
+                span.set_attribute("chunks", len(chunks))
             if not chunks:
                 raise IngestError("未提取到可索引文本（可能为扫描件或空文档）")
             # P0-6：删除旧切片/写新索引之前先审计数值完整性与结构指标。
@@ -462,6 +469,10 @@ class IngestService:
                 )
         except Exception as exc:  # noqa: BLE001 - 失败须落状态后统一抛 IngestError
             logger.exception("文档解析失败：%s", document_id)
+            monitor.metrics.inc_counter(
+                "finrag_ingest_total",
+                labels=(("format", str(pending.format or "")), ("status", "failed")),
+            )
             self._record_parse_failure(pending, internal, attempt, exc)
             raise IngestError(self._error_text(exc)) from exc
 
@@ -485,11 +496,18 @@ class IngestService:
             if not self.store.update_document_if_exists(loaded):
                 raise IngestError("文档已被删除，放弃本次接入")
 
-            if attempt is not None:
-                index_cleared = True
-                self.indexer.delete_document(loaded.id)
-            stats = self.indexer.upsert(chunks)
-            self.store.save_index_stats(stats)
+            with monitor.span("ingest.index", chunks=len(chunks)) as span:
+                if attempt is not None:
+                    index_cleared = True
+                    self.indexer.delete_document(loaded.id)
+                stats = self.indexer.upsert(chunks)
+                self.store.save_index_stats(stats)
+                span.set_attributes(
+                    {
+                        "doc_count": stats.doc_count,
+                        "chunk_count": stats.chunk_count,
+                    }
+                )
 
             # 成功后才清除错误与 attempt，并固化本次实际生效的标题来源。
             internal.pop("attempt", None)
@@ -517,6 +535,10 @@ class IngestService:
                 raise IngestError("文档已被删除，放弃本次接入")
         except Exception as exc:  # noqa: BLE001 - 提交失败须恢复或置 failed
             logger.exception("文档提交索引失败：%s", document_id)
+            monitor.metrics.inc_counter(
+                "finrag_ingest_total",
+                labels=(("format", str(pending.format or "")), ("status", "failed")),
+            )
             self._record_commit_failure(
                 document_id,
                 internal,
@@ -526,6 +548,10 @@ class IngestService:
                 index_cleared=index_cleared,
             )
             raise IngestError(self._error_text(exc)) from exc
+        monitor.metrics.inc_counter(
+            "finrag_ingest_total",
+            labels=(("format", str(pending.format or "")), ("status", "ok")),
+        )
 
         if self._audit is not None:
             detail: dict[str, Any] = {
