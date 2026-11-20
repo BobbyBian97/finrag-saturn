@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import random
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -143,6 +144,8 @@ def stack(_schema):
     runner.shutdown()
     _teardown_valkey(store)
     store.close()
+    # 测试素材落仓库 data/tmp（禁写 C 盘）；会话级唯一目录，用后即删。
+    shutil.rmtree(_WORK_DIR, ignore_errors=True)
 
 
 def _teardown_valkey(store: PgStore) -> None:
@@ -200,7 +203,9 @@ def _burst_worker(ingest: IngestService, store: PgStore, *, max_jobs: int = 1,
     )
 
 
-def _wait_terminal(store: PgStore, document_id: str, timeout: float = 30.0):
+def _wait_terminal(store: PgStore, document_id: str, timeout: float = 90.0):
+    # 30s 在演练库 WAL 拥塞（并发全量套件/生产重接入）下曾连续超时；90s 仍远
+    # 低于作业超时，只影响测试等待上限，不放宽任何产品语义。
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         doc = store.get_document(document_id)
