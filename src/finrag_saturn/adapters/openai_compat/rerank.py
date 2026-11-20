@@ -8,6 +8,7 @@ import httpx
 
 from finrag_saturn.core.exceptions import ProviderError
 from finrag_saturn.core.protocols import RerankProvider
+from finrag_saturn.observability import monitor
 
 
 class OpenAICompatRerankProvider(RerankProvider):
@@ -47,25 +48,34 @@ class OpenAICompatRerankProvider(RerankProvider):
             "documents": list(documents),
             "top_n": min(top_k, len(documents)),
         }
-        last_error: Exception | None = None
-        for attempt in range(self.max_retries):
-            try:
-                response = httpx.post(
-                    self._url(),
-                    json=payload,
-                    headers=self._headers(),
-                    timeout=self.timeout,
-                )
-                response.raise_for_status()
-                scores = [0.0] * len(documents)
-                for item in response.json().get("results", []):
-                    index = int(item.get("index", -1))
-                    if 0 <= index < len(scores):
-                        score = item.get("relevance_score", item.get("score", 0.0))
-                        scores[index] = float(score)
-                return scores
-            except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-                last_error = exc
-                if attempt + 1 < self.max_retries:
-                    time.sleep(min(0.5 * (attempt + 1), 2.0))
-        raise ProviderError(f"Rerank 调用失败：{last_error}")
+        with monitor.span(
+            "provider.rerank",
+            provider="openai_compat",
+            model=self.model,
+            documents=len(documents),
+        ) as span:
+            last_error: Exception | None = None
+            for attempt in range(self.max_retries):
+                span.set_attribute("attempts", attempt + 1)
+                try:
+                    response = httpx.post(
+                        self._url(),
+                        json=payload,
+                        headers=self._headers(),
+                        timeout=self.timeout,
+                    )
+                    response.raise_for_status()
+                    scores = [0.0] * len(documents)
+                    for item in response.json().get("results", []):
+                        index = int(item.get("index", -1))
+                        if 0 <= index < len(scores):
+                            score = item.get(
+                                "relevance_score", item.get("score", 0.0)
+                            )
+                            scores[index] = float(score)
+                    return scores
+                except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+                    last_error = exc
+                    if attempt + 1 < self.max_retries:
+                        time.sleep(min(0.5 * (attempt + 1), 2.0))
+            raise ProviderError(f"Rerank 调用失败：{last_error}")

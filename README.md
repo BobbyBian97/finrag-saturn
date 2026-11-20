@@ -248,6 +248,38 @@ C 盘。
 部署到测评环境前，请按 `docs/等保三级部署与安全配置.md` 完成 TLS、数据目录 ACL、
 审计保留 ≥180 天与默认账号处置。
 
+## 链路监控（全链路追踪 / 指标 / 结构化日志）
+
+开关为 `FINRAG_MONITORING_ENABLE`（默认开启）。关闭后中间件直接透传、span 为空操作，
+除 `/api/v1/monitor/status` 外的监控端点返回 404。
+
+| 端点 | 说明 |
+| --- | --- |
+| `GET /api/v1/monitor/status` | 开关、环境、采样率与保留链路数 |
+| `GET /api/v1/monitor/traces?limit=50` | 最近链路列表（管理端“链路监控”页可视化） |
+| `GET /api/v1/monitor/traces/{trace_id}` | 链路详情（阶段瀑布：开始偏移/耗时/状态/属性） |
+| `GET /api/v1/monitor/metrics` | 指标 JSON（计数/仪表盘/延迟 P50/P95/P99） |
+| `GET /metrics` | Prometheus 文本格式（无鉴权只读采集入口，已豁免限流） |
+
+采集范围：HTTP 请求 → 鉴权 → BM25/向量/RRF → 重排 → LLM → 引用/拒答 → 会话 → 审计，
+以及文档接入（加载/切片/索引）与索引重建。请求级链路 ID 通过 `X-Trace-Id` 响应头返回，
+入站 `X-Trace-Id`/`X-Request-Id` 可跨网关透传；`X-FinRAG-Trace: 1` 可强制采样单次请求。
+
+开发 / 生产差异（`FINRAG_ENV`）：
+
+| 维度 | dev | prod |
+| --- | --- | --- |
+| 采样率（`SAMPLE_RATE=-1` 自动） | 1.0 | 0.2 |
+| 日志格式（`LOG_FORMAT=auto`） | 文本单行 | JSON 单行（可加 `LOG_FILE` 落文件） |
+| 监控端点权限 | 本机开放 | 仅 sysadmin / admin / auditor（Bearer 会话） |
+
+`GET /metrics` 两个环境均无鉴权：只输出计数/耗时分位/状态码等聚合值，绝不包含
+问题/答案正文、用户标识或密钥；Prometheus 从 WSL 回环采集，接入步骤见
+`deploy/monitoring/README.md`（Prometheus + Grafana + Loki + Promtail）。
+
+全环境均不记录问题/答案正文，只记录结构与耗时；数据保留在进程内环形缓冲
+（`MONITORING_MAX_TRACES`），重启即清空，生产长期留存请接 `/metrics` 与日志文件。
+
 ## 测试与检查
 
 ```bash

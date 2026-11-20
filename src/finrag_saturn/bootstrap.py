@@ -45,6 +45,7 @@ from finrag_saturn.core.retrieval.rerank import RerankStage
 from finrag_saturn.core.security.authz import RoleBasedAuthorizer
 from finrag_saturn.core.security.password_policy import validate_password
 from finrag_saturn.core.security.passwords import hash_password
+from finrag_saturn.observability import monitor
 from finrag_saturn.services.auth_service import AuthService
 from finrag_saturn.services.corpus_service import CorpusService
 from finrag_saturn.services.files_service import FilesService
@@ -302,6 +303,7 @@ def build_container(
 ) -> Container:
     """构建完整依赖图；chat/embedder/storage 可注入（测试或本地替身）。"""
     settings = settings or load_app_settings()
+    monitor.configure(settings)  # 链路监控总开关在此生效（关闭时零埋点开销）
     store = _build_store(settings)
     storage = storage or _build_storage(settings)
     temp_dir = settings.upload_temp_dir or str(Path(settings.data_dir) / "tmp")
