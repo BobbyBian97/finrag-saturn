@@ -1,0 +1,13 @@
+# FinRAG-Saturn T3 - 仪表盘供应入口：装载 /var/lib/grafana/dashboards
+apiVersion: 1
+providers:
+  - name: finrag
+    orgId: 1
+    folder: FinRAG
+    folderUid: finrag
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

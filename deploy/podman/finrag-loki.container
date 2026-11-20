@@ -1,0 +1,25 @@
+# FinRAG-Saturn T3 - Loki log store (rootful Quadlet unit)
+# Installed to /etc/containers/systemd/ by deploy/monitoring/install-monitoring.sh.
+# Data lives in named volume finrag-loki-data (WSL ext4.vhdx on D:) - never C:.
+[Unit]
+Description=FinRAG-Saturn T3: Loki (finrag-loki)
+
+[Container]
+Image=docker.io/grafana/loki:3.4.2
+ContainerName=finrag-loki
+Network=finrag-monitor
+PublishPort=127.0.0.1:3100:3100
+Volume=/etc/finrag/monitoring/loki-config.yml:/etc/loki/local-config.yaml:ro
+Volume=finrag-loki-data:/loki
+HealthCmd=wget -q -O /dev/null http://127.0.0.1:3100/ready
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=30s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

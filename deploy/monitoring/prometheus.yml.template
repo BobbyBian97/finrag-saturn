@@ -1,0 +1,31 @@
+# FinRAG-Saturn T3 - Prometheus 抓取配置（模板）
+#
+# install-monitoring.sh 会把 __FINRAG_API_TARGET__ 替换为实际地址后安装到
+# /etc/finrag/monitoring/prometheus.yml（容器内只读挂载为
+# /etc/prometheus/prometheus.yml）。
+#
+# 目标是跑在 Windows 宿主机上的 FinRAG API（只读 GET /metrics）。
+# WSL 容器 → Windows 宿主机的可达地址默认取 WSL 默认网关（NAT 网段里
+# Windows 侧的 IP，`ip route show default` 的第 3 列）。若被 Windows
+# 防火墙拦截，按约束**不改宿主机防火墙**：改用实际可达地址重跑安装脚本，
+# 例如（PowerShell 里查 Windows 本机地址后）：
+#   API_TARGET=192.168.x.x:8010 bash deploy/monitoring/install-monitoring.sh
+# 或临时以本机回环验证：API_TARGET=host.containers.internal:8010（netavark
+# 提供的宿主别名，指向 WSL 自身——仅当 API 改跑在 WSL 内时才可达）。
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  external_labels:
+    deployment: finrag-t3
+
+scrape_configs:
+  - job_name: finrag-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["__FINRAG_API_TARGET__"]
+        labels:
+          service: finrag-api
+    # FINRAG_MONITORING_ENABLE=false 时 /metrics 返回 404，
+    # 该目标在 Prometheus 里显示为 down，即为显式的关闭信号。
+    # 采集到的均为进程内聚合值（计数/耗时分位/状态码），不含问题/答案
+    # 正文、用户标识与密钥，无需额外脱敏 relabel。
