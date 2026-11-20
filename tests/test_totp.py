@@ -111,6 +111,78 @@ def test_verify_tolerates_grouping_whitespace() -> None:
     assert verify_totp(secret, f"{code[:3]} {code[3:]}", step=500) == 500
 
 
+# ---------------------------------------------------------------------------
+# R4 复测修复：Unicode 数字绝不抛异常（曾致 /auth/login、/totp/verify|disable
+# 裸 500——_normalize_code 保留 Unicode-Nd 数字、len==digits 守卫放行，
+# hmac.compare_digest 对非 ASCII 抛 TypeError）。
+# ---------------------------------------------------------------------------
+_SUPERSCRIPT = {
+    0: 0x2070, 1: 0x00B9, 2: 0x00B2, 3: 0x00B3,
+    4: 0x2074, 5: 0x2075, 6: 0x2076, 7: 0x2077, 8: 0x2078, 9: 0x2079,
+}
+
+
+def _shift_digits(code: str, base: int) -> str:
+    """把 ASCII 数字码平移到 Unicode-Nd 同形数字（全角 0xFF10 等）。"""
+    return "".join(chr(base + int(d)) for d in code)
+
+
+@pytest.mark.parametrize("base", [0xFF10, 0x0660, 0x0966, 0x2080])
+def test_verify_unicode_digits_are_invalid_not_exceptions(base: int) -> None:
+    secret = generate_secret()
+    step = 1_000_000
+    # 「正确码」的 Unicode-Nd 同形写法（全角/阿拉伯-印度/天城文/下标）：
+    # 一律按无效码返回 None，绝不进入 compare_digest。
+    shifted = _shift_digits(totp_at(secret, step), base)
+    assert verify_totp(secret, shifted, step=step) is None
+
+
+def test_verify_superscript_mixed_and_emoji_inputs() -> None:
+    secret = generate_secret()
+    step = 1_000_000
+    real = totp_at(secret, step)
+
+    superscript = "".join(chr(_SUPERSCRIPT[int(d)]) for d in real)
+    assert verify_totp(secret, superscript, step=step) is None
+    # ASCII 与全角混排：只要含非 ASCII 数字即无效。
+    mixed = real[0] + _shift_digits(real, 0xFF10)[1:]
+    assert verify_totp(secret, mixed, step=step) is None
+    # 纯 ASCII 且正确的码不受影响（回归保护）。
+    assert verify_totp(secret, real, step=step) == step
+    # emoji 属非数字分组符：剥离后剩正确 ASCII 码 → 照常校验通过
+    # （与空白/连字符容错同一设计；安全性质不变：仍需持有真码）。
+    assert verify_totp(secret, "\U0001F600" + real, step=step) == step
+
+
+@pytest.mark.parametrize("fill", ["1", "１", "x", " "])
+def test_verify_overlong_input_short_circuits(fill: str) -> None:
+    """超长输入（1e6 字符）按无效码短路返回，不抛异常、不做 O(n) 清洗。"""
+    secret = generate_secret()
+    assert verify_totp(secret, fill * 10**6, step=1_000_000) is None
+
+
+def test_login_totp_gate_rejects_unicode_code_without_raising(
+    store: SqliteStore,
+) -> None:
+    """登录门收到全角/Unicode 数字码：401 语义（TotpInvalidError）且计入
+    失败计数，绝不向上抛 TypeError。"""
+    clock = _Clock(59.0)
+    auth = _make_service(store, clock=clock)
+    user = _seed(store, "admin", "sysadmin")
+    secret, _url = auth.totp_enroll(user)
+    auth.totp_verify(user, totp_at(secret, step_for(clock.timestamp)))
+
+    step = step_for(clock.timestamp)
+    for code in (
+        _shift_digits(totp_at(secret, step), 0xFF10),  # 全角正确码同形
+        _shift_digits(totp_at(secret, step), 0x0660),  # 阿拉伯-印度
+        "1" * 10**6,  # 超长
+    ):
+        with pytest.raises(TotpInvalidError):
+            auth.login("admin", PASSWORD, totp_code=code)
+    assert store.get_user_security("admin")["failed_attempts"] == 3
+
+
 def test_verify_replay_anchor_semantics() -> None:
     secret = generate_secret()
     step = 2_000_000
@@ -462,6 +534,64 @@ def test_bad_totp_counts_toward_lockout(store: SqliteStore) -> None:
         )
     assert str(exc_info.value) == LOGIN_ERROR_MESSAGE
     assert store.query(action=AuditAction.ACCOUNT_LOCKED, limit=10)
+
+
+def test_totp_manage_failures_count_toward_lockout_and_reset_on_success(
+    store: SqliteStore,
+) -> None:
+    """R4 复测修复：verify/disable 失败此前不计锁定，持会话者可盲试。
+
+    现与登录门同一阈值：失败累计、成功清零（正常用户偶尔输错不累积）、
+    达阈值即锁定并吊销全部会话 + ACCOUNT_LOCKED 审计。
+    """
+    clock = _Clock(59.0)
+    auth = _make_service(store, clock=clock, max_failures=3)
+    user = _seed(store, "admin", "sysadmin")
+    secret, _url = auth.totp_enroll(user)
+    step = step_for(clock.timestamp)
+
+    # 绑定阶段（pending）连错两次 verify：计入失败计数。
+    for _ in range(2):
+        with pytest.raises(TotpInvalidError):
+            auth.totp_verify(user, _wrong_code(secret, step))
+    assert store.get_user_security("admin")["failed_attempts"] == 2
+    assert store.get_user_security("admin")["locked_until"] is None
+
+    # 对码 verify 成功：计数清零（成功清零语义）。
+    auth.totp_verify(user, totp_at(secret, step))
+    assert store.get_user_security("admin")["failed_attempts"] == 0
+    assert auth.totp_status(user).enabled
+
+    # disable 错一次 → 计 1；对码成功 → 清零并解绑。
+    with pytest.raises(TotpInvalidError):
+        auth.totp_disable(user, _wrong_code(secret, step))
+    assert store.get_user_security("admin")["failed_attempts"] == 1
+    clock.advance_step()
+    next_step = step_for(clock.timestamp)
+    auth.totp_disable(user, totp_at(secret, next_step))
+    assert store.get_user_security("admin")["failed_attempts"] == 0
+    assert not auth.totp_status(user).enabled
+
+    # 重新绑定启用后，连续 3 次错码 disable → 锁定 + ACCOUNT_LOCKED 审计，
+    # 且审计 detail 不含 secret。
+    secret2, _url2 = auth.totp_enroll(user)
+    auth.totp_verify(user, totp_at(secret2, step_for(clock.timestamp)))
+    assert store.get_user_security("admin")["failed_attempts"] == 0
+    for _ in range(3):
+        with pytest.raises(TotpInvalidError):
+            auth.totp_disable(user, _wrong_code(secret2, step_for(clock.timestamp)))
+    security = store.get_user_security("admin")
+    assert security["locked_until"] is not None
+    assert store.query(action=AuditAction.ACCOUNT_LOCKED, limit=10)
+    failed_events = [
+        event
+        for event in store.query(action=AuditAction.TOTP_DISABLE, limit=20)
+        if event.outcome == "failed"
+    ]
+    assert failed_events, "TOTP_DISABLE 失败事件应留痕"
+    assert any(event.detail.get("failed_attempts") for event in failed_events)
+    for event in failed_events:
+        assert secret2 not in repr(event.detail)
 
 
 def test_totp_wrong_password_keeps_uniform_error(store: SqliteStore) -> None:
