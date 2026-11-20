@@ -1,6 +1,8 @@
 """结构化日志：dev 文本 / prod JSON，自动注入 trace_id/span_id。
 
 仅配置本包 ``finrag`` logger，不影响 uvicorn 自身日志；重复调用幂等。
+``monitoring_log_file`` 配置时按大小轮转（50MB x 5，应用内自包含）；
+stdout 通道（start-api.ps1 的重定向）轮转属运维职责，见 deploy/monitoring/README.md。
 """
 from __future__ import annotations
 
@@ -8,12 +10,17 @@ import json
 import logging
 import sys
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
 from finrag_saturn.observability.tracing import current_span_id, current_trace_id
 
 _LOGGER_NAME = "finrag"
+
+# 文件通道轮转参数：单文件 50MB，保留 5 个备份（.1 ~ .5）。
+_ROTATE_MAX_BYTES = 50 * 1024 * 1024
+_ROTATE_BACKUPS = 5
 
 _RESERVED: frozenset[str] = frozenset(
     {
@@ -145,7 +152,15 @@ def configure_logging(
     if log_file:
         path = Path(log_file)
         path.parent.mkdir(parents=True, exist_ok=True)
-        handlers.append(logging.FileHandler(path, encoding="utf-8"))
+        # 按大小轮转：常驻进程的日志文件不会无限膨胀（50MB x 5 上限 300MB）。
+        handlers.append(
+            RotatingFileHandler(
+                path,
+                maxBytes=_ROTATE_MAX_BYTES,
+                backupCount=_ROTATE_BACKUPS,
+                encoding="utf-8",
+            )
+        )
     for handler in handlers:
         handler.setFormatter(formatter)
         handler.addFilter(TraceContextFilter())
