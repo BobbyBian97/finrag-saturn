@@ -100,7 +100,7 @@ _NAV_GROUPS: tuple[tuple[str, str, tuple[tuple[str, str, str], ...]], ...] = (
 # tests/test_observability.py 锚定该一致性——合并冲突时勿给 secadmin 开 monitor。
 _ROLE_PAGES: dict[str, frozenset[str]] = {
     "sysadmin": frozenset({"ingest", "documents", "index", "eval", "totp", "monitor"}),
-    "secadmin": frozenset({"users", "totp", "monitor"}),
+    "secadmin": frozenset({"users", "totp"}),
     "auditor": frozenset({"audit", "monitor"}),
 }
 _ROLE_DEFAULT_PAGE = {
