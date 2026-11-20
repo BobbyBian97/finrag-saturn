@@ -51,11 +51,18 @@ steps:
 #   --no-live                 跳过在线通道（外部演示不可达时）
 #   --live-base http://127.0.0.1:18010
 #                             指向受控外部实例（必须 loopback 且非 8010）
+#   --e2e-env prod            整包显式按 prod 档跑（默认 dev）
 ```
 
 e2e 编排器的隔离硬护栏（拒绝生产地址、独立端口/SQLite、强制单机栈环境
 变量、主仓库 `.env` 隔离）实现见 `tests/client_e2e/support.py` 顶部注释与
 `run.py` 模块 docstring。
+
+档位显式化：整包应用档位（dev/prod）只认 `--e2e-env` 显式传参，**shell
+继承的 `FINRAG_E2E_ENV` 一律忽略**并在启动横幅提示——残留环境变量不能
+静默把隔离实例翻成 prod 档。护栏本身（拒绝 8010/非 loopback、子进程钉死
+单机栈并击落 `FINRAG_ENV_FILE`、auth 限流放宽仅限 e2e 子进程且生产默认
+60 不变）由 `tests/test_e2e_guardrails.py` 单测锚定，随 CI 默认套件一起跑。
 
 ## Woodpecker 接入（自托管 git.ai-bong.cn）
 
