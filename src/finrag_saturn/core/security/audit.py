@@ -33,6 +33,10 @@ class AuditAction:
     USER_CREATE = "USER_CREATE"
     USER_UPDATE = "USER_UPDATE"
     ACCOUNT_UNLOCK = "ACCOUNT_UNLOCK"
+    # TOTP 双因素生命周期（T3）：detail 绝不含 secret/otpauth/验证码。
+    TOTP_ENROLL = "TOTP_ENROLL"
+    TOTP_ENABLE = "TOTP_ENABLE"
+    TOTP_DISABLE = "TOTP_DISABLE"
 
 
 class AuditService:

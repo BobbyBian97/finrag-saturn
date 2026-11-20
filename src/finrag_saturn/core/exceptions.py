@@ -37,6 +37,14 @@ class AuthenticationError(FinragError):
     """认证失败（口令错误/会话无效/已过期），对外统一 401。"""
 
 
+class TotpRequiredError(AuthenticationError):
+    """账号已启用 TOTP 但请求未携带验证码；登录路由转写为 401 totp_required。"""
+
+
+class TotpInvalidError(AuthenticationError):
+    """TOTP 验证码错误/过期或已被消费（重放）；登录路由转写为 401 invalid_totp。"""
+
+
 class ValidationError(FinragError):
     """业务参数校验失败（口令策略/角色取值等），对外 400。"""
 

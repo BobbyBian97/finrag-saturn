@@ -269,6 +269,29 @@ class AuthStore(Protocol):
     def prune_auth_sessions(self, *, idle_minutes: int = 30, now: str | None = None) -> int:
         ...
 
+    # ---- TOTP 双因素（T3）：仅在 FINRAG_TOTP_ENABLE=true 时被调用 ----
+
+    def get_user_totp(self, user_id: str) -> dict[str, Any] | None:
+        """返回 totp_secret/totp_enabled/totp_confirmed_at/totp_last_step；
+        用户不存在返回 None。"""
+        ...
+
+    def set_user_totp_secret(self, user_id: str, secret: str) -> None:
+        """enroll/重新 enroll：写新密钥并复位 enabled/confirmed/last_step。"""
+        ...
+
+    def confirm_user_totp(self, user_id: str, *, confirmed_at: str, last_step: int) -> bool:
+        """验证成功即启用；同一步仅可确认一次（防并发重放），返回是否生效。"""
+        ...
+
+    def disable_user_totp(self, user_id: str) -> None:
+        """清空密钥并置 enabled=false。"""
+        ...
+
+    def advance_totp_last_step(self, user_id: str, step: int) -> bool:
+        """重放锚点单调推进（仅 step 严格大于锚点才更新），返回是否推进。"""
+        ...
+
     def verify_audit_chain(self) -> bool:
         ...
 
