@@ -12,6 +12,10 @@ PublishPort=127.0.0.1:7700:7700
 Volume=finrag-meili-data:/meili_data
 Environment=MEILI_ENV=production
 Environment=MEILI_NO_ANALYTICS=true
+# 2026-11-19: large CJK annual reports took 230-370s per add_documents batch
+# under embedding contention with the default 6 indexing threads; raise to 10
+# and pair with client-side FINRAG_MEILI_TIMEOUT=1200.
+Environment=MEILI_MAX_INDEXING_THREADS=10
 Secret=meili_master_key,type=env,target=MEILI_MASTER_KEY
 HealthCmd=curl -sf http://localhost:7700/health
 HealthInterval=15s

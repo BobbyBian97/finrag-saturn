@@ -153,6 +153,98 @@ def test_point_id_empty_fails_closed() -> None:
         _point_id(None)  # type: ignore[arg-type]
 
 
+# ---- 单元：Meili 任务等待的 408 容忍（无外部服务，随主套件常跑） ----
+
+
+class _FakeTaskRef:
+    def __init__(self, uid: int = 1) -> None:
+        self.task_uid = uid
+
+
+class _FakeApiError(Exception):
+    """模拟 meilisearch.errors.MeilisearchApiError（鸭子类型：status_code）。"""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"{status_code} Client Error: Request Timeout")
+        self.status_code = status_code
+
+
+class _FakeGetTaskClient:
+    """按脚本出队响应：Exception 实例则抛出，字符串则是任务 status。"""
+
+    def __init__(self, responses: list) -> None:
+        self._responses = list(responses)
+        self.calls = 0
+
+    def get_task(self, uid: int):
+        self.calls += 1
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return {"status": item}
+
+
+class _FakeClock:
+    """替换适配器模块的 time：sleep 只推进虚拟时钟，测试毫秒级完成。"""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _wait_only_index(client: _FakeGetTaskClient, timeout: int = 5) -> MeiliIndex:
+    meili = MeiliIndex.__new__(MeiliIndex)  # 绕过 __init__ 的真实连接
+    meili._timeout = timeout
+    meili._client = client
+    return meili
+
+
+def test_meili_wait_tolerates_transient_408(monkeypatch) -> None:
+    """生产事故回归锚点：重索引负载下 /tasks 轮询 408 是瞬时噪声，不是失败。"""
+    import finrag_saturn.adapters.stores.meili_index as meili_mod
+
+    monkeypatch.setattr(meili_mod, "time", _FakeClock())
+    client = _FakeGetTaskClient(
+        [_FakeApiError(408), _FakeApiError(408), "enqueued", "succeeded"]
+    )
+    _wait_only_index(client)._wait(_FakeTaskRef(), "add_documents")
+    assert client.calls == 4  # 408 未中断等待，直到任务终态
+
+
+def test_meili_wait_non_408_error_fails_closed(monkeypatch) -> None:
+    import finrag_saturn.adapters.stores.meili_index as meili_mod
+
+    monkeypatch.setattr(meili_mod, "time", _FakeClock())
+    client = _FakeGetTaskClient([_FakeApiError(401)])
+    with pytest.raises(ProviderError, match="任务等待失败"):
+        _wait_only_index(client)._wait(_FakeTaskRef(), "add_documents")
+    assert client.calls == 1  # 鉴权等真实错误不重试
+
+
+def test_meili_wait_persistent_408_times_out(monkeypatch) -> None:
+    import finrag_saturn.adapters.stores.meili_index as meili_mod
+
+    monkeypatch.setattr(meili_mod, "time", _FakeClock())
+    client = _FakeGetTaskClient([_FakeApiError(408)] * 1000)
+    with pytest.raises(ProviderError, match="任务等待超时"):
+        _wait_only_index(client, timeout=2)._wait(_FakeTaskRef(), "add_documents")
+    assert client.calls == 5  # 2s 预算 / 0.5s 轮询
+
+
+def test_meili_wait_task_failed_status_raises(monkeypatch) -> None:
+    import finrag_saturn.adapters.stores.meili_index as meili_mod
+
+    monkeypatch.setattr(meili_mod, "time", _FakeClock())
+    client = _FakeGetTaskClient(["failed"])
+    with pytest.raises(ProviderError, match="任务失败"):
+        _wait_only_index(client)._wait(_FakeTaskRef(), "add_documents")
+
+
 def _sql(sql: str, params: tuple = ()) -> None:
     import psycopg
 

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Sequence
 
 from finrag_saturn.adapters.stores.index_common import IndexPoint, access_filter_spec
@@ -23,6 +24,10 @@ from finrag_saturn.types import AccessFilter
 
 # 单批 add_documents 的文档数上限（rebuild 全量写入分批）。
 _DOC_BATCH = 256
+
+# 任务状态轮询间隔：0.5s 对批级等待开销可忽略，又显著轻于原 SDK 的 50ms
+# 空转（重索引负载下要等待数十分钟）。
+_WAIT_POLL_S = 0.5
 
 
 def meili_filter_strings(corpuses: Sequence[str], levels: Sequence[str]) -> list[str]:
@@ -59,7 +64,6 @@ class MeiliIndex:
             ) from exc
         self._uid = index_uid
         self._timeout = max(int(timeout), 1)
-        self._wait_ms = self._timeout * 1000
         try:
             # api_key 空串传 None：无鉴权头（Meili 未设 master key 的场景）。
             self._client = meilisearch.Client(url, api_key or None, timeout=self._timeout)
@@ -80,20 +84,46 @@ class MeiliIndex:
         return self._client.get_index(self._uid)
 
     def _wait(self, task, what: str) -> None:
-        """等待 Meili 异步任务完成并校验状态（failed 即报错）。"""
-        try:
-            result = self._client.wait_for_task(
-                task.task_uid, timeout_in_ms=self._wait_ms, interval_in_ms=50
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise ProviderError(f"Meilisearch 任务等待失败（{what}）：{exc}") from exc
-        status = getattr(result, "status", None)
-        if status is None and isinstance(result, dict):
-            status = result.get("status")
-        if status != "succeeded":
-            raise ProviderError(
-                f"Meilisearch 任务失败（{what}）：status={status}"
-            )
+        """等待 Meili 异步任务完成并校验状态（failed 即报错）。
+
+        不用 SDK ``wait_for_task``：它在轮询 ``GET /tasks/{uid}`` 遇到瞬时
+        408 时直接抛出。2026-11-19 大中文文档实测：重索引负载下 Meili
+        （v1.15，actix 层）会对状态查询返回空体 408，而服务端任务本身仍在
+        推进并最终 succeeded——SDK 把轮询噪声当任务失败，触发假失败与清理
+        竞态孤儿（Meili 20k+ vs PG 16k）。这里自行轮询：408 视为「暂时查
+        不到」继续等待，其余错误仍 fail-closed，超过整体 deadline 报超时。
+        """
+        uid = getattr(task, "task_uid", None)
+        deadline = time.monotonic() + self._timeout
+        while True:
+            try:
+                result = self._client.get_task(uid)
+            except Exception as exc:  # noqa: BLE001
+                if not self._is_retryable_wait_error(exc):
+                    raise ProviderError(
+                        f"Meilisearch 任务等待失败（{what}）：{exc}"
+                    ) from exc
+            else:
+                status = getattr(result, "status", None)
+                if status is None and isinstance(result, dict):
+                    status = result.get("status")
+                if status not in ("enqueued", "processing"):
+                    if status != "succeeded":
+                        raise ProviderError(
+                            f"Meilisearch 任务失败（{what}）：status={status}"
+                        )
+                    return
+            if time.monotonic() >= deadline:
+                raise ProviderError(
+                    f"Meilisearch 任务等待超时（{what}）：task={uid} "
+                    f"超过 {self._timeout}s 仍未完成"
+                )
+            time.sleep(_WAIT_POLL_S)
+
+    @staticmethod
+    def _is_retryable_wait_error(exc: Exception) -> bool:
+        """轮询期可重试错误：仅服务端 408（状态查询瞬时超时）。"""
+        return getattr(exc, "status_code", None) == 408
 
     @staticmethod
     def _is_index_not_found(exc: Exception) -> bool:
