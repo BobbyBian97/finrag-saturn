@@ -610,6 +610,21 @@ class PgStore:
             rows = self._query("SELECT COUNT(*) AS n FROM documents")
         return int(rows[0]["n"])
 
+    def count_indexed_documents(self, corpus_id: str | None = None) -> int:
+        """索引口径文档数：只统计已产生切片（已入索引）的文档。
+
+        与 SqliteStore 同一语义（e2e IDX-04）：登记但解析失败的文档无
+        切片行，不计入 /index/stats 与 rebuild 响应。
+        """
+        if corpus_id:
+            rows = self._query(
+                "SELECT COUNT(DISTINCT doc_id) AS n FROM chunks WHERE corpus_id = %s",
+                (corpus_id,),
+            )
+        else:
+            rows = self._query("SELECT COUNT(DISTINCT doc_id) AS n FROM chunks")
+        return int(rows[0]["n"])
+
     def count_chunks(self, corpus_id: str | None = None) -> int:
         if corpus_id:
             rows = self._query(
