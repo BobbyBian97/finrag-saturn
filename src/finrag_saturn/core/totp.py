@@ -56,10 +56,27 @@ def totp_at(secret_b32: str, step: int, *, digits: int = DEFAULT_DIGITS) -> str:
     return hotp(decode_secret(secret_b32), step, digits=digits)
 
 
+# 只接受 ASCII 0-9：str.isdigit() 对全角（１２３）、阿拉伯-印度（١٢٣）、
+# 上标（²）等 Unicode-Nd/No 数字同样返回 True，而 hmac.compare_digest
+# 对非 ASCII 字符串会抛 TypeError（曾让 /auth/login 与 /totp/verify|disable
+# 裸 500）。任何非 ASCII 数字一律按无效码处理，绝不进入比较分支。
+_ASCII_DIGITS = frozenset("0123456789")
+# 输入长度防御上限：6 位码含空白/连字符分组远低于此；超长报文先短路，
+# 不做 O(n) 清洗（1e6 字符量级也只付一次 len() 的代价）。
+CODE_INPUT_MAX_CHARS = 64
+
+
 def _normalize_code(code: str) -> str:
-    """容错输入：去掉空白与连字符（验证器 App 复制常见分组符）。"""
-    cleaned = "".join(ch for ch in str(code or "") if ch.isdigit())
-    return cleaned
+    """容错输入：去掉空白与连字符（验证器 App 复制常见分组符）。
+
+    仅保留 ASCII ``0-9``；全角/Unicode-Nd 数字、上下标、emoji 等全部丢弃，
+    由此产生的空串/位数不符由 ``verify_totp`` 统一按无效码返回 None，
+    任何输入都不会抛异常。
+    """
+    raw = str(code or "")
+    if len(raw) > CODE_INPUT_MAX_CHARS:
+        return ""
+    return "".join(ch for ch in raw if ch in _ASCII_DIGITS)
 
 
 def verify_totp(
@@ -80,6 +97,7 @@ def verify_totp(
     - 比较使用 ``hmac.compare_digest``，恒时防时序侧信道。
     """
     normalized = _normalize_code(code)
+    # 归一化后只可能是 ASCII 0-9 串；isdigit 为双保险（恒真但零成本）。
     if len(normalized) != digits or not normalized.isdigit():
         return None
     key = decode_secret(secret_b32)

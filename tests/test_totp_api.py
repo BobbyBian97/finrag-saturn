@@ -324,3 +324,175 @@ def test_totp_lockout_after_repeated_bad_codes(api) -> None:
     assert locked.json()["code"] == "AuthenticationError"
     assert locked.json()["message"] == LOGIN_ERROR_MESSAGE
     assert _events(container, AuditAction.ACCOUNT_LOCKED)
+
+
+# ---------------------------------------------------------------------------
+# R4 复测修复（P1）：Unicode 数字码统一 401（曾裸 500）；verify/disable
+# 失败计入既有锁定阈值（曾可持会话盲试 6 位码）。
+# ---------------------------------------------------------------------------
+_SUPERSCRIPT = {
+    0: 0x2070, 1: 0x00B9, 2: 0x00B2, 3: 0x00B3,
+    4: 0x2074, 5: 0x2075, 6: 0x2076, 7: 0x2077, 8: 0x2078, 9: 0x2079,
+}
+
+
+def _shift_digits(code: str, base: int) -> str:
+    return "".join(chr(base + int(d)) for d in code)
+
+
+def _unicode_variants(real: str) -> list[str]:
+    """「正确码」的 Unicode-Nd/No 同形写法 + ASCII 混排 + 超长。"""
+    return [
+        _shift_digits(real, 0xFF10),  # 全角 １２３４５６
+        _shift_digits(real, 0x0660),  # 阿拉伯-印度 ١٢٣٤٥٦
+        _shift_digits(real, 0x0966),  # 天城文
+        _shift_digits(real, 0x2080),  # 下标
+        "".join(chr(_SUPERSCRIPT[int(d)]) for d in real),  # 上标
+        real[0] + _shift_digits(real, 0xFF10)[1:],  # ASCII/全角混排
+    ]
+
+
+def test_totp_api_unicode_codes_always_401_never_500(api) -> None:
+    """全角/Unicode-Nd 数字、上标、混排、超长输入：三个入口均 401 无 500。
+
+    TestClient 默认对未捕获异常直接抛出测试错误——每个断言走到即证明
+    修复前 hmac.compare_digest 的 TypeError 已消除。三个分支用独立账号，
+    各自的失败计数互不干扰（阈值 5）。
+    """
+    client, container = api
+
+    # -- 分支 1：/totp/verify（绑定 pending 态）--
+    sec_token = _token(client, "sec1")
+    secret = client.post("/api/v1/auth/totp/enroll", headers=_auth(sec_token)).json()[
+        "secret"
+    ]
+    real = _live_code(secret)
+    for code in _unicode_variants(real)[:4]:  # 4 次 < 阈值 5，不触发锁定
+        response = client.post(
+            "/api/v1/auth/totp/verify", json={"code": code}, headers=_auth(sec_token)
+        )
+        assert response.status_code == 401, (code[:20], response.text)
+        assert response.json()["code"] == "TotpInvalidError"
+    security = container.store.get_user_security("sec1")
+    assert security["failed_attempts"] == 4
+    assert security["locked_until"] is None  # 偶发输错不锁死
+    # 对码（emoji 等非数字符号按分组符剥离）→ 200 且失败计数清零。
+    emoji = client.post(
+        "/api/v1/auth/totp/verify",
+        json={"code": "\U0001F600" + _live_code(secret)},
+        headers=_auth(sec_token),
+    )
+    assert emoji.status_code == 200, emoji.text
+    assert container.store.get_user_security("sec1")["failed_attempts"] == 0
+    # 超长（1e6 字符，全角）同样不抛异常：按无效码 401。
+    overlong = client.post(
+        "/api/v1/auth/totp/verify",
+        json={"code": "１" * 10**6},
+        headers=_auth(sec_token),
+    )
+    assert overlong.status_code == 401
+    assert overlong.json()["code"] == "TotpInvalidError"
+    assert container.store.get_user_security("sec1")["failed_attempts"] == 1
+
+    # -- 分支 2：/auth/login（已启用 TOTP 的账号）--
+    admin_token = _token(client, "admin")
+    admin_secret = client.post(
+        "/api/v1/auth/totp/enroll", headers=_auth(admin_token)
+    ).json()["secret"]
+    enabled = client.post(
+        "/api/v1/auth/totp/verify",
+        json={"code": _live_code(admin_secret)},
+        headers=_auth(admin_token),
+    )
+    assert enabled.status_code == 200
+    admin_real = _live_code(admin_secret)
+    # 4 次（3 个 Unicode 同形 + 1 个 ASCII 超长）< 阈值 5，不触发锁定。
+    for code in _unicode_variants(admin_real)[:3] + ["1" * 10**6]:
+        response = _login(client, "admin", totp_code=code)
+        assert response.status_code == 401, (code[:20], response.text)
+        assert response.json()["code"] == "invalid_totp"
+    security = container.store.get_user_security("admin")
+    assert security["failed_attempts"] == 4
+    assert security["locked_until"] is None
+
+    # -- 分支 3：/totp/disable（绑定 pending 态；独立 secadmin 账号）--
+    _seed_user(container, "sec2", "secadmin")
+    sec2_token = _token(client, "sec2")
+    sec2_secret = client.post(
+        "/api/v1/auth/totp/enroll", headers=_auth(sec2_token)
+    ).json()["secret"]
+    sec2_real = _live_code(sec2_secret)
+    for code in _unicode_variants(sec2_real)[:2]:
+        response = client.post(
+            "/api/v1/auth/totp/disable", json={"code": code}, headers=_auth(sec2_token)
+        )
+        assert response.status_code == 401, (code[:20], response.text)
+        assert response.json()["code"] == "TotpInvalidError"
+    assert container.store.get_user_security("sec2")["failed_attempts"] == 2
+    # 对码禁用成功 → 计数清零 + 解绑。
+    disabled = client.post(
+        "/api/v1/auth/totp/disable",
+        json={"code": _live_code(sec2_secret)},
+        headers=_auth(sec2_token),
+    )
+    assert disabled.status_code == 200, disabled.text
+    assert container.store.get_user_security("sec2")["failed_attempts"] == 0
+    status = client.get("/api/v1/auth/totp/status", headers=_auth(sec2_token))
+    assert status.json()["pending"] is False and status.json()["enabled"] is False
+
+
+def test_totp_verify_bruteforce_locks_and_revokes_session(api) -> None:
+    """持会话对 /totp/verify 连发错码：达阈值锁定、吊销会话、审计留痕。"""
+    client, container = api
+    token = _token(client, "admin")
+    secret = client.post("/api/v1/auth/totp/enroll", headers=_auth(token)).json()[
+        "secret"
+    ]
+    for _ in range(5):
+        wrong = f"{(int(_live_code(secret)) + 1) % 10**6:06d}"
+        response = client.post(
+            "/api/v1/auth/totp/verify", json={"code": wrong}, headers=_auth(token)
+        )
+        assert response.status_code == 401, response.text
+        assert response.json()["code"] == "TotpInvalidError"
+    # 第 5 次即锁定：审计 + 吊销全部会话。
+    assert container.store.get_user_security("admin")["locked_until"] is not None
+    assert _events(container, AuditAction.ACCOUNT_LOCKED)
+    # 会话已吊销：同 token 再调用一律 401（与 test_auth_api 锁定语义一致）。
+    revoked = client.post(
+        "/api/v1/auth/totp/verify",
+        json={"code": f"{(int(_live_code(secret)) + 1) % 10**6:06d}"},
+        headers=_auth(token),
+    )
+    assert revoked.status_code == 401
+    # 登录同样被锁定兜底拦截（统一 401 文案）。
+    locked_login = _login(client, "admin")
+    assert locked_login.status_code == 401
+    assert locked_login.json()["code"] == "AuthenticationError"
+    assert locked_login.json()["message"] == LOGIN_ERROR_MESSAGE
+
+
+def test_totp_disable_bruteforce_locks_and_revokes_session(api) -> None:
+    """持会话对 /totp/disable 连发错码：同样计入锁定阈值。"""
+    client, container = api
+    _seed_user(container, "sec9", "secadmin")
+    token = _token(client, "sec9")
+    secret = client.post("/api/v1/auth/totp/enroll", headers=_auth(token)).json()[
+        "secret"
+    ]
+    for _ in range(5):
+        wrong = f"{(int(_live_code(secret)) + 1) % 10**6:06d}"
+        response = client.post(
+            "/api/v1/auth/totp/disable", json={"code": wrong}, headers=_auth(token)
+        )
+        assert response.status_code == 401, response.text
+        assert response.json()["code"] == "TotpInvalidError"
+    assert container.store.get_user_security("sec9")["locked_until"] is not None
+    assert _events(container, AuditAction.ACCOUNT_LOCKED)
+    # 会话已吊销：同 token 再调用一律 401。
+    revoked = client.post(
+        "/api/v1/auth/totp/disable",
+        json={"code": f"{(int(_live_code(secret)) + 1) % 10**6:06d}"},
+        headers=_auth(token),
+    )
+    assert revoked.status_code == 401
