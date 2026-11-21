@@ -1,11 +1,15 @@
 """配置：默认值与环境变量覆盖解析。"""
 from __future__ import annotations
 
+import base64
 import os
 
 import pytest
 
 from finrag_saturn.config import Settings, load_app_settings
+
+# 3a：测试用 TOTP 加密主密钥（32 字节 → base64；仅测试，非真实环境值）。
+_TEST_TOTP_ENC_KEY = base64.b64encode(b"A" * 32).decode()
 
 
 def test_defaults() -> None:
@@ -77,12 +81,44 @@ def test_auth_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_env_normalized_case_and_alias() -> None:
     # prod 分支是安全开关（fail-closed 身份、/docs 关闭），拼写差异不得退化。
-    assert Settings(env="PROD").env == "prod"
-    assert Settings(env=" Production ").env == "prod"
+    # 3a：prod 档要求 totp_enc_key（缺失即配置校验失败）。
+    assert Settings(env="PROD", totp_enc_key=_TEST_TOTP_ENC_KEY).env == "prod"
+    assert (
+        Settings(env=" Production ", totp_enc_key=_TEST_TOTP_ENC_KEY).env == "prod"
+    )
     assert Settings(env="DEV").env == "dev"
     assert Settings(env="development").env == "dev"
-    assert Settings(env="prod").env == "prod"
+    assert Settings(env="prod", totp_enc_key=_TEST_TOTP_ENC_KEY).env == "prod"
     assert Settings().env == "dev"
+
+
+# ---------------------------------------------------------------------------
+# 3a：TOTP 加密主密钥校验（prod 必填 fail-closed；dev/test 可缺省）。
+# ---------------------------------------------------------------------------
+def test_prod_missing_totp_enc_key_fails() -> None:
+    with pytest.raises(ValueError, match="FINRAG_TOTP_ENC_KEY"):
+        Settings(env="prod")
+
+
+def test_prod_invalid_totp_enc_key_fails() -> None:
+    # 非 base64 / 解码后非 32 字节：给出可操作错误，值原文不回显。
+    with pytest.raises(ValueError, match="base64"):
+        Settings(env="prod", totp_enc_key="not!!base64!!!")
+    with pytest.raises(ValueError, match="32 字节"):
+        Settings(env="prod", totp_enc_key=base64.b64encode(b"short").decode())
+
+
+def test_dev_default_allows_missing_totp_enc_key() -> None:
+    # dev/test 缺省合法：落明文兼容路径（一次性警告由服务层负责）。
+    assert Settings().totp_enc_key == ""
+    assert Settings(env="dev", totp_enc_key=_TEST_TOTP_ENC_KEY).totp_enc_key != ""
+
+
+def test_valid_totp_enc_key_accepted() -> None:
+    s = Settings(env="prod", totp_enc_key=_TEST_TOTP_ENC_KEY)
+    assert s.totp_enc_key == _TEST_TOTP_ENC_KEY
+    # repr 绝不回显密钥。
+    assert _TEST_TOTP_ENC_KEY not in repr(s)
 
 
 def test_admin_password_not_in_repr() -> None:

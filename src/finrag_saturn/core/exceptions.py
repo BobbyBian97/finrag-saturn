@@ -55,3 +55,10 @@ class FileTooLargeError(ValidationError):
 
 class ConflictError(FinragError):
     """唯一性冲突（用户名重复等），对外 409。"""
+
+
+class SecretBoxError(FinragError):
+    """应用层加密设施失败（密钥非法/密文损坏/解密失败），对外 500 fail-closed。
+
+    抛出方绝不携带密钥/密文原文；调用方只能以固定话术回显。
+    """
