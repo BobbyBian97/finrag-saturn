@@ -18,6 +18,7 @@ SQLite database are used for mutating tests so the running demo is never altered
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import platform
@@ -41,6 +42,9 @@ REPORTS = ROOT.parent / "reports"
 DB_PATH = DATA_DIR / "finrag-e2e.db"
 LIVE_DB_PATH = DATA_DIR / "finrag-e2e-live.db"
 SERVER_LOG = DATA_DIR / "api.out.log"
+# 3a：e2e 子进程注入的 TOTP 加密主密钥（32 字节测试值；prod 档启动校验
+# 必填。仅满足配置校验，e2e 不演练 TOTP 绑定流程，测试库不复用）。
+TEST_TOTP_ENC_KEY = base64.b64encode(b"A" * 32).decode()
 
 # 生产演示服务监听 8010（deploy/start-api.ps1）；e2e 任何通道绝不触碰。
 PRODUCTION_PORTS = frozenset({8010})
@@ -618,6 +622,8 @@ class ApiServer:
         env.update(
             {
                 "FINRAG_ENV": self.env,
+                # 3a：prod 档启动校验要求 TOTP 加密主密钥（测试值；见常量注释）。
+                "FINRAG_TOTP_ENC_KEY": TEST_TOTP_ENC_KEY,
                 # 击落可能继承的 env 文件指向（防主仓库 .env / FINRAG_ENV_FILE 泄入）。
                 "FINRAG_ENV_FILE": "",
                 "FINRAG_DATA_DIR": str(DATA_DIR),

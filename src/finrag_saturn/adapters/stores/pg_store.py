@@ -884,8 +884,9 @@ class PgStore:
     # 的登录门与 /auth/totp/* 端点发生：开关关闭（默认）时不查询这些列，
     # 未执行迁移的库行为与现状一致。
     #
-    # 安全说明：totp_secret 以 base32 明文落库（项目无既有加密设施，不
-    # 自创弱加密）；泄露该列 + 持续口令才可伪造动态码，列值绝不回显。
+    # 安全说明（3a）：totp_secret 为哑存储——应用层（auth_service）经
+    # SecretBox AES-256-GCM 加密封装，落库值带 enc:v1: 前缀（旧明文行由
+    # 迁移 t3t0002 加密；缺钥 dev 兼容明文）。本层不做任何加解密。
 
     def get_user_totp(self, user_id: str) -> dict[str, Any] | None:
         rows = self._query(
