@@ -15,9 +15,9 @@
 #   3. Creates podman secrets pg_password / meili_master_key /
 #      valkey_password / qdrant_api_key if (and only if) they do not
 #      already exist.
-#   4. Installs the 4 Quadlet units into /etc/containers/systemd/ and the
+#   4. Installs the Quadlet units into /etc/containers/systemd/ and the
 #      valkey wrapper into /etc/finrag/.
-#   5. daemon-reload + start the four services.
+#   5. daemon-reload + start the services.
 #
 # Rotating a secret: `podman secret rm <name>`, delete its line from
 # /root/finrag-secrets.env (a fresh one will be generated), re-run this
@@ -92,7 +92,9 @@ unset PG_PASSWORD MEILI_MASTER_KEY VALKEY_PASSWORD QDRANT_API_KEY
 
 # --- 4. install units + entrypoint wrapper -----------------------------------
 install -d "$UNIT_DIR" "$FINRAG_DIR"
-for f in finrag-pg.container finrag-qdrant.container finrag-meili.container finrag-valkey.container; do
+# WP-1 (2026-11-21): finrag-xinference carries no secret (loopback-only
+# rerank inference); it joins the same idempotent install/start flow.
+for f in finrag-pg.container finrag-qdrant.container finrag-meili.container finrag-valkey.container finrag-xinference.container; do
     install -m 644 "$SCRIPT_DIR/$f" "$UNIT_DIR/$f"
     echo "[units] installed $UNIT_DIR/$f"
 done
@@ -101,7 +103,7 @@ echo "[units] installed $FINRAG_DIR/valkey-entrypoint.sh"
 
 # --- 5. activate -------------------------------------------------------------
 systemctl daemon-reload
-for svc in finrag-pg finrag-qdrant finrag-meili finrag-valkey; do
+for svc in finrag-pg finrag-qdrant finrag-meili finrag-valkey finrag-xinference; do
     # Quadlet's generator applies the [Install] section automatically, so the
     # services are already enabled for boot; "start" is a no-op if running.
     systemctl start "$svc.service"
@@ -111,4 +113,4 @@ done
 echo
 echo "OK. Verify with:"
 echo "  podman ps --filter name=finrag-"
-echo "  systemctl status finrag-pg finrag-qdrant finrag-meili finrag-valkey --no-pager"
+echo "  systemctl status finrag-pg finrag-qdrant finrag-meili finrag-valkey finrag-xinference --no-pager"

@@ -12,6 +12,7 @@ WSL2 (Ubuntu-22.04) + rootful Podman 4.6.2 上以 Quadlet（systemd 单元）方
 | Qdrant | `docker.io/qdrant/qdrant:v1.13.2` | finrag-qdrant | 127.0.0.1:6333→6333、6334→6334 | finrag-qdrant-data → /qdrant/storage | finrag-qdrant.service |
 | Meilisearch | `docker.io/getmeili/meilisearch:v1.15.0` | finrag-meili | 127.0.0.1:7700→7700 | finrag-meili-data → /meili_data | finrag-meili.service |
 | Valkey 8 | `docker.io/valkey/valkey:8.1.1` | finrag-valkey | 127.0.0.1:6379→6379 | finrag-valkey-data → /data | finrag-valkey.service |
+| Xinference（rerank 推理，WP-1 新增 2026-11-21） | `docker.io/xprobe/xinference:v4.2.0-cpu` | finrag-xinference | 127.0.0.1:9997→9997 | finrag-xinference-data → /data/xinference（`XINFERENCE_HOME`） | finrag-xinference.service |
 
 四个单元均为 `[Service] Restart=always`、`[Install] WantedBy=multi-user.target`，
 `systemctl is-enabled` 显示 `generated`（Quadlet 生成器在每次 daemon-reload/开机时
@@ -47,7 +48,7 @@ bash /mnt/d/workspace/AI-RAGFinance/.wt/integration/deploy/podman/install-quadle
 ```
 
 脚本步骤：读取/生成 `/root/finrag-secrets.env` → 留 repo 副本 → 缺失才创建 podman
-secret（已存在则跳过，不会轮换）→ 复制 4 个 `.container` 到
+secret（已存在则跳过，不会轮换）→ 复制各 `.container` 到
 `/etc/containers/systemd/`、包装脚本到 `/etc/finrag/` → `daemon-reload` → start。
 
 ## 升级
@@ -95,6 +96,7 @@ rm /etc/containers/systemd/finrag-*.container && systemctl daemon-reload
 | finrag-qdrant | bash `/dev/tcp` 发 HTTP 探 `/readyz` | 镜像内**无 curl/wget/busybox**，仅 bash（已 `podman exec` 实证） |
 | finrag-meili | `curl -sf http://localhost:7700/health` | 镜像自带 curl |
 | finrag-valkey | `REDISCLI_AUTH=$(cat /run/secrets/valkey_password) valkey-cli ping` | 密码走环境变量，不进进程参数 |
+| finrag-xinference | `curl -sf http://localhost:9997/v1/models` | 镜像自带 curl；**healthy 只代表服务在线，不代表模型已就绪**（见 WP-1 节） |
 
 ## 排障
 
@@ -147,3 +149,43 @@ MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 bash -lc '<命令>'   # 从 Windows �
 `deploy/monitoring/install-monitoring.sh` 安装到同目录，端口 9090/3000/3100
 仅绑回环，数据落 WSL 命名卷，挂在独立的 `finrag-monitor` podman 网络上；
 与上表 T1 单元零交集。详见 `deploy/monitoring/README.md`。
+
+## WP-1 Xinference rerank 推理（新增单元，2026-11-21）
+
+`finrag-xinference`（`xprobe/xinference:v4.2.0-cpu`，CPU 推理）承载
+bge-reranker-v2-m3 精排，应用侧经 `.env` 的 `FINRAG_RERANK_BASE_URL=
+http://127.0.0.1:9997/v1` 调用其 Jina 兼容端点 `POST /v1/rerank`。已并入
+`install-quadlets.sh` 的幂等安装/启动链；无 secret（详见单元文件头注释）。
+
+实测要点（2026-11-21，均在 WSL Ubuntu-22.04 / podman 4.6.2）：
+
+- **镜像**：`v4.2.0-cpu`（版本化 CPU tag，无 latest）。镜像 9.24GB，经
+  `docker.1ms.run` 直拉约 10 分钟；registries.conf 默认首 mirror
+  `docker.m.daocloud.io` 对该大镜像实测仅 ~70KB/s 近乎停滞，换 1ms.run
+  直拉后 ~16MB/s。镜像无默认服务命令（`Cmd=/bin/bash`），单元用
+  `Exec=xinference-local -H 0.0.0.0 -p 9997` 启动。
+- **鉴权**：xinference v4 默认强制首启 admin setup + 全端点 Bearer 鉴权
+  （`GET /v1/models` 实测 401）。应用接线目标是免鉴权 Jina 端点（rerank
+  复用 `FINRAG_API_KEY`），故按其官方测试开关设 `XINFERENCE_AUTH_ADVANCED=
+  false`；端口仅回环，与 T1 栈同暴露面。
+- **模型下载**：`HF_ENDPOINT=https://hf-mirror.com`（实测可达且首启下载
+  成功，bge-reranker-v2-m3 2.2GB）；备选 `XINFERENCE_MODEL_SRC=modelscope`
+  （亦实测可达，未启用）。
+- **重启自恢复**：v4 **不会**从普通 launch 历史自动恢复模型（实测重启后
+  模型列表空置 10 分钟）。需注册 autostart：`POST /v1/autostart/models`
+  （body 见单元文件头注释；持久化于 `XINFERENCE_HOME` 命名卷）。已注册并
+  **两轮重启实测**：模型约 4.3 / 4.7 分钟自动恢复、`/v1/rerank` 恢复 200。
+  无需 ExecStartPost。
+- **恢复窗口风险**：重启后约 4–5 分钟内容器已 healthy 但模型未就绪，
+  此窗口内问答会在 rerank 阶段失败（ProviderError）；WSL 冷启动同理。
+  拒答阈值标定（A3）不受影响，但演示前应确认模型已就绪。
+- **时延参考**（2026-11-21 实测，30 候选/查询）：
+  - 短文本（~40 字符 ×30）：首次推理冷启 20s，稳态 ~4s；
+  - **真实切片（~575 字符均值 ×30）：192/110s（6 线程）与 187/129/111s
+    （12 线程）——远超问答 P95 门，且与既有 `FINRAG_TIMEOUT=120` 掐边**；
+    A3/A1 需按设计 §5 裁定（降 candidate_k / 拆独立 rerank 超时 /
+    接受演示口径）。
+  - CPU 争用：rerank 推理期间 WSL 12 vCPU 打满，同宿 Qdrant/Meili 响应变
+    差（实测并发时 Qdrant 检索超 10s 客户端超时）；OMP 12 线程无收益，
+    已回落默认 6 线程。
+  - 首次推理冷启（每轮容器重启后第一发）另加 50–68s warmup。
