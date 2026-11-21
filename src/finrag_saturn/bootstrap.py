@@ -219,6 +219,8 @@ def _build_index(
         collection=settings.qdrant_collection,
         timeout=settings.qdrant_timeout,
         admin_timeout=settings.qdrant_admin_timeout,
+        # 3b：Qdrant API Key（空 = 引擎未启用鉴权；开启后缺钥即 fail-closed）。
+        api_key=settings.qdrant_api_key,
     )
     meili = MeiliIndex(
         url=settings.meili_url,
