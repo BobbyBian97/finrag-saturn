@@ -224,7 +224,13 @@ def qdrant_collect(settings: Any, findings: Findings) -> dict[str, Any]:
         from qdrant_client import QdrantClient
     except ImportError as exc:
         raise AuditError(f"缺少 qdrant-client 依赖：{exc}") from exc
-    client = QdrantClient(url=settings.qdrant_url, timeout=60)
+    # 3b：Qdrant 开启 API Key 鉴权后审计脚本同样必须持钥（空 = 引擎未
+    # 启用鉴权的旧部署兼容）；错钥/缺钥由服务端 401 → AuditError。
+    client = QdrantClient(
+        url=settings.qdrant_url,
+        timeout=60,
+        api_key=getattr(settings, "qdrant_api_key", "") or None,
+    )
     collection = settings.qdrant_collection
     try:
         info = client.get_collection(collection)

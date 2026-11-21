@@ -1,9 +1,17 @@
 # FinRAG-Saturn T1 - Qdrant vector search (rootful Quadlet unit)
 # Installed to /etc/containers/systemd/ by deploy/podman/install-quadlets.sh
-# No secret needed (no auth on 127.0.0.1-bound port; LAN exposure is blocked
-# by publishing on loopback only).
+# Auth (3b): QDRANT__SERVICE__API_KEY is injected from the podman secret
+# "qdrant_api_key" via "type=env" (same verified pattern as finrag-meili on
+# podman 4.6.2). With the key set the REST API requires "api-key: <key>" on
+# every request - the application reads the same value from
+# FINRAG_QDRANT_API_KEY in .env (host copy under data/t1/finrag-secrets.env).
+# The port stays bound to 127.0.0.1 (LAN exposure blocked by loopback-only
+# publishing); the API key is the second layer, not a replacement.
 # The qdrant image ships /usr/bin/bash but NO curl/wget/busybox, so the
 # healthcheck probes /readyz with a minimal HTTP request over bash /dev/tcp.
+# /readyz is exempt from API-key auth in qdrant 1.13.2 (empirically verified:
+# unauthenticated /collections returns 401 while /readyz stays 200), so the
+# probe needs no header.
 [Unit]
 Description=FinRAG-Saturn: Qdrant vector search (finrag-qdrant)
 
@@ -13,6 +21,7 @@ ContainerName=finrag-qdrant
 PublishPort=127.0.0.1:6333:6333
 PublishPort=127.0.0.1:6334:6334
 Volume=finrag-qdrant-data:/qdrant/storage
+Secret=qdrant_api_key,type=env,target=QDRANT__SERVICE__API_KEY
 HealthCmd=/usr/bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf "GET /readyz HTTP/1.0\r\n\r\n" >&3 && read -r -u 3 status && case "$status" in *200*) exit 0;; *) exit 1;; esac'
 HealthInterval=15s
 HealthTimeout=5s
