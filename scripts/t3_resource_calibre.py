@@ -37,9 +37,13 @@
   只记录 error 并继续，不中断整轮。
 
 运行（Windows Git Bash，直接 argv 调用）：
-    wsl.exe -d Ubuntu-22.04 -u root -- python3 \
+    MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 -u root -- python3 \
         /mnt/d/workspace/AI-RAGFinance/finrag-saturn/scripts/t3_resource_calibre.py \
         --samples 3 --interval 30
+
+    注：Git Bash（MSYS）默认会把 /mnt/d/... 参数改写为 Windows 路径前缀导致
+    WSL 报「can't open file」，故须前置 MSYS_NO_PATHCONV=1；PowerShell/cmd
+    或 WSL 内直接调用则不需要。
 
 输出：默认写仓库 data/t3/resource-calibre-<YYYYMMDD-HHMMSS>.json
 （WSL 内即 /mnt/d/workspace/AI-RAGFinance/finrag-saturn/data/t3/）；
@@ -72,7 +76,7 @@ _GB = 10**9
 _GATE_LIMIT_GIB = 1.6
 _XINFERENCE_SUFFIX = "xinference"
 _RUN_CMD = (
-    "wsl.exe -d Ubuntu-22.04 -u root -- python3 "
+    "MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 -u root -- python3 "
     "/mnt/d/workspace/AI-RAGFinance/finrag-saturn/scripts/t3_resource_calibre.py "
     "--samples 3 --interval 30"
 )
