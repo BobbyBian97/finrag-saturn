@@ -32,7 +32,10 @@
 # "waiting for api healthz seconds=..." line in the out log every 30s);
 # if the API is not up the warm-up is skipped and logged - never run
 # against a half-started stack. The old 60s deadline aborted before the
-# cold-HDD boot chain ever finished importing (drill 2026-11-21).
+# cold-HDD boot chain ever finished importing (drill 2026-11-21). It then
+# waits for Ollama 11434 (/api/ps, deadline 600s, same 30s logging): the
+# drill measured Ollama's own cold start at 107s, i.e. it can trail the
+# API, and a pin attempted before the listener exists would be lost.
 # Warm-up call: POST /api/generate with the shortest prompt, num_predict=1,
 # keep_alive=-1 (resident forever; OLLAMA_KEEP_ALIVE=-1 already set by
 # start-ollama.ps1). Hard timeout 300s via Invoke-RestMethod -TimeoutSec
@@ -110,6 +113,38 @@ if (-not $apiReady) {
 }
 Write-WarmLog $outLog "healthz ok (api ready)"
 
+# 1a) Wait for Ollama 11434 (WP-4 fix follow-up, 2026-11-21): on the cold HDD
+#     Ollama's own startup (GPU probe + model metadata) took 107s in the
+#     drill, while the API healthz can arrive earlier. Without this wait the
+#     step-1b pin below would hit "connection refused", and a generate
+#     failure used to exit before the final re-pin - exactly the hole that
+#     left bge-m3 GPU-loaded after the drill. Poll /api/ps (also proves the
+#     server answers) with the same 30s progress logging as the API wait.
+$ollamaReady = $false
+$ollamaSw = [System.Diagnostics.Stopwatch]::StartNew()
+$lastOllamaLine = 0
+while ($ollamaSw.Elapsed.TotalSeconds -lt 600) {
+    try {
+        Invoke-RestMethod -Uri "$ollamaBase/api/ps" -Method Get -TimeoutSec 2 | Out-Null
+        $ollamaReady = $true
+        break
+    } catch {
+        $elapsed = [int][math]::Floor($ollamaSw.Elapsed.TotalSeconds)
+        if ($elapsed -ge ($lastOllamaLine + 30)) {
+            $lastOllamaLine = $elapsed
+            Write-WarmLog $outLog ("waiting for ollama 11434 seconds={0}" -f $elapsed)
+        }
+        Start-Sleep -Seconds 2
+    }
+}
+$ollamaSw.Stop()
+if (-not $ollamaReady) {
+    Write-WarmLog $errLog "ollama 11434 not answering within 600s; warmup skipped (no retry)"
+    Write-WarmLog $outLog "warmup aborted: ollama not ready"
+    exit 1
+}
+Write-WarmLog $outLog "ollama 11434 ok"
+
 # 1b) Embedding CPU pin FIRST (WP-4 fix F2, 2026-11-21, drill record
 #     section 5.4-F2): single POST /api/embed carrying num_gpu=0 +
 #     keep_alive=-1, hard timeout 300s (the 5.7GB bge-m3 cold read off the
@@ -184,8 +219,11 @@ if (-not $qwenResident) {
         Write-WarmLog $outLog ("vram free {0} MiB >= {1} MiB; gate open" -f $freeMiB, $MinFreeMiB)
 
         # 4) Single warm-up generate call (WP-4 F3: hard timeout 300s;
-        #    measured cold load 123.2s on 2026-11-21). Failure only
-        #    logs; exit 1 keeps the old signal semantics (caller ignores it).
+        #    measured cold load 123.2s on 2026-11-21). Failure only logs and
+        #    FALLS THROUGH to the final re-pin (WP-4 fix follow-up: the old
+        #    exit 1 skipped the self-heal, contradicting the header's
+        #    "runs in every path" contract; the detached caller ignores
+        #    exit codes anyway).
         $body = '{"model":"qwen2.5-8k","prompt":"hi","stream":false,"keep_alive":-1,"options":{"num_predict":1}}'
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
@@ -196,7 +234,6 @@ if (-not $qwenResident) {
         } catch {
             $sw.Stop()
             Write-WarmLog $errLog ("llm warmup failed after seconds={0}: {1}" -f [math]::Round($sw.Elapsed.TotalSeconds, 1), $_.Exception.Message)
-            exit 1
         }
     }
 }
