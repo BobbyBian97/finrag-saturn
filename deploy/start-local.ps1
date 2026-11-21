@@ -128,3 +128,16 @@ Start-Process -FilePath "powershell.exe" `
                     "-File", (Join-Path $root "deploy\start-tunnel.ps1")) `
     -WorkingDirectory $root -WindowStyle Hidden
 Write-Host "Tunnel daemon started (deploy\start-tunnel.ps1); log: data\tunnel.log"
+
+# WP-2 b'' (2026-11-21) - LLM first-token warm-up, non-blocking hook.
+# The b'' scheme makes warming safe: bge-m3 is CPU-pinned by
+# start-ollama.ps1 (num_gpu=0, no VRAM claim) and both models stay
+# resident (OLLAMA_MAX_LOADED_MODELS=2); start-warmup.ps1 additionally
+# gates on free VRAM (nvidia-smi, default >=4096 MiB) and skips silently
+# when another service (e.g. ComfyUI) holds the card. Evidence and ruling:
+# WP-2 b'' final ruling doc, 2026-11-21 (supersedes the earlier measured
+# rollback - the old thrash only happened when bge-m3 first claimed GPU).
+# Detached by contract: never waited on, exit code never checked; a
+# warm-up failure must never break the boot chain.
+Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile","-ExecutionPolicy","Bypass","-File",(Join-Path $root "deploy\start-warmup.ps1")) -WorkingDirectory $root -WindowStyle Hidden
+Write-Host "LLM warm-up started detached (deploy\start-warmup.ps1); log: data\ollama-llm-warmup.out.log"
