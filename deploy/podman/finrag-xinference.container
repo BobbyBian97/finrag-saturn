@@ -11,6 +11,20 @@
 # explicitly, listening on all container interfaces; only 127.0.0.1:9997
 # is published to the host (loopback, LAN/public unreachable).
 #
+# WP-4 fix F1 (2026-11-21, drill record section 5.4-F1): Exec now runs the
+# staggered-entry wrapper deploy/podman/xinference-entry.sh (ro bind-mounted
+# from the repo below) instead of calling xinference-local directly. On a
+# fresh WSL VM boot (/proc/uptime < 900s) the wrapper sleeps 300s BEFORE
+# starting the server: the 2026-11-21 real-reboot drill showed Xinference's
+# torch + ~5GB model cold reads saturating the 5400rpm D: HDD for ~12 min,
+# starving the API/worker/Streamlit imports (PageIn stalls, A-clock 1153s
+# FAIL). Late restarts (uptime >= 900s, e.g. controlled service restarts)
+# start with no delay. The wrapper also best-effort wraps the server in
+# `ionice -c2 -n7` (best-effort idle) when the image ships ionice.
+# Invoked via /bin/sh because the drvfs bind mount carries no Unix exec
+# bit; HealthStartPeriod below is widened to cover the stagger window so
+# healthchecks do not misfire during the delay.
+#
 # Volume: model weights, xinference metadata (including the launched-model
 # registry used for auto-restore after restart) live in the named volume
 # finrag-xinference-data -> /data/xinference via XINFERENCE_HOME. The ext4
@@ -66,17 +80,23 @@ Image=docker.io/xprobe/xinference:v4.2.0-cpu
 ContainerName=finrag-xinference
 PublishPort=127.0.0.1:9997:9997
 Volume=finrag-xinference-data:/data/xinference
+# WP-4 F1: ro bind mount of the staggered-entry wrapper from the repo
+# (WSL-side /mnt/d path; drvfs has no SELinux labeling, so no :Z; no exec
+# bit on drvfs, hence the /bin/sh invocation in Exec=). The repo path is
+# the single source of truth - no copy of the wrapper is installed.
+Volume=/mnt/d/workspace/AI-RAGFinance/finrag-saturn/deploy/podman/xinference-entry.sh:/usr/local/bin/finrag-xinference-entry.sh:ro
 Environment=XINFERENCE_HOME=/data/xinference
 Environment=HF_ENDPOINT=https://hf-mirror.com
 Environment=XINFERENCE_AUTH_ADVANCED=false
-Exec=xinference-local -H 0.0.0.0 -p 9997
+Exec=/bin/sh /usr/local/bin/finrag-xinference-entry.sh
 HealthCmd=curl -sf http://localhost:9997/v1/models
 HealthInterval=30s
 HealthTimeout=10s
 HealthRetries=5
 # First start (and restart-with-model-restore) can be slow on CPU; do not
-# mark unhealthy during the ramp-up window.
-HealthStartPeriod=120s
+# mark unhealthy during the ramp-up window. WP-4 F1: 120s -> 450s to also
+# cover the wrapper's 300s boot-stagger sleep on fresh VM boots.
+HealthStartPeriod=450s
 
 [Service]
 Restart=always

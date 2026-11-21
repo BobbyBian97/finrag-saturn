@@ -4,9 +4,16 @@
 # (first-token goal, decision doc: WP-2 shou-token 2026-11-21).
 #
 # WP-2 b'' scheme (ruling: WP-2 b'' final ruling, A1, 2026-11-21 evening):
-#   bge-m3 is CPU-pinned by start-ollama.ps1 (num_gpu=0) and never claims
-#   VRAM, so qwen2.5-8k can be GPU-resident alongside it (dual residency
-#   via OLLAMA_MAX_LOADED_MODELS=2). This script warms the LLM only when the
+#   bge-m3 is CPU-pinned (num_gpu=0) and never claims VRAM, so qwen2.5-8k
+#   can be GPU-resident alongside it (dual residency via
+#   OLLAMA_MAX_LOADED_MODELS=2, set by start-ollama.ps1). WP-4 fix F2
+#   (2026-11-21, drill record section 5.4-F2): the embedding CPU pin moved
+#   HERE from start-ollama.ps1's deleted inline warmer (its 120s-abort loop
+#   killed the in-flight 5.7GB HDD cold read twice in the drill, and the
+#   read competed with the API imports on the same disk). Order inside this
+#   script: bge-m3 CPU pin FIRST (single attempt, timeout 300s), then the
+#   qwen generate warm-up behind the free-VRAM gate, then the final re-pin.
+#   This script warms the LLM only when the
 #   GPU is actually free: a free-VRAM gate (nvidia-smi, default >= 4096 MiB)
 #   skips warm-up - exit 0, NOT an error - when another service (e.g. ComfyUI,
 #   observed leaving <= 833 MiB) holds the card. Measured states: idle free
@@ -21,12 +28,15 @@
 # qwen2.5-8k is already resident (checked via GET /api/ps, the machine-
 # readable "ollama ps") the generate warm-up is skipped and the script
 # jumps straight to the embedder pin step below.
-# It first polls the API /healthz (deadline 60s); if the API is not up the
-# warm-up is skipped and logged - never run against a half-started stack.
+# It first polls the API /healthz (WP-4 F3: deadline 1200s, 2s poll, one
+# "waiting for api healthz seconds=..." line in the out log every 30s);
+# if the API is not up the warm-up is skipped and logged - never run
+# against a half-started stack. The old 60s deadline aborted before the
+# cold-HDD boot chain ever finished importing (drill 2026-11-21).
 # Warm-up call: POST /api/generate with the shortest prompt, num_predict=1,
 # keep_alive=-1 (resident forever; OLLAMA_KEEP_ALIVE=-1 already set by
-# start-ollama.ps1). Hard timeout 180s via Invoke-RestMethod -TimeoutSec
-# (measured cold load 100.4s; comfortable margin).
+# start-ollama.ps1). Hard timeout 300s via Invoke-RestMethod -TimeoutSec
+# (WP-4 F3: measured cold load 123.2s on 2026-11-21; comfortable margin).
 #
 # FINAL STEP - ensure bge-m3 CPU pin (measured necessity, 2026-11-21):
 # loading qwen with default options EVICTS a CPU-resident bge-m3 in
@@ -41,8 +51,13 @@
 # PS 5.1 compatible. Logs are append-only and ASCII-only (no GBK pitfalls):
 #   data\ollama-llm-warmup.out.log  - progress lines
 #   data\ollama-llm-warmup.err.log  - failures (non-fatal by contract)
-# (Distinct from start-ollama.ps1's data\ollama-warmup.* embedding logs -
-# never share files across concurrent writers.)
+#   data\ollama-warmup.out.log      - WP-4 F2: the "embedding warmup ok"
+#                                     evidence line from step 1b (drill
+#                                     criteria section 2-5). Its old writer
+#                                     (start-ollama.ps1's inline warmer)
+#                                     is deleted by F2, so this script is
+#                                     the file's only writer - no shared
+#                                     file, no concurrent writers.
 # Run manually (boot chain never passes -MinFreeMiB; the switch exists for
 # testing the skip path only):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-warmup.ps1
@@ -64,25 +79,62 @@ function Write-WarmLog([string]$Path, [string]$Message) {
     Add-Content -Path $Path -Value $line -Encoding ascii
 }
 
-# 1) Wait for the FinRAG API on 8010 (deadline 60s, 2s poll). The boot chain
-#    starts the API detached, so it may still be binding when we get here.
+# 1) Wait for the FinRAG API on 8010 (WP-4 F3: deadline 1200s, 2s poll,
+#    one "waiting for api healthz seconds=..." out-log line every 30s so
+#    the wait is observable). The boot chain starts the API detached, so it
+#    may still be binding - or, on the cold HDD, still importing - when we
+#    get here; the drill (2026-11-21) showed healthz can arrive minutes
+#    late, which the old 60s deadline turned into a premature abort.
 $apiReady = $false
-$apiDeadline = (Get-Date).AddSeconds(60)
-while ((Get-Date) -lt $apiDeadline) {
+$apiSw = [System.Diagnostics.Stopwatch]::StartNew()
+$lastWaitLine = 0
+while ($apiSw.Elapsed.TotalSeconds -lt 1200) {
     try {
         Invoke-RestMethod -Uri "http://127.0.0.1:8010/healthz" -Method Get -TimeoutSec 2 | Out-Null
         $apiReady = $true
         break
     } catch {
+        $elapsed = [int][math]::Floor($apiSw.Elapsed.TotalSeconds)
+        if ($elapsed -ge ($lastWaitLine + 30)) {
+            $lastWaitLine = $elapsed
+            Write-WarmLog $outLog ("waiting for api healthz seconds={0}" -f $elapsed)
+        }
         Start-Sleep -Seconds 2
     }
 }
+$apiSw.Stop()
 if (-not $apiReady) {
-    Write-WarmLog $errLog "healthz not ready within 60s; warmup skipped (no retry)"
+    Write-WarmLog $errLog "healthz not ready within 1200s; warmup skipped (no retry)"
     Write-WarmLog $outLog "warmup aborted: api not ready"
     exit 1
 }
 Write-WarmLog $outLog "healthz ok (api ready)"
+
+# 1b) Embedding CPU pin FIRST (WP-4 fix F2, 2026-11-21, drill record
+#     section 5.4-F2): single POST /api/embed carrying num_gpu=0 +
+#     keep_alive=-1, hard timeout 300s (the 5.7GB bge-m3 cold read off the
+#     5400rpm HDD takes minutes; the deleted start-ollama.ps1 inline warmer
+#     aborted at 120s and killed the in-flight load twice in the drill).
+#     Success writes the judge-contract evidence line "embedding warmup ok
+#     seconds=..." to data\ollama-warmup.out.log (drill criteria section
+#     2-5; that file's ONLY writer now - start-ollama no longer touches it)
+#     plus a "bge-m3 cpu pin ok seconds=..." line to this script's out log.
+#     Failure only logs to the err log and CONTINUES to the qwen steps -
+#     the final re-pin below gets a second chance; never exit here.
+$embedWarmLog = Join-Path $logDir "ollama-warmup.out.log"
+$pinBody1 = '{"model":"bge-m3","input":"warmup","keep_alive":-1,"options":{"num_gpu":0}}'
+$swPin = [System.Diagnostics.Stopwatch]::StartNew()
+try {
+    Invoke-RestMethod -Uri "$ollamaBase/api/embed" -Method Post `
+        -Body $pinBody1 -ContentType "application/json" -TimeoutSec 300 | Out-Null
+    $swPin.Stop()
+    $pinSeconds = [math]::Round($swPin.Elapsed.TotalSeconds, 1)
+    Write-WarmLog $embedWarmLog ("embedding warmup ok seconds={0}" -f $pinSeconds)
+    Write-WarmLog $outLog ("bge-m3 cpu pin ok seconds={0}" -f $pinSeconds)
+} catch {
+    $swPin.Stop()
+    Write-WarmLog $errLog ("bge-m3 cpu pin failed after seconds={0}: {1}" -f [math]::Round($swPin.Elapsed.TotalSeconds, 1), $_.Exception.Message)
+}
 
 # 2) Idempotency for the LLM part: if qwen2.5-8k is already resident, skip
 #    the generate warm-up (the bge-m3 pin step at the end still runs).
@@ -131,13 +183,14 @@ if (-not $qwenResident) {
     } else {
         Write-WarmLog $outLog ("vram free {0} MiB >= {1} MiB; gate open" -f $freeMiB, $MinFreeMiB)
 
-        # 4) Single warm-up generate call (hard timeout 180s). Failure only
+        # 4) Single warm-up generate call (WP-4 F3: hard timeout 300s;
+        #    measured cold load 123.2s on 2026-11-21). Failure only
         #    logs; exit 1 keeps the old signal semantics (caller ignores it).
         $body = '{"model":"qwen2.5-8k","prompt":"hi","stream":false,"keep_alive":-1,"options":{"num_predict":1}}'
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
             Invoke-RestMethod -Uri "$ollamaBase/api/generate" -Method Post `
-                -Body $body -ContentType "application/json" -TimeoutSec 180 | Out-Null
+                -Body $body -ContentType "application/json" -TimeoutSec 300 | Out-Null
             $sw.Stop()
             Write-WarmLog $outLog ("llm warmup ok seconds={0}" -f [math]::Round($sw.Elapsed.TotalSeconds, 1))
         } catch {
@@ -149,9 +202,10 @@ if (-not $qwenResident) {
 }
 
 # 5) Ensure the bge-m3 CPU pin (see header). Runs in every path. Fresh /api/ps
-#    read: the generate above may just have evicted the boot-time pin.
+#    read: the generate above may just have evicted the pin from step 1b.
 #    Re-pin condition: bge-m3 absent OR size_vram>0 (GPU layers claimed).
-#    CPU-only pin, needs no VRAM; single attempt, hard timeout 120s.
+#    CPU-only pin, needs no VRAM; single attempt, WP-4 F3: hard timeout 300s
+#    (the 5.7GB HDD cold read can outlast the old 120s deadline).
 $embedPinned = $false
 try {
     $psResult2 = Invoke-RestMethod -Uri "$ollamaBase/api/ps" -Method Get -TimeoutSec 5
@@ -169,7 +223,7 @@ if ($embedPinned) {
     $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         Invoke-RestMethod -Uri "$ollamaBase/api/embed" -Method Post `
-            -Body $pinBody -ContentType "application/json" -TimeoutSec 120 | Out-Null
+            -Body $pinBody -ContentType "application/json" -TimeoutSec 300 | Out-Null
         $sw2.Stop()
         Write-WarmLog $outLog ("bge-m3 cpu pin ok seconds={0}" -f [math]::Round($sw2.Elapsed.TotalSeconds, 1))
     } catch {
