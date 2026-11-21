@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+import finrag_saturn.services.auth_service as auth_service_module
 from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.config import Settings
 from finrag_saturn.core.exceptions import SecretBoxError, TotpRequiredError
@@ -200,11 +201,15 @@ def test_full_flow_transparent_with_encryption(store: SqliteStore) -> None:
 
 
 def test_dev_without_key_writes_plaintext_with_warning(
-    store: SqliteStore, caplog: pytest.LogCaptureFixture
+    store: SqliteStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """缺钥 dev/test：明文落库（兼容既有本地库）+ 一次性警告。"""
     import logging
 
+    # 一次性警告的模块级去重标志跨文件共享（test_totp_api 的缺钥 enroll
+    # 先跑会置 True），用例内重置保证与执行顺序无关；monkeypatch 结束后
+    # 自动恢复原值，生产代码的套件间去重语义不受影响。
+    monkeypatch.setattr(auth_service_module, "_PLAINTEXT_SECRET_WARNED", False)
     clock = _Clock()
     auth = _make_service(store, enc_key="", clock=clock)
     user = _seed(store, "admin")

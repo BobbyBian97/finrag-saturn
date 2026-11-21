@@ -200,16 +200,15 @@ def test_verify_replay_anchor_semantics() -> None:
 
 
 def test_verify_prefers_highest_matched_step() -> None:
-    """同码命中相邻多步时记录最高步：把同码跨窗口二次命中压到最小。"""
-    secret = generate_secret()
-    for step in range(100_000, 200_000):
-        neighbor = totp_at(secret, step + 1)
-        if neighbor == totp_at(secret, step):
-            assert verify_totp(secret, neighbor, step=step, last_step=step - 1) == (
-                step + 1
-            )
-            return
-    pytest.skip("未找到相邻步同码样本（概率极低）")
+    """同码命中相邻多步时记录最高步：把同码跨窗口二次命中压到最小。
+
+    确定性样本（A1 离线预计算，固定密钥 + 步 910737；勿改）：
+    totp_at(secret, 910737) == totp_at(secret, 910738) == "911617"。
+    """
+    secret = _RFC_SECRET_B32
+    step = 910_737
+    assert totp_at(secret, step) == totp_at(secret, step + 1) == "911617"
+    assert verify_totp(secret, "911617", step=step, last_step=step - 1) == step + 1
 
 
 def test_generate_secret_shape_and_randomness() -> None:
