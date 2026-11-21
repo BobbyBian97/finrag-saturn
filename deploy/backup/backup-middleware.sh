@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FinRAG-Saturn T1-4 middleware backup: PG / Qdrant / Meili / Valkey.
+# FinRAG-Saturn T1-4 middleware backup: PG / Qdrant / Meili / Valkey + .env.
 # Runs INSIDE WSL Ubuntu-22.04 (default user root). Stages plaintext
 # artifacts + a manifest into the repo data dir on D: (never C:).
 # Encryption, plaintext wipe and the off-machine approval log are done
@@ -11,6 +11,7 @@
 # Overridable env vars:
 #   FINRAG_BACKUP_STAGING  staging dir   (default /mnt/d/workspace/AI-RAGFinance/finrag-saturn/data/backups/t1/staging)
 #   FINRAG_SECRETS_FILE    secrets env   (default /root/finrag-secrets.env)
+#   FINRAG_ENV_SRC         repo .env     (default /mnt/d/workspace/AI-RAGFinance/finrag-saturn/.env)
 #   FINRAG_QDRANT_URL      (default http://127.0.0.1:6333)
 #   FINRAG_MEILI_URL       (default http://127.0.0.1:7700)
 #
@@ -18,12 +19,20 @@
 # with 0 collections and Meili with 0 indexes emit an "empty" marker file
 # instead of a payload (business data only appears after T2); Valkey always
 # has its dump.rdb. Secret values are never printed and never passed on a
-# command line (Meili auth header goes through curl -K - on stdin, Valkey
-# via the in-container secret file, mirroring the Quadlet HealthCmd pattern).
+# command line (Meili and Qdrant auth headers go through curl -K - on
+# stdin, Valkey via the in-container secret file, mirroring the Quadlet
+# HealthCmd pattern).
+#
+# WP-3 3a/3b linkage: the repo .env (FINRAG_TOTP_ENC_KEY / Qdrant API key /
+# PG DSN ...) is staged as env-<ts>.env and rides the same age chain. Since
+# Qdrant enforces its API key (3b), all Qdrant calls here must present it;
+# without it the backup dies closed rather than silently producing 401s.
+# QDRANT_API_KEY therefore became a REQUIRED secrets-file entry.
 
 set -euo pipefail
 
 SECRETS_FILE="${FINRAG_SECRETS_FILE:-/root/finrag-secrets.env}"
+ENV_SRC="${FINRAG_ENV_SRC:-/mnt/d/workspace/AI-RAGFinance/finrag-saturn/.env}"
 STAGING="${FINRAG_BACKUP_STAGING:-/mnt/d/workspace/AI-RAGFinance/finrag-saturn/data/backups/t1/staging}"
 QDRANT_URL="${FINRAG_QDRANT_URL:-http://127.0.0.1:6333}"
 MEILI_URL="${FINRAG_MEILI_URL:-http://127.0.0.1:7700}"
@@ -40,9 +49,23 @@ set -a
 . "$SECRETS_FILE"
 set +a
 [ -n "${MEILI_MASTER_KEY:-}" ] || die "MEILI_MASTER_KEY missing from $SECRETS_FILE"
+[ -n "${QDRANT_API_KEY:-}" ] || die "QDRANT_API_KEY missing from $SECRETS_FILE (WP-3 3b: Qdrant enforces auth; the backup must present the key)"
 
 mkdir -p "$STAGING"
 step "staging dir: $STAGING"
+
+# --- repo .env: app master keys ride the backup chain (WP-3 3a) -----------
+# .env holds FINRAG_TOTP_ENC_KEY (AES-GCM master key for TOTP secrets).
+# Lose it and every restored TOTP binding is permanently unusable: the
+# enc:v1: ciphertexts in the restored PG cannot be decrypted, so all
+# users would have to re-enroll. Staged here, age-encrypted by
+# encrypt-backups.ps1 together with the rest (never left in plaintext
+# staging long-term, never printed).
+[ -r "$ENV_SRC" ] \
+  || die "repo .env not readable: $ENV_SRC (TOTP enc key must ride the backup chain)"
+cp "$ENV_SRC" "$STAGING/env-$TS.env"
+PRODUCED+=("$STAGING/env-$TS.env")
+step "repo .env staged: env-$TS.env ($(stat -c '%s' "$ENV_SRC") bytes)"
 
 # --- PostgreSQL: custom-format dump of the finrag database ----------------
 # Local unix-socket auth inside the container is trust, no password needed.
@@ -56,14 +79,22 @@ else
 fi
 
 # --- Qdrant: snapshot per collection, or an empty marker ------------------
+# WP-3 3b: Qdrant enforces the API key, so every call here must carry it.
+# The key never appears in curl's argv (visible via ps): the header is fed
+# on stdin as a curl config (-K -), one process per call, mirroring the
+# Meili pattern below.
+qdrant_curl() {
+  printf 'header = "api-key: %s"\n' "$QDRANT_API_KEY" \
+    | curl -sf -K - "$@"
+}
 # GET /collections returns objects ({"name": ...}); only the plain name may
 # go into a URL. Printing the dict (the pre-fix bug) produced broken
 # ".../collections/{'name': 'x'}/snapshots" URLs once real collections exist.
 step "Qdrant: enumerate collections"
-COLLECTIONS="$(curl -sf "$QDRANT_URL/collections" \
+COLLECTIONS="$(qdrant_curl "$QDRANT_URL/collections" \
   | python3 -c 'import sys,json
 for c in json.load(sys.stdin)["result"]["collections"]:
-    print(c["name"])' || die 'GET /collections failed')"
+    print(c["name"])' || die 'GET /collections failed (Qdrant auth? QDRANT_API_KEY in secrets file)')"
 if [ -z "$COLLECTIONS" ]; then
   note="$STAGING/qdrant-empty-$TS.txt"
   cat > "$note" <<EOF
@@ -80,10 +111,10 @@ else
   while IFS= read -r c; do
     [ -n "$c" ] || continue
     step "Qdrant: snapshot collection '$c'"
-    snap_name="$(curl -sf -X POST "$QDRANT_URL/collections/$c/snapshots" \
+    snap_name="$(qdrant_curl -X POST "$QDRANT_URL/collections/$c/snapshots" \
       | python3 -c 'import sys,json; print(json.load(sys.stdin)["result"]["name"])' \
       || die "snapshot create failed for $c")"
-    curl -sf "$QDRANT_URL/collections/$c/snapshots/$snap_name" \
+    qdrant_curl "$QDRANT_URL/collections/$c/snapshots/$snap_name" \
       -o "$STAGING/qdrant-${c}-${TS}.snapshot" \
       || die "snapshot download failed for $c ($snap_name)"
     PRODUCED+=("$STAGING/qdrant-${c}-${TS}.snapshot")
