@@ -16,9 +16,21 @@
 # stopping the previous daemon + ssh first (see deploy\caddy\README.md).
 param([int]$TargetPort = 8088)
 $ErrorActionPreference = "Continue"
-$root = "D:\workspace\AI-RAGFinance\finrag-saturn"
-$ssh = "C:\Program Files\Git\usr\bin\ssh.exe"
-$key = Join-Path $env:USERPROFILE ".ssh\finrag-tunnel-key"
+$root = Split-Path -Parent $PSScriptRoot
+$ssh = $env:FINRAG_SSH_EXE
+if (-not $ssh) {
+    $cmd = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $ssh = $cmd.Source }
+}
+if (-not $ssh -and (Test-Path (Join-Path $env:ProgramFiles "Git\usr\bin\ssh.exe"))) {
+    $ssh = Join-Path $env:ProgramFiles "Git\usr\bin\ssh.exe"
+}
+if (-not $ssh) {
+    Write-Host "ssh.exe not found; install OpenSSH/Git or set FINRAG_SSH_EXE"
+    exit 1
+}
+$key = $env:FINRAG_TUNNEL_KEY
+if (-not $key) { $key = Join-Path $env:USERPROFILE ".ssh\finrag-tunnel-key" }
 $logDir = Join-Path $root "data"
 $log = Join-Path $logDir "tunnel.log"
 $forward = "127.0.0.1:8501:127.0.0.1:$TargetPort"

@@ -14,8 +14,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-# 语料目录 → corpus_id 默认映射（D:/workspace/AI-RAGFinance/docs/测试资料
-# 实际 6 大类目录、100 份文档；映射可被 --corpus-map JSON 覆盖）。
+# 语料目录 → corpus_id 默认映射（默认语料根为 repo 同级的 docs/测试资料，
+# 实际 6 大类目录、100 份文档；语料根与映射均可被命令行覆盖）。
 DEFAULT_CORPUS_MAP: dict[str, str] = {
     "01_年度报告": "annual_report",
     "02_招股说明书": "ipo",

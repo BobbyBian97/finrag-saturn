@@ -80,11 +80,12 @@ Image=docker.io/xprobe/xinference:v4.2.0-cpu
 ContainerName=finrag-xinference
 PublishPort=127.0.0.1:9997:9997
 Volume=finrag-xinference-data:/data/xinference
-# WP-4 F1: ro bind mount of the staggered-entry wrapper from the repo
-# (WSL-side /mnt/d path; drvfs has no SELinux labeling, so no :Z; no exec
-# bit on drvfs, hence the /bin/sh invocation in Exec=). The repo path is
-# the single source of truth - no copy of the wrapper is installed.
-Volume=/mnt/d/workspace/AI-RAGFinance/finrag-saturn/deploy/podman/xinference-entry.sh:/usr/local/bin/finrag-xinference-entry.sh:ro
+# WP-4 F1: ro bind mount of the staggered-entry wrapper from the repo.
+# __FINRAG_REPO_DIR__ is replaced by install-quadlets.sh with the actual
+# checkout path (drvfs has no SELinux labeling, so no :Z; no exec bit on
+# drvfs, hence the /bin/sh invocation in Exec=). The repo path is the
+# single source of truth - no copy of the wrapper is installed.
+Volume=__FINRAG_REPO_DIR__/deploy/podman/xinference-entry.sh:/usr/local/bin/finrag-xinference-entry.sh:ro
 Environment=XINFERENCE_HOME=/data/xinference
 Environment=HF_ENDPOINT=https://hf-mirror.com
 Environment=XINFERENCE_AUTH_ADVANCED=false

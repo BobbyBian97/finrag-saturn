@@ -51,7 +51,7 @@ CANARY_DUMP_BYTES=$(stat -c '%s' "$CANARY_DUMP")
 echo "CANARY_DUMP_BYTES=$CANARY_DUMP_BYTES"
 
 # ---- 3) drop + fresh scratch, restore from dump --------------------------
-# NOTE: the dump files live on the WSL side (/mnt/d); the container cannot
+# NOTE: the dump files live on the WSL side (/mnt/<drive>); the container cannot
 # see those paths, so pg_restore reads them via stdin (podman exec -i).
 $PG dropdb -U finrag "$SCRATCH" || fail "dropdb scratch (pre-restore)"
 $PG createdb -U finrag "$SCRATCH" || fail "createdb scratch (pre-restore)"

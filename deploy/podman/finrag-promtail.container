@@ -13,9 +13,9 @@ ContainerName=finrag-promtail
 Network=finrag-monitor
 Volume=/etc/finrag/monitoring/promtail-config.yml:/etc/promtail/config.yml:ro
 Volume=finrag-promtail-positions:/positions
-# Windows 侧日志目录只读挂载（drvfs）。若用 LOG_DIR= 覆盖了采集目录，
-# 需同步修改下面这行 Volume= 的左侧路径（两者必须指向同一目录）。
-Volume=/mnt/d/workspace/AI-RAGFinance/finrag-saturn/data:/var/log/finrag:ro
+# Windows 侧日志目录只读挂载（drvfs）。__FINRAG_LOG_DIR__ 由
+# install-monitoring.sh 按仓库实际位置/LOG_DIR 渲染，无需手改。
+Volume=__FINRAG_LOG_DIR__:/var/log/finrag:ro
 
 [Service]
 Restart=always

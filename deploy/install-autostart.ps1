@@ -13,12 +13,12 @@
 param([switch]$Uninstall)
 
 $ErrorActionPreference = "Continue"
-$root = "D:\workspace\AI-RAGFinance\finrag-saturn"
+$root = Split-Path -Parent $PSScriptRoot
 $taskName = "FinRAG-Saturn-Local"
 $script = Join-Path $root "deploy\start-local.ps1"
 $uninstaller = Join-Path $root "deploy\install-autostart.ps1"
-# Repo path contains no spaces, so no inner quoting is needed for schtasks /TR.
-$action = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script"
+# Quote the script path: clones may live under a path containing spaces.
+$action = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$script`""
 
 function Test-TaskInstalled {
     $output = schtasks /query /tn $taskName 2>&1

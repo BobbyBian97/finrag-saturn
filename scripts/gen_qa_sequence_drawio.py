@@ -12,7 +12,7 @@ drawio 为图形主源（app.diagrams.net 或桌面版可直接编辑），PNG �
     .venv/Scripts/python.exe scripts/gen_qa_sequence_drawio.py
 输出：docs/时序图-RAG问答链路.drawio
 导出 PNG（装了 drawio 桌面版时）：
-    "C:/Program Files/draw.io/draw.io.exe" -x -f png -s 1.5 \
+    drawio -x -f png -s 1.5 \
         -o "docs/时序图-RAG问答链路.png" "docs/时序图-RAG问答链路.drawio"
 """
 from pathlib import Path

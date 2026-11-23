@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # FinRAG-Saturn T1 - idempotent installer for the Quadlet middleware stack.
 #
-# Run INSIDE the WSL2 Ubuntu-22.04 distro as root:
-#   bash /mnt/d/workspace/AI-RAGFinance/finrag-saturn/deploy/podman/install-quadlets.sh
+# Run INSIDE the WSL2 Ubuntu-22.04 distro as root, from the repo root:
+#   bash deploy/podman/install-quadlets.sh
 #
 # What it does (all steps safe to re-run):
 #   1. Creates /root/finrag-secrets.env (mode 600) if missing, with freshly
@@ -25,6 +25,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SECRETS_ENV=/root/finrag-secrets.env
 UNIT_DIR=/etc/containers/systemd
 FINRAG_DIR=/etc/finrag
@@ -95,7 +96,14 @@ install -d "$UNIT_DIR" "$FINRAG_DIR"
 # WP-1 (2026-11-21): finrag-xinference carries no secret (loopback-only
 # rerank inference); it joins the same idempotent install/start flow.
 for f in finrag-pg.container finrag-qdrant.container finrag-meili.container finrag-valkey.container finrag-xinference.container; do
-    install -m 644 "$SCRIPT_DIR/$f" "$UNIT_DIR/$f"
+    if [ "$f" = "finrag-xinference.container" ]; then
+        # The entrypoint wrapper is bind-mounted from the repo; render the
+        # checkout path at install time so clones in any location work.
+        sed "s|__FINRAG_REPO_DIR__|${REPO_DIR}|g" "$SCRIPT_DIR/$f" > "$UNIT_DIR/$f"
+        chmod 644 "$UNIT_DIR/$f"
+    else
+        install -m 644 "$SCRIPT_DIR/$f" "$UNIT_DIR/$f"
+    fi
     echo "[units] installed $UNIT_DIR/$f"
 done
 install -m 755 "$SCRIPT_DIR/valkey-entrypoint.sh" "$FINRAG_DIR/valkey-entrypoint.sh"

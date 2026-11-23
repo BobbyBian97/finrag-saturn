@@ -14,7 +14,7 @@ P0-5（生成端预算）与 P0-6（接入前校验）为阶段 2（2026-11-17 �
     .venv/Scripts/python.exe scripts/gen_chunking_upgrade_drawio.py
 输出：docs/架构图-切片改造方案.drawio
 导出 PNG（drawio 桌面版）：
-    "C:/Program Files (x86)/draw.io/draw.io.exe" -x -f png -s 1.5 \
+    drawio -x -f png -s 1.5 \
         -o "docs/架构图-切片改造方案.png" "docs/架构图-切片改造方案.drawio"
 """
 from pathlib import Path

@@ -25,7 +25,8 @@ podman 4.6.2 实测**不**自动大写 secret 名，单元里用 `target=` 显�
 ## 安装（WSL 内 root）
 
 ```bash
-bash /mnt/d/workspace/AI-RAGFinance/.wt/t3-observability/deploy/monitoring/install-monitoring.sh
+# 在仓库根目录执行
+bash deploy/monitoring/install-monitoring.sh
 ```
 
 部署期可覆盖（默认值见脚本头注释）：
@@ -34,12 +35,11 @@ bash /mnt/d/workspace/AI-RAGFinance/.wt/t3-observability/deploy/monitoring/insta
   安装脚本会先 `curl` 实测 `/metrics` 可达性；若被 Windows 防火墙拦截，
   **不改宿主机防火墙**，找实际可达地址后重跑：
   `API_TARGET=<ip>:8010 bash .../install-monitoring.sh`。
-- `LOG_DIR`：Windows 侧日志目录（默认
-  `/mnt/d/workspace/AI-RAGFinance/finrag-saturn/data`，即
+- `LOG_DIR`：Windows 侧日志目录（默认 `<repo>/data`，即
   `deploy/start-api.ps1` / `deploy/start-worker.ps1` 落盘的
   `api.out.log / api.err.log / worker.out.log / worker.err.log`），
-  只读挂载进 Promtail。若覆盖需同步改 `finrag-promtail.container` 的
-  `Volume=` 左侧路径。
+  只读挂载进 Promtail。覆盖时安装脚本会把实际路径渲染进
+  `finrag-promtail.container` 的 `Volume=`，无需手改。
 
 产物：`/etc/finrag/monitoring/`（prometheus.yml、promtail-config.yml、
 loki-config.yml、grafana provisioning + dashboard）与

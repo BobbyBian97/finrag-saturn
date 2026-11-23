@@ -3,7 +3,7 @@
 
 用法（Windows GitBash，worktree 为 cwd）：
     PYTHONPATH=src python scripts/t0_ingest_corpus.py \
-        --db data/t0/finrag-demo.db --data-dir "D:/workspace/AI-RAGFinance/docs/测试资料" \
+        --db data/t0/finrag-demo.db --data-dir "../docs/测试资料" \
         --with-embedding --limit 3 --resume
 
 安全约束：
@@ -66,8 +66,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--data-dir",
-        default=r"D:/workspace/AI-RAGFinance/docs/测试资料",
-        help="语料根目录（含 5/6 大类一级子目录）",
+        default=str(_REPO_ROOT.parent / "docs" / "测试资料"),
+        help="语料根目录（默认 repo 同级的 docs/测试资料；含 5/6 大类一级子目录）",
     )
     parser.add_argument(
         "--corpus-map",

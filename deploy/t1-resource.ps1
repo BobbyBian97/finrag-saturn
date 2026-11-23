@@ -4,16 +4,19 @@
 # compare against the T1 gate (core <= 1.0 GB; the <= 1.6 GB budget that
 # also counts monitoring is a T3 concern and is NOT measured here).
 # minio/maxkb are printed as non-gate reference only. Also reports the
-# WSL ext4.vhdx path + size (must live on D:). Writes a Markdown report to
-# data\t1\resource-<ts>.md and prints it; exit 0 only when the gate holds
-# and the vhdx is on D:.
+# WSL ext4.vhdx path + size (must live off the Windows system drive). Writes
+# a Markdown report to data\t1\resource-<ts>.md and prints it; exit 0 only
+# when the gate holds and the vhdx is not on the system drive.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\t1-resource.ps1
+param([string]$WslVhdx = $env:FINRAG_WSL_VHDX)
 $ErrorActionPreference = "Continue"
 $env:WSL_UTF8 = "1"
 $DISTRO = "Ubuntu-22.04"
 $TS = Get-Date -Format "yyyyMMdd-HHmmss"
-$report = "D:\workspace\AI-RAGFinance\finrag-saturn\data\t1\resource-$TS.md"
+$root = Split-Path -Parent $PSScriptRoot
+$report = Join-Path $root "data\t1\resource-$TS.md"
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $report) | Out-Null
 
 # ---- collect podman stats ---------------------------------------------------
 # NOTE: no "|" in --format (wsl.exe re-parses the joined line in WSL's shell).
@@ -54,14 +57,34 @@ foreach ($s in @($stats)) {
 }
 
 # ---- WSL vhdx location/size ---------------------------------------------------
-$vhdx = "D:\wsl\ubuntu22.04\ext4.vhdx"
+# Prefer -WslVhdx / FINRAG_WSL_VHDX; otherwise resolve the distro's BasePath
+# from the Lxss registry (handles Store and custom WSL install locations).
+$vhdx = $WslVhdx
+if (-not $vhdx) {
+    try {
+        $distro = Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss" -ErrorAction Stop |
+            ForEach-Object { Get-ItemProperty $_.PSPath } |
+            Where-Object { $_.DistributionName -eq $DISTRO } |
+            Select-Object -First 1
+        if ($distro -and $distro.BasePath) {
+            $vhdx = Join-Path ($distro.BasePath -replace '^\\\\\?\\', '') "ext4.vhdx"
+        }
+    } catch {
+        $vhdx = $null
+    }
+}
 $vhdxOk = $false
 $vhdxSizeGB = 0
-if (Test-Path $vhdx) {
+$vhdxDisplay = $vhdx
+if ($vhdx -and (Test-Path $vhdx)) {
     $vhdxSizeGB = [math]::Round((Get-Item $vhdx).Length / 1GB, 1)
-    $vhdxOk = ($vhdx -like "D:\*")
+    # Gate: the WSL VM disk must not sit on the Windows system drive.
+    $vhdxDrive = (Get-Item $vhdx).PSDrive.Name
+    $vhdxOk = [bool]($vhdxDrive -and ($vhdxDrive -ne $env:SystemDrive.TrimEnd(':')))
+} elseif ($vhdx) {
+    $vhdxDisplay = "(not found: $vhdx)"
 } else {
-    $vhdx = "(not found at D:\wsl\ubuntu22.04\ext4.vhdx)"
+    $vhdxDisplay = "(not configured; pass -WslVhdx or set FINRAG_WSL_VHDX)"
 }
 
 # ---- gate verdict ---------------------------------------------------------------
@@ -84,7 +107,7 @@ $table,
 "- core middleware total: $coreMb MB ($($coreSum) bytes)",
 "- T1 gate: core <= 1.0 GB -> $(if ($coreSum -le $gateBytes) { 'PASS' } else { 'FAIL' })",
 "  (the <= 1.6 GB budget including monitoring is a T3 measurement, out of scope here)",
-"- WSL ext4.vhdx: $vhdx ($vhdxSizeGB GB) -> $(if ($vhdxOk) { 'on D:, no C: spill' } else { 'CHECK PATH' })",
+"- WSL ext4.vhdx: $vhdxDisplay ($vhdxSizeGB GB) -> $(if ($vhdxOk) { 'off system drive' } else { 'CHECK PATH / SYSTEM DRIVE' })",
 "",
 "$(if ($gatePass) { '**Overall: PASS**' } else { '**Overall: FAIL**' })"
 ) | Set-Content -Path $report -Encoding utf8

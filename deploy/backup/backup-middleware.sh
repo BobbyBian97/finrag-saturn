@@ -5,13 +5,12 @@
 # Encryption, plaintext wipe and the off-machine approval log are done
 # afterwards on the Windows side by deploy/backup/encrypt-backups.ps1.
 #
-# Usage (from Windows):
-#   MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 \
-#     bash /mnt/d/workspace/AI-RAGFinance/.wt/integration/deploy/backup/backup-middleware.sh
+# Usage (from the repo root; WSL inherits the Windows cwd as /mnt/<drive>/...):
+#   wsl.exe -d Ubuntu-22.04 bash deploy/backup/backup-middleware.sh
 # Overridable env vars:
-#   FINRAG_BACKUP_STAGING  staging dir   (default /mnt/d/workspace/AI-RAGFinance/finrag-saturn/data/backups/t1/staging)
+#   FINRAG_BACKUP_STAGING  staging dir   (default <repo>/data/backups/t1/staging)
 #   FINRAG_SECRETS_FILE    secrets env   (default /root/finrag-secrets.env)
-#   FINRAG_ENV_SRC         repo .env     (default /mnt/d/workspace/AI-RAGFinance/finrag-saturn/.env)
+#   FINRAG_ENV_SRC         repo .env     (default <repo>/.env)
 #   FINRAG_QDRANT_URL      (default http://127.0.0.1:6333)
 #   FINRAG_MEILI_URL       (default http://127.0.0.1:7700)
 #
@@ -31,9 +30,11 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SECRETS_FILE="${FINRAG_SECRETS_FILE:-/root/finrag-secrets.env}"
-ENV_SRC="${FINRAG_ENV_SRC:-/mnt/d/workspace/AI-RAGFinance/finrag-saturn/.env}"
-STAGING="${FINRAG_BACKUP_STAGING:-/mnt/d/workspace/AI-RAGFinance/finrag-saturn/data/backups/t1/staging}"
+ENV_SRC="${FINRAG_ENV_SRC:-$REPO_ROOT/.env}"
+STAGING="${FINRAG_BACKUP_STAGING:-$REPO_ROOT/data/backups/t1/staging}"
 QDRANT_URL="${FINRAG_QDRANT_URL:-http://127.0.0.1:6333}"
 MEILI_URL="${FINRAG_MEILI_URL:-http://127.0.0.1:7700}"
 TS="$(date +%Y%m%d-%H%M%S)"

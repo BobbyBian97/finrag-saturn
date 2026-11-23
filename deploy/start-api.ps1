@@ -16,7 +16,7 @@ param(
 )
 $ErrorActionPreference = "Continue"
 if (-not $Env) { $Env = "dev" }
-$root = "D:\workspace\AI-RAGFinance\finrag-saturn"
+$root = Split-Path -Parent $PSScriptRoot
 $python = Join-Path $root ".venv\Scripts\python.exe"
 $logDir = Join-Path $root "data"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -119,7 +119,7 @@ if (-not $NoMonitorBind) {
 # factory app) and additionally binds FINRAG_API_EXTRA_HOSTS when set above.
 $serveScript = Join-Path $root "deploy\serve_api.py"
 Start-Process -FilePath $python `
-    -ArgumentList @($serveScript, "--host", "127.0.0.1", "--port", "8010") `
+    -ArgumentList @("`"$serveScript`"", "--host", "127.0.0.1", "--port", "8010") `
     -WorkingDirectory $root -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logDir "api.out.log") `
     -RedirectStandardError (Join-Path $logDir "api.err.log")

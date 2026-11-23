@@ -1,8 +1,8 @@
 # FinRAG-Saturn T3 - Promtail 采集配置（模板）
 #
 # install-monitoring.sh 会把 __FINRAG_LOG_DIR__ 替换为 Windows 侧日志目录
-# 的 WSL 路径（默认 /mnt/d/workspace/AI-RAGFinance/finrag-saturn/data，可用
-# LOG_DIR=... 覆盖），安装到 /etc/finrag/monitoring/promtail-config.yml。
+# 的 WSL 路径（默认 <repo>/data，可用 LOG_DIR=... 覆盖），安装到
+# /etc/finrag/monitoring/promtail-config.yml。
 #
 # 数据源：API/worker 进程的 stdout/stderr 重定向文件（deploy/start-api.ps1
 # 与 deploy/start-worker.ps1 落 D 盘 data/），以只读挂载进容器。

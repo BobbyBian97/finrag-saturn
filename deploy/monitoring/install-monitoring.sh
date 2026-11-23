@@ -2,8 +2,8 @@
 # FinRAG-Saturn T3 - idempotent installer for the monitoring stack
 # (Prometheus / Grafana / Loki / Promtail). All steps safe to re-run.
 #
-# Run INSIDE the WSL2 Ubuntu-22.04 distro as root:
-#   bash /mnt/d/workspace/AI-RAGFinance/.wt/t3-observability/deploy/monitoring/install-monitoring.sh
+# Run INSIDE the WSL2 Ubuntu-22.04 distro as root, from the repo root:
+#   bash deploy/monitoring/install-monitoring.sh
 #
 # Deploy-time knobs (defaults in parentheses):
 #   API_TARGET  (<WSL default gateway IP>:8010)
@@ -11,9 +11,9 @@
 #               （NAT 网段里 Windows 宿主机的地址）；若 Windows 防火墙拦截，
 #               按约束不改宿主机防火墙——先用 curl 实测可达地址，再显式传入：
 #                 API_TARGET=192.168.x.x:8010 bash .../install-monitoring.sh
-#   LOG_DIR     (/mnt/d/workspace/AI-RAGFinance/finrag-saturn/data)
+#   LOG_DIR     (<repo>/data)
 #               Windows 侧 API/worker 日志目录（只读挂载给 Promtail）。
-#               若覆盖，请同步修改 finrag-promtail.container 的 Volume= 左侧路径。
+#               覆盖时安装脚本会自动渲染 finrag-promtail 的 Volume= 左侧路径。
 #
 # Secrets: grafana admin password is freshly generated (openssl rand) into
 # /root/finrag-monitoring-secrets.env (600) on first run and REUSED after;
@@ -27,6 +27,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 MON_DIR=/etc/finrag/monitoring
 UNIT_DIR=/etc/containers/systemd
 SECRETS_ENV=/root/finrag-monitoring-secrets.env
@@ -47,7 +48,7 @@ fi
 DEFAULT_GW="$(ip route show default | awk '{print $3; exit}')"
 : "${DEFAULT_GW:?cannot detect WSL default gateway}"
 API_TARGET="${API_TARGET:-${DEFAULT_GW}:8010}"
-LOG_DIR="${LOG_DIR:-/mnt/d/workspace/AI-RAGFinance/finrag-saturn/data}"
+LOG_DIR="${LOG_DIR:-$REPO_DIR/data}"
 
 echo "[target] probing http://${API_TARGET}/metrics ..."
 if curl -fsS --max-time 5 "http://${API_TARGET}/metrics" >/dev/null 2>&1; then
@@ -119,7 +120,13 @@ unset GF_SECURITY_ADMIN_PASSWORD
 # --- 5. install quadlet units ------------------------------------------------
 for f in finrag-prometheus.container finrag-grafana.container \
          finrag-loki.container finrag-promtail.container; do
-    install -m 644 "$SCRIPT_DIR/../podman/$f" "$UNIT_DIR/$f"
+    if [ "$f" = "finrag-promtail.container" ]; then
+        # Render the host log dir into the unit so clones in any location work.
+        sed "s|__FINRAG_LOG_DIR__|${LOG_DIR}|g" "$SCRIPT_DIR/../podman/$f" > "$UNIT_DIR/$f"
+        chmod 644 "$UNIT_DIR/$f"
+    else
+        install -m 644 "$SCRIPT_DIR/../podman/$f" "$UNIT_DIR/$f"
+    fi
     echo "[units] installed $UNIT_DIR/$f"
 done
 

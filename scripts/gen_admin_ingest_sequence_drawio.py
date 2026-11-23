@@ -13,7 +13,7 @@ admin_app.py 上传落盘 → POST /api/v1/documents → deps/Authorizer 鉴权
     .venv/Scripts/python.exe scripts/gen_admin_ingest_sequence_drawio.py
 输出：docs/时序图-管理端文档上传链路.drawio
 导出 PNG（装了 drawio 桌面版时）：
-    "C:/Program Files (x86)/draw.io/draw.io.exe" -x -f png -s 1.5 \
+    drawio -x -f png -s 1.5 \
         -o "docs/时序图-管理端文档上传链路.png" "docs/时序图-管理端文档上传链路.drawio"
 """
 from pathlib import Path

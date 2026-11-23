@@ -73,13 +73,10 @@ def test_sha256_file_matches_reference(tmp_path) -> None:
 
 
 def test_ingest_script_rejects_production_db(tmp_path) -> None:
+    prod_like = str(tmp_path / "finrag-saturn" / "data" / "finrag.db")
     with pytest.raises(SystemExit, match="生产库"):
-        ingest_script.guard_production_db(
-            "D:/workspace/AI-RAGFinance/finrag-saturn/data/finrag.db"
-        )
-    allowed = ingest_script.guard_production_db(
-        "D:/workspace/AI-RAGFinance/finrag-saturn/data/finrag.db", allow=True
-    )
+        ingest_script.guard_production_db(prod_like)
+    allowed = ingest_script.guard_production_db(prod_like, allow=True)
     assert str(allowed).replace("\\", "/").endswith("data/finrag.db")
     safe = ingest_script.guard_production_db(str(tmp_path / "t0" / "demo.db"))
     assert safe.parent.exists()

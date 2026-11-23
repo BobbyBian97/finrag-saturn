@@ -13,7 +13,7 @@ S=10 缩放到 drawio 页面像素（2400×1700，左上原点，Y 翻转）。
     .venv/Scripts/python.exe scripts/gen_business_requirements_map_drawio.py
 输出：docs/业务需求图-企业级金融RAG.drawio
 导出 PNG（装了 drawio 桌面版时）：
-    "C:/Program Files/draw.io/draw.io.exe" -x -f png -s 1.5 \
+    drawio -x -f png -s 1.5 \
         -o "docs/业务需求图-企业级金融RAG.png" "docs/业务需求图-企业级金融RAG.drawio"
 """
 from pathlib import Path

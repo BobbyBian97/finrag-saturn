@@ -95,7 +95,7 @@ cd finrag-saturn
 # 3. 导出 PNG（缩放 1.5，覆盖 docs/业务需求图-企业级金融RAG.png）
 #    GUI：文件 → 导出为 → PNG → 缩放 1.5、裁剪关闭（页面已按 2400×1700 设定）
 #    桌面版 CLI（如已安装）：
-"C:/Program Files/draw.io/draw.io.exe" -x -f png -s 1.5 \
+drawio -x -f png -s 1.5 \
     -o docs/业务需求图-企业级金融RAG.png docs/业务需求图-企业级金融RAG.drawio
 ```
 

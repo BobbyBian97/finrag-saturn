@@ -12,7 +12,7 @@
 # keepalive so the Podman/MinIO distro survives logon sessions.
 param([string]$Env = $(if ($env:FINRAG_ENV) { $env:FINRAG_ENV } else { "prod" }))
 $ErrorActionPreference = "Continue"
-$root = "D:\workspace\AI-RAGFinance\finrag-saturn"
+$root = Split-Path -Parent $PSScriptRoot
 $python = Join-Path $root ".venv\Scripts\python.exe"
 $logDir = Join-Path $root "data"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -120,7 +120,7 @@ if (Test-Path $startCaddy) {
 # own when a tunnel is already running, so repeated starts are safe.
 Start-Process -FilePath "powershell.exe" `
     -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass",
-                    "-File", (Join-Path $root "deploy\start-tunnel.ps1")) `
+                    "-File", "`"$(Join-Path $root "deploy\start-tunnel.ps1")`"") `
     -WorkingDirectory $root -WindowStyle Hidden
 Write-Host "Tunnel daemon started (deploy\start-tunnel.ps1); log: data\tunnel.log"
 
@@ -136,5 +136,5 @@ Write-Host "Tunnel daemon started (deploy\start-tunnel.ps1); log: data\tunnel.lo
 # rollback - the old thrash only happened when bge-m3 first claimed GPU).
 # Detached by contract: never waited on, exit code never checked; a
 # warm-up failure must never break the boot chain.
-Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile","-ExecutionPolicy","Bypass","-File",(Join-Path $root "deploy\start-warmup.ps1")) -WorkingDirectory $root -WindowStyle Hidden
+Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile","-ExecutionPolicy","Bypass","-File","`"$(Join-Path $root "deploy\start-warmup.ps1")`"") -WorkingDirectory $root -WindowStyle Hidden
 Write-Host "Warm-up started detached (deploy\start-warmup.ps1: embedding CPU pin + LLM warmup); log: data\ollama-llm-warmup.out.log"

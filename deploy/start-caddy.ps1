@@ -15,7 +15,7 @@
 # Rollback: stop the process owning port 8088 (see deploy\caddy\README.md).
 param([int]$PublicPort = 8088)
 $ErrorActionPreference = "Continue"
-$root = "D:\workspace\AI-RAGFinance\finrag-saturn"
+$root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root "data\bin\caddy.exe"
 $config = Join-Path $PSScriptRoot "caddy\Caddyfile"
 $logDir = Join-Path $root "data"
@@ -50,7 +50,7 @@ $prevAppData = $env:AppData
 $env:AppData = $caddyData
 try {
     Start-Process -FilePath $bin `
-        -ArgumentList @("run", "--config", $config, "--adapter", "caddyfile") `
+        -ArgumentList @("run", "--config", "`"$config`"", "--adapter", "caddyfile") `
         -WorkingDirectory $root -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $logDir "caddy.out.log") `
         -RedirectStandardError (Join-Path $logDir "caddy.err.log")

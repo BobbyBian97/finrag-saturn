@@ -23,6 +23,7 @@ drawio 为图形主源（app.diagrams.net / 桌面版可直接编辑），PNG �
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -476,13 +477,20 @@ def render_drawio(prims: list[dict]) -> str:
 _DRAWIO_CANDIDATES = (
     r"C:\Program Files\draw.io\draw.io.exe",
     r"C:\Program Files (x86)\draw.io\draw.io.exe",
-    r"C:\Users\Bobby\AppData\Local\Programs\draw.io\draw.io.exe",
 )
 
 SCALE = 1.5
 
 
 def find_drawio_cli() -> str | None:
+    env = os.environ.get("DRAWIO_EXE")
+    if env and Path(env).is_file():
+        return env
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidate = Path(local) / "Programs" / "draw.io" / "draw.io.exe"
+        if candidate.is_file():
+            return str(candidate)
     for path in _DRAWIO_CANDIDATES:
         if Path(path).is_file():
             return path

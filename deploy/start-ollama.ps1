@@ -1,12 +1,32 @@
-# Ollama local LLM runner for FinRAG Saturn (models stay on D:).
+# Ollama local LLM runner for FinRAG Saturn.
 # Start detached:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-ollama.ps1
 # Logs: data\ollama.out.log, data\ollama.err.log
 $ErrorActionPreference = "Continue"
-$root = "D:\workspace\AI-RAGFinance\finrag-saturn"
-$ollama = "C:\Users\Bobby\AppData\Local\Programs\Ollama\ollama.exe"
+$root = Split-Path -Parent $PSScriptRoot
 $logDir = Join-Path $root "data"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+# Locate ollama.exe without assuming a machine-specific install path:
+# FINRAG_OLLAMA_EXE > PATH > per-user/per-machine default install dirs.
+$ollama = $env:FINRAG_OLLAMA_EXE
+if (-not $ollama) {
+    $cmd = Get-Command ollama.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $ollama = $cmd.Source }
+}
+if (-not $ollama) {
+    $candidates = @()
+    if ($env:LOCALAPPDATA) { $candidates += Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe" }
+    if ($env:ProgramFiles) { $candidates += Join-Path $env:ProgramFiles "Ollama\ollama.exe" }
+    if (${env:ProgramFiles(x86)}) { $candidates += Join-Path ${env:ProgramFiles(x86)} "Ollama\ollama.exe" }
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) { $ollama = $candidate; break }
+    }
+}
+if (-not $ollama -or -not (Test-Path $ollama)) {
+    Write-Host "ollama.exe not found; install Ollama or set FINRAG_OLLAMA_EXE"
+    exit 1
+}
 
 $listener = Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction SilentlyContinue
 if ($listener) {
@@ -14,7 +34,23 @@ if ($listener) {
     return
 }
 
-$env:OLLAMA_MODELS = "D:\ollama\models"
+# Model dir precedence: OLLAMA_MODELS env > repo .env > <repo>\data\ollama-models.
+# Keep weights off the system drive by default; existing deployments can pin a
+# shared location (e.g. OLLAMA_MODELS=D:/ollama/models) via env or repo .env.
+$modelsDir = $env:OLLAMA_MODELS
+if (-not $modelsDir) {
+    $envFile = Join-Path $root ".env"
+    if (Test-Path $envFile) {
+        $line = Select-String -Path $envFile -Pattern '^\s*OLLAMA_MODELS\s*=\s*(.+?)\s*$' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($line) {
+            $modelsDir = $line.Matches[0].Groups[1].Value.Trim().Trim('"').Trim("'")
+        }
+    }
+}
+if (-not $modelsDir) { $modelsDir = Join-Path $root "data\ollama-models" }
+New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
+$env:OLLAMA_MODELS = $modelsDir
 $env:OLLAMA_KEEP_ALIVE = "-1"
 # WP-2 b'' (2026-11-21, measured by A1): allow BOTH models resident.
 # The old T0-5 warning ("never set OLLAMA_MAX_LOADED_MODELS=2 on the 6GB

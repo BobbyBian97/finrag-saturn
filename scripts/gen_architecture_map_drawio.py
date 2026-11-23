@@ -12,7 +12,7 @@ drawio 为图形主源（app.diagrams.net 或桌面版可直接编辑），PNG �
     .venv/Scripts/python.exe scripts/gen_architecture_map_drawio.py
 输出：docs/架构图-企业级金融RAG.drawio
 导出 PNG（装了 drawio 桌面版时，逐页导出）：
-    "C:/Program Files/draw.io/draw.io.exe" -x -f png -s 1.5 \
+    drawio -x -f png -s 1.5 \
         -o "docs/架构图-企业级金融RAG-总体架构.png" "docs/架构图-企业级金融RAG.drawio"
 """
 from pathlib import Path

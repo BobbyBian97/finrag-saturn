@@ -10,13 +10,16 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\backup\restore-drill.ps1
 # Params:
-#   -Staging  staging dir (default D:\workspace\AI-RAGFinance\finrag-saturn\data\backups\t1\staging)
-#   -DataRoot repo data dir (default D:\workspace\AI-RAGFinance\finrag-saturn\data)
+#   -Staging  staging dir (default <repo>\data\backups\t1\staging)
+#   -DataRoot repo data dir (default <repo>\data)
 param(
-    [string]$Staging = "D:\workspace\AI-RAGFinance\finrag-saturn\data\backups\t1\staging",
-    [string]$DataRoot = "D:\workspace\AI-RAGFinance\finrag-saturn\data"
+    [string]$Staging = "",
+    [string]$DataRoot = ""
 )
 $ErrorActionPreference = "Stop"
+$root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+if (-not $DataRoot) { $DataRoot = Join-Path $root "data" }
+if (-not $Staging) { $Staging = Join-Path $DataRoot "backups\t1\staging" }
 
 $ageExe   = Join-Path $DataRoot "bin\age.exe"
 $keyFile  = Join-Path $DataRoot "t1\age\age.key"
@@ -49,7 +52,7 @@ if ($manifest) {
 }
 
 # ---- decrypt to the drill temp dir --------------------------------------
-New-Item -ItemType Directory -Force -Path $drillDir | Out-Null
+New-Item -ItemType Directory -Force -Path $drillDir, $reports | Out-Null
 $decDump = Join-Path $drillDir "pg-latest.dump"
 & $ageExe -d -i $keyFile -o $decDump $pgAge.FullName
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $decDump)) {
@@ -59,9 +62,17 @@ $decSha = (Get-FileHash -Path $decDump -Algorithm SHA256).Hash.ToLower()
 $decryptOk = ($manifestSha -and ($decSha -eq $manifestSha))
 
 # ---- run the PG drill inside WSL -----------------------------------------
-$wslDrillDir = "/mnt/d/" + ($drillDir -replace '\\', '/').Substring(3)
-$wslDump = "/mnt/d/" + ($decDump -replace '\\', '/').Substring(3)
-$wslHelper = "/mnt/d/" + ($helper -replace '\\', '/').Substring(3)
+# Windows path -> WSL /mnt/<drive>/... on any drive letter (not just D:).
+function ConvertTo-WslPath([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if ($full -match '^([A-Za-z]):[\\/](.*)$') {
+        return "/mnt/$($Matches[1].ToLower())/$($Matches[2] -replace '\\', '/')"
+    }
+    return ($full -replace '\\', '/')
+}
+$wslDrillDir = ConvertTo-WslPath $drillDir
+$wslDump = ConvertTo-WslPath $decDump
+$wslHelper = ConvertTo-WslPath $helper
 # Windows PowerShell 5.1 promotes native stderr to terminating errors when
 # $ErrorActionPreference is Stop; the helper intentionally prints psql
 # notices/errors, so relax it around this call only.

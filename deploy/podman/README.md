@@ -2,7 +2,7 @@
 
 WSL2 (Ubuntu-22.04) + rootful Podman 4.6.2 上以 Quadlet（systemd 单元）方式拉起的
 四个中间件容器。所有端口只绑 `127.0.0.1`，数据全部落在 WSL 命名卷（ext4.vhdx
-位于 D 盘，`D:\wsl\ubuntu22.04\ext4.vhdx`），不触碰 C 盘。
+位于数据盘，本机为 `D:\wsl\ubuntu22.04\ext4.vhdx`），不触碰系统盘。
 
 ## 服务矩阵
 
@@ -43,8 +43,8 @@ WSL2 (Ubuntu-22.04) + rootful Podman 4.6.2 上以 Quadlet（systemd 单元）方
 ## 安装（幂等，可重复执行）
 
 ```bash
-# 在 WSL 内以 root 执行：
-bash /mnt/d/workspace/AI-RAGFinance/.wt/integration/deploy/podman/install-quadlets.sh
+# 在仓库根目录、WSL 内以 root 执行：
+bash deploy/podman/install-quadlets.sh
 ```
 
 脚本步骤：读取/生成 `/root/finrag-secrets.env` → 留 repo 副本 → 缺失才创建 podman
@@ -114,8 +114,8 @@ MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 bash -lc '<命令>'   # 从 Windows �
   docker-entrypoint.sh 会原样 exec 它；
 - Quadlet `Mount=` 带**裸** `readonly`/`ro` 段会 panic（`index out of range`）→
   改用 `Volume=` 短语法 `:ro`；
-- postgres 数据目录**不要**用 `/mnt/d` bind mount（drvfs 权限会初始化失败），
-  命名卷即落 D 盘 vhdx；
+- postgres 数据目录**不要**用 `/mnt/<drive>` 这类 Windows 盘 bind mount
+  （drvfs 权限会初始化失败），命名卷即落数据盘 vhdx；
 - WSL 空闲约 60s 无客户端会自动关停发行版（对生产演示是风险，见下）。
 
 ## 实测证据（2026-11-18）
@@ -132,7 +132,7 @@ MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu-22.04 bash -lc '<命令>'   # 从 Windows �
   早前“需人工 podman start”的观察已推翻；
 - 内存（稳态 cgroup 口径）：valkey 2.8M + pg 4.5M + qdrant 54M + meili 6.3M
   ≈ **68MB**（目标 ≤1.0GB，maxkb/minio 不计）；
-- 落盘：镜像/卷均在 WSL ext4（`D:\wsl\ubuntu22.04\ext4.vhdx`，51GB），无 C 盘写入。
+- 落盘：镜像/卷均在 WSL ext4（本机 vhdx 位于数据盘，51GB），无系统盘写入。
 
 ## 运维注意
 

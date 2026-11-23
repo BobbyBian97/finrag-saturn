@@ -9,13 +9,16 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\backup\encrypt-backups.ps1
 # Params:
-#   -Staging  staging dir (default D:\workspace\AI-RAGFinance\finrag-saturn\data\backups\t1\staging)
-#   -DataRoot repo data dir (default D:\workspace\AI-RAGFinance\finrag-saturn\data)
+#   -Staging  staging dir (default <repo>\data\backups\t1\staging)
+#   -DataRoot repo data dir (default <repo>\data)
 param(
-    [string]$Staging = "D:\workspace\AI-RAGFinance\finrag-saturn\data\backups\t1\staging",
-    [string]$DataRoot = "D:\workspace\AI-RAGFinance\finrag-saturn\data"
+    [string]$Staging = "",
+    [string]$DataRoot = ""
 )
 $ErrorActionPreference = "Stop"
+$root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+if (-not $DataRoot) { $DataRoot = Join-Path $root "data" }
+if (-not $Staging) { $Staging = Join-Path $DataRoot "backups\t1\staging" }
 
 $ageExe   = Join-Path $DataRoot "bin\age.exe"
 $pubFile  = Join-Path $DataRoot "t1\age\age.pub"

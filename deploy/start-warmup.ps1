@@ -68,7 +68,7 @@
 param([int]$MinFreeMiB = 4096)
 
 $ErrorActionPreference = "Continue"
-$root = "D:\workspace\AI-RAGFinance\finrag-saturn"
+$root = Split-Path -Parent $PSScriptRoot
 $logDir = Join-Path $root "data"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $outLog = Join-Path $logDir "ollama-llm-warmup.out.log"

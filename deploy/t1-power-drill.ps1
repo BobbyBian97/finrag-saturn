@@ -18,10 +18,13 @@ $ErrorActionPreference = "Continue"
 $env:WSL_UTF8 = "1"
 $DISTRO = "Ubuntu-22.04"
 $TS = Get-Date -Format "yyyyMMdd-HHmmss"
-$report = "D:\workspace\AI-RAGFinance\finrag-saturn\data\t1\power-drill-$TS.md"
-$healthcheck = "D:\workspace\AI-RAGFinance\finrag-saturn\deploy\healthcheck.ps1"
+$root = Split-Path -Parent $PSScriptRoot
+$report = Join-Path $root "data\t1\power-drill-$TS.md"
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $report) | Out-Null
+$healthcheck = Join-Path $PSScriptRoot "healthcheck.ps1"
 if (-not (Test-Path $healthcheck)) {
-    $healthcheck = "D:\workspace\AI-RAGFinance\.wt\integration\deploy\healthcheck.ps1"
+    Write-Host "healthcheck.ps1 not found at $healthcheck"
+    exit 1
 }
 $core = @("finrag-pg", "finrag-qdrant", "finrag-meili", "finrag-valkey")
 

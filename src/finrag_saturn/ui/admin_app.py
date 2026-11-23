@@ -1536,7 +1536,7 @@ def _ingest_page(settings: Settings, user: str) -> None:
             server_path = st.text_input(
                 "或登记服务器本地路径（与 API 同机）",
                 key=f"fs-ingest-path-{nonce}",
-                placeholder="D:/data/reports/2025-annual.pdf",
+                placeholder="data/reports/2025-annual.pdf",
             )
             st.markdown(
                 '<p class="fs-form-hint">上传文件优先于服务器路径；'
