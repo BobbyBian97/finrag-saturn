@@ -81,6 +81,7 @@ class QdrantIndex:
         collection: str = "finrag_chunks",
         timeout: float = 10.0,
         admin_timeout: float = 60.0,
+        api_key: str = "",
     ) -> None:
         if not collection:
             raise ProviderError("Qdrant 集合名不得为空（FINRAG_QDRANT_COLLECTION）")
@@ -97,8 +98,12 @@ class QdrantIndex:
         # 集合生命周期 + payload 索引 + 不支持逐请求超时的 upsert/delete：
         # 用构造级超时兜底（须容忍演示环境 ~20s 级的创建/索引耗时）。
         admin = max(float(admin_timeout), float(timeout))
+        # 3b：Qdrant 开启鉴权后必须持 API Key（空 = 引擎未启用鉴权，兼容
+        # 旧部署）；错钥/缺钥由服务端 401 拒绝 → 下方探测 fail-closed。
         try:
-            self._client = QdrantClient(url=url, timeout=int(admin))
+            self._client = QdrantClient(
+                url=url, timeout=int(admin), api_key=api_key or None
+            )
         except Exception as exc:  # noqa: BLE001 - fail-closed：构造失败统一报错
             raise ProviderError(f"Qdrant 客户端初始化失败：{exc}") from exc
         try:

@@ -4,8 +4,11 @@
 - 管理端业务端点（文档、索引、审计、评测、用户管理）一律使用
   ``get_management_user``/``get_full_auth_context``，只接受有效完整会话的
   ``Authorization: Bearer``；可伪造的 ``X-FinRAG-User`` 在这些端点上不再被信任
-  （prod/dev 均如此）。
+  （prod/dev 均如此）。账号跨端隔离：管理端只认三员角色，问答端账号
+  （analyst/guest）持有效令牌也一律 403。
 - 问答端（QA/会话）由 ``get_current_user`` 按环境解析身份：
+  * 有 Bearer：必须是完整会话且角色属于问答端账号（analyst/guest）；三员令牌
+    即使有效也 403（管理端账号不能用在问答端）。
   * dev：保留现状——无 Bearer 时按 ``X-FinRAG-User`` 回退（缺省 anonymous），
     保证既有 e2e 与本地联调不回归；一旦携带 Authorization，则绝不回退。
   * prod（fail-closed）：
@@ -30,7 +33,11 @@ from fastapi import Depends, Header, HTTPException, Request
 from finrag_saturn.bootstrap import Container, build_container
 from finrag_saturn.config import Settings
 from finrag_saturn.core.exceptions import AuthenticationError, PermissionDeniedError
-from finrag_saturn.services.auth_service import SCOPE_FULL
+from finrag_saturn.services.auth_service import (
+    ADMIN_LOGIN_ROLES,
+    QA_LOGIN_ROLES,
+    SCOPE_FULL,
+)
 from finrag_saturn.types import AuthSession, User
 
 _container: Container | None = None
@@ -144,7 +151,13 @@ def get_full_auth_context(
 
 
 def get_management_user(context: AuthContext = Depends(get_full_auth_context)) -> User:
-    """管理端端点当前用户：仅接受 Bearer 完整会话，拒绝请求头伪造身份。"""
+    """管理端端点当前用户：仅接受 Bearer 完整会话，拒绝请求头伪造身份。
+
+    账号跨端隔离：仅三员（sysadmin/secadmin/auditor）可访问管理端业务端点；
+    问答端账号（analyst/guest）即使持有效完整令牌也 403。
+    """
+    if context.user.role not in ADMIN_LOGIN_ROLES:
+        raise HTTPException(status_code=403, detail="该账号角色不允许访问管理端")
     return context.user
 
 
@@ -195,6 +208,10 @@ async def get_current_user(
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         if session.scope != SCOPE_FULL:
             raise HTTPException(status_code=403, detail="当前会话仅允许修改密码")
+        if user.role not in QA_LOGIN_ROLES:
+            # 账号跨端隔离：三员令牌即使有效也不得用于问答端（反向见
+            # get_management_user）；dev 身份头回退不受影响（无令牌）。
+            raise HTTPException(status_code=403, detail="该账号角色不允许访问问答端")
         return user
 
     if container.settings.env == "prod":

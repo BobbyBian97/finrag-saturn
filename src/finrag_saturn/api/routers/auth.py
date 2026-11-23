@@ -80,6 +80,7 @@ def login(
             ip=security.ip,
             user_agent=security.user_agent,
             totp_code=payload.totp_code,
+            client=payload.client,
         )
     except TotpRequiredError:
         return JSONResponse(

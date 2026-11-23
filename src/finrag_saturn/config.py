@@ -245,6 +245,8 @@ class Settings:
     # 引擎不可达 fail-closed，绝不静默回退 local。
     index_backend: str = "local"
     qdrant_url: str = "http://127.0.0.1:6333"
+    # 3b Qdrant API Key（FINRAG_QDRANT_API_KEY；空 = 引擎未启用鉴权）。
+    qdrant_api_key: str = field(default="", repr=False)
     qdrant_collection: str = "finrag_chunks"
     # 检索/点级操作热路径超时（秒）。
     qdrant_timeout: float = 10.0

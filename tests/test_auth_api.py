@@ -201,6 +201,87 @@ def test_role_not_allowed_returns_403(api) -> None:
     assert any(event.detail.get("reason") == "role_not_allowed" for event in events)
 
 
+def test_qa_client_allows_analyst_and_guest_only_on_qa(api) -> None:
+    client, container = api
+    _seed_user(container, "analyst1", "analyst")
+    _seed_user(container, "visitor1", "guest")
+
+    for username in ("analyst1", "visitor1"):
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"username": username, "password": PASSWORD, "client": "qa"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["token"]
+
+    # 同一账号走管理端登录仍被角色策略拒绝（默认 client=admin）。
+    denied = _login(client, "analyst1")
+    assert denied.status_code == 403
+    assert denied.json()["message"] == "该账号角色不允许登录管理端"
+
+
+def test_qa_client_rejects_unknown_role(api) -> None:
+    client, container = api
+    _seed_user(container, "stranger1", "anonymous")
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"username": "stranger1", "password": PASSWORD, "client": "qa"},
+    )
+    assert response.status_code == 403
+    assert response.json()["message"] == "该账号角色不允许登录问答端"
+
+
+def test_management_roles_cannot_login_qa_end(api) -> None:
+    """三员账号走问答端登录一律 403（互斥的另一半，见 qa_client 测试）。"""
+    client, container = api
+    for username in ("admin", "sec1", "aud1"):
+        response = client.post(
+            "/api/v1/auth/login",
+            json={"username": username, "password": PASSWORD, "client": "qa"},
+        )
+        assert response.status_code == 403, response.text
+        assert response.json()["message"] == "该账号角色不允许登录问答端"
+    events = _events(container, AuditAction.LOGIN_FAILED)
+    denied = [e for e in events if e.detail.get("reason") == "role_not_allowed"]
+    assert denied and all(e.detail.get("client") == "qa" for e in denied)
+
+
+def test_tokens_are_bound_to_their_end(api) -> None:
+    """令牌跨端复用一律 403：角色隔离在 API 侧独立于登录入口生效。"""
+    client, container = api
+    _seed_user(container, "analyst1", "analyst")
+
+    analyst = client.post(
+        "/api/v1/auth/login",
+        json={"username": "analyst1", "password": PASSWORD, "client": "qa"},
+    )
+    assert analyst.status_code == 200, analyst.text
+    analyst_auth = _auth(analyst.json()["token"])
+    for path in ("/api/v1/documents", "/api/v1/index/stats"):
+        blocked = client.get(path, headers=analyst_auth)
+        assert blocked.status_code == 403, blocked.text
+        assert blocked.json()["detail"] == "该账号角色不允许访问管理端"
+
+    admin_auth = _auth(_token(client, "admin"))
+    ask = client.post(
+        "/api/v1/qa/ask", json={"question": "营业收入是多少？"}, headers=admin_auth
+    )
+    assert ask.status_code == 403
+    assert ask.json()["detail"] == "该账号角色不允许访问问答端"
+    session = client.post(
+        "/api/v1/qa/sessions", json={"title": "越端"}, headers=admin_auth
+    )
+    assert session.status_code == 403
+    assert session.json()["detail"] == "该账号角色不允许访问问答端"
+
+    # 每端自己的令牌在自己的端上照常可用。
+    assert client.get("/api/v1/documents", headers=admin_auth).status_code == 200
+    own_ask = client.post(
+        "/api/v1/qa/ask", json={"question": "营业收入是多少？"}, headers=analyst_auth
+    )
+    assert own_ask.status_code == 200, own_ask.text
+
+
 def test_password_change_scope_restriction_and_reenroll(api) -> None:
     client, container = api
     _seed_user(container, "first", "sysadmin", must_change=True)

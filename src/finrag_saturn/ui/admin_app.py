@@ -37,13 +37,19 @@ from finrag_saturn.ui.monitor_view import (
     trace_table_rows,
     waterfall_html,
 )
+from finrag_saturn.ui.session_vault import default_vault, ttl_seconds_from_settings
 
 _SUPPORTED = sorted(UPLOAD_FORMATS)
 _DATA_LEVELS = ("internal", "public", "sensitive")
 _MANAGED_ROLES = ("sysadmin", "secadmin", "auditor")
-# T0-4：管理 token 不再写入 JS 可读 Cookie，仅存 st.session_state；
+# T0-4：管理 token 不再写入 JS 可读 Cookie，仅存服务端内存；
 # 保留 Cookie 名仅用于清理历史遗留值（login/logout 时下发清除脚本）。
 _ADMIN_COOKIE = "finrag_admin_token"
+# 刷新保持登录：浏览器只存不透明 SID（会话 Cookie），token 留服务端句柄表。
+# 句柄表单例必须取自被导入的库模块：Streamlit 每轮 rerun 都会重执行本入口
+# 脚本，脚本内直接构造的 SessionVault 每轮都是空表（刷新必回登录页）。
+_ADMIN_SESSION_COOKIE = "fs_admin_sid"
+_SESSION_VAULT = default_vault()
 _ACTION_OPTIONS = [
     "",
     "QUERY",
@@ -145,8 +151,8 @@ def _init_state() -> None:
     st.session_state.setdefault("admin_rebuild_result", None)
     st.session_state.setdefault("admin_doc_status", None)
     st.session_state.setdefault("admin_audit_result", None)
-    # T0-4：不再从 JS 可读 Cookie 恢复管理 token（历史遗留 Cookie 由
-    # 登录/退出时的清除脚本移除）；浏览器刷新后须重新登录。
+    # T0-4：token 仍只留服务端；刷新恢复靠不透明 SID（admin_sid）而非 token。
+    # 历史遗留的 finrag_admin_token Cookie 由登录/退出脚本移除。
 
 
 def _queue_admin_cookie_clear() -> None:
@@ -154,10 +160,39 @@ def _queue_admin_cookie_clear() -> None:
     st.session_state["_admin_cookie_clear"] = True
 
 
+def _queue_sid_cookie_op(mode: str, sid: str = "") -> None:
+    """排队 SID Cookie 写/清脚本（回调里的 rerun 需下一轮才能下发）。"""
+    st.session_state["_admin_sid_cookie_op"] = (mode, sid)
+
+
 def _flush_admin_cookie_op() -> None:
-    """渲染 Cookie 清除脚本；脚本随本次页面下发后由浏览器执行。"""
+    """渲染 Cookie 维护脚本；脚本随本次页面下发后由浏览器执行。"""
     if st.session_state.pop("_admin_cookie_clear", None):
         browser_state.delete_cookie(_ADMIN_COOKIE)
+    op = st.session_state.pop("_admin_sid_cookie_op", None)
+    if isinstance(op, tuple) and len(op) == 2:
+        mode, sid = op
+        if mode == "set" and sid:
+            browser_state.set_cookie(_ADMIN_SESSION_COOKIE, str(sid))
+        elif mode == "delete":
+            browser_state.delete_cookie(_ADMIN_SESSION_COOKIE)
+
+
+def _persist_admin_session(settings: Settings, token: str) -> None:
+    """登录成功：服务端登记 token，浏览器只写 SID（会话 Cookie）。"""
+    sid = _SESSION_VAULT.issue(
+        token, ttl_seconds=ttl_seconds_from_settings(settings)
+    )
+    st.session_state.admin_sid = sid
+    _queue_sid_cookie_op("set", sid)
+
+
+def _drop_persisted_admin_session() -> None:
+    """退出/失效：吊销服务端句柄并排队清除浏览器 SID Cookie。"""
+    sid = str(st.session_state.pop("admin_sid", "") or "")
+    if sid:
+        _SESSION_VAULT.revoke(sid)
+    _queue_sid_cookie_op("delete")
 
 
 def _set_page(page: str) -> None:
@@ -266,6 +301,7 @@ def _api(
     )
     if status == 401:
         _queue_admin_cookie_clear()
+        _drop_persisted_admin_session()
         _clear_all_admin_state()
         _clear_health_cache()
         _set_gate_notice("会话已失效，请重新登录。")
@@ -355,6 +391,7 @@ def _handle_logout(settings: Settings) -> None:
     if token:
         api_request(settings, "POST", "/api/v1/auth/logout", token=token)
     _queue_admin_cookie_clear()
+    _drop_persisted_admin_session()
     _clear_all_admin_state()
     # 登录表单 widget 值（含口令输入框）一并清除，避免孤儿键驻留。
     _clear_login_widget_state()
@@ -368,7 +405,7 @@ def _handle_logout(settings: Settings) -> None:
     st.rerun()
 
 
-def _accept_login_payload(payload: dict[str, Any]) -> None:
+def _accept_login_payload(settings: Settings, payload: dict[str, Any]) -> None:
     """登录成功：写入会话并复位门禁表单（账号密码 / TOTP 两步共用）。"""
     identity = payload.get("user")
     st.session_state.admin_token = str(payload["token"])
@@ -378,12 +415,17 @@ def _accept_login_payload(payload: dict[str, Any]) -> None:
         payload.get("must_change_password")
         or (isinstance(identity, dict) and identity.get("must_change_password"))
     )
+    if st.session_state.admin_must_change:
+        # 改密态不落浏览器 SID（避免刷新跳过强制改密）。
+        _drop_persisted_admin_session()
+    else:
+        _persist_admin_session(settings, str(payload["token"]))
     st.session_state.pop("admin_gate_error", None)
     # TOTP 二次输入态只服务当轮登录，成功即清除。
     st.session_state.pop("admin_totp_pending", None)
     # 登录表单 widget 值（含口令输入框）不再需要：与暂存口令同窗口清除。
     _clear_login_widget_state()
-    # T0-4：token 只留 session_state；此处仅清除历史遗留 Cookie。
+    # T0-4：token 只留服务端；此处仅清除历史遗留 Cookie。
     _queue_admin_cookie_clear()
     st.session_state["_gate_form_nonce"] = (
         int(st.session_state.get("_gate_form_nonce") or 0) + 1
@@ -411,7 +453,7 @@ def _submit_login(settings: Settings) -> None:
         json={"username": name, "password": password},
     )
     if status == 200 and isinstance(payload, dict) and payload.get("token"):
-        _accept_login_payload(payload)
+        _accept_login_payload(settings, payload)
         return
     if (
         status == 401
@@ -463,7 +505,7 @@ def _submit_totp_login(settings: Settings) -> None:
         },
     )
     if status == 200 and isinstance(payload, dict) and payload.get("token"):
-        _accept_login_payload(payload)
+        _accept_login_payload(settings, payload)
         return
     if (
         status == 401
@@ -699,6 +741,7 @@ def _verify_identity(settings: Settings) -> bool:
     status, payload = api_request(settings, "GET", "/api/v1/auth/me", token=token)
     if status in (401, 403):
         _queue_admin_cookie_clear()
+        _drop_persisted_admin_session()
         _clear_all_admin_state()
         _clear_health_cache()
         _set_gate_notice("会话已失效，请重新登录。")
@@ -710,11 +753,44 @@ def _verify_identity(settings: Settings) -> bool:
     return True
 
 
-def _require_login(settings: Settings) -> bool:
-    """门禁：无 token 不发任何网络请求；强制改密优先于业务页面。"""
-    if not st.session_state.get("admin_token"):
-        _render_login_page(settings)
+def _restore_browser_session(settings: Settings) -> bool:
+    """刷新后按浏览器 SID 恢复登录态；token 只从服务端句柄表取。
+
+    未知/过期 SID 或角色不符（非三员）一律吊销并清 Cookie，回登录门。
+    恢复后仍走 ``_verify_identity`` 复核，避免句柄内 token 已被服务端撤销。
+    """
+    sid = browser_state.read_cookie(_ADMIN_SESSION_COOKIE)
+    if not sid:
         return False
+    token = _SESSION_VAULT.resolve(sid)
+    if token is None:
+        browser_state.delete_cookie(_ADMIN_SESSION_COOKIE)
+        return False
+    status, payload = api_request(settings, "GET", "/api/v1/auth/me", token=token)
+    if status in (401, 403):
+        _SESSION_VAULT.revoke(sid)
+        browser_state.delete_cookie(_ADMIN_SESSION_COOKIE)
+        return False
+    if status != 200 or not isinstance(payload, dict):
+        # API 暂不可达/异常响应：不吊销句柄，下次刷新仍可恢复。
+        return False
+    if str(payload.get("role") or "") not in _MANAGED_ROLES:
+        _SESSION_VAULT.revoke(sid)
+        browser_state.delete_cookie(_ADMIN_SESSION_COOKIE)
+        return False
+    st.session_state.admin_token = token
+    st.session_state.admin_identity = payload
+    st.session_state.admin_sid = sid
+    st.session_state.admin_must_change = bool(payload.get("must_change_password"))
+    return True
+
+
+def _require_login(settings: Settings) -> bool:
+    """门禁：无 token 先按 SID 恢复，再回登录页；强制改密优先于业务页面。"""
+    if not st.session_state.get("admin_token"):
+        if not _restore_browser_session(settings):
+            _render_login_page(settings)
+            return False
     if not st.session_state.get("admin_must_change"):
         _verify_identity(settings)
     if st.session_state.get("admin_must_change"):

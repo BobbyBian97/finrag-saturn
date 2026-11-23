@@ -2,7 +2,9 @@
 
 所有数据仍经 REST API 获取；本文件只负责呈现层。
 最外层门禁即系统账号登录：经 POST /api/v1/auth/login 校验用户名/密码，
-成功后即进入问答界面；登录 token 仅存 ``st.session_state``（绝不写 Cookie）。
+成功后即进入问答界面。登录 token 只驻留服务端（``st.session_state`` 与
+进程内 ``SessionVault``）；浏览器仅保存不透明 SID（会话 Cookie），刷新后
+凭 SID 恢复登录态并经 API 复核，绝不把 token 写进浏览器。
 未登录不进入问答界面；进入后侧栏只展示身份区与会话管理，不提供匿名通道。
 启动：
     python -m streamlit run src/finrag_saturn/ui/qa_app.py
@@ -14,20 +16,36 @@ import html
 import streamlit as st
 
 from finrag_saturn.config import Settings, load_app_settings
+from finrag_saturn.services.auth_service import QA_LOGIN_ROLES
 from finrag_saturn.types import Citation
 from finrag_saturn.ui import browser_state, theme
 from finrag_saturn.ui.api_client import api_error_message, api_request
 from finrag_saturn.ui.components import brand
 from finrag_saturn.ui.components.citations import render_citations
+from finrag_saturn.ui.session_vault import default_vault, ttl_seconds_from_settings
 from finrag_saturn.ui.stream_client import stream_ask
 
 _TEMP_SESSION_LABEL = "（临时对话 · 不保存）"
 _ASSISTANT_AVATAR = brand.app_icon_data_uri() or brand.mark_data_uri() or "🪐"
 
+# 刷新保持登录：浏览器只存不透明 SID（会话 Cookie），token 留服务端句柄表。
+# 句柄表单例必须取自被导入的库模块：Streamlit 每轮 rerun 都会重执行本入口
+# 脚本，脚本内直接构造的 SessionVault 每轮都是空表（刷新必回登录页）。
+_SESSION_COOKIE = "fs_qa_sid"
+_SESSION_VAULT = default_vault()
+
 _REASON_LABELS = {
     "no_evidence": "未检索到可用依据",
     "low_score": "检索相关度低于阈值",
     "generator_no_basis": "生成端未找到可引用依据",
+}
+
+_ROLE_LABELS = {
+    "sysadmin": "系统管理员",
+    "secadmin": "安全管理员",
+    "auditor": "安全审计员",
+    "analyst": "分析师",
+    "guest": "游客",
 }
 
 _SUGGESTIONS = (
@@ -166,6 +184,10 @@ def _inject_busy_css() -> None:
 # ---------------------------------------------------------------------------
 def _render_login_gate(settings: Settings) -> None:
     """品牌化系统账号登录门禁：登录成功即进入问答，未登录不展示问答界面。"""
+    pending = st.session_state.get("_qa_pending_change")
+    if isinstance(pending, dict) and pending.get("token"):
+        _render_change_password_gate(settings, pending)
+        return
     _left, center, _right = st.columns([1, 1.15, 1])
     with center:
         with st.container(key="fs-gate"):
@@ -217,9 +239,117 @@ def _render_login_gate(settings: Settings) -> None:
             )
 
 
+def _submit_change_password(
+    settings: Settings, old_password: str, new_password: str, confirm: str
+) -> None:
+    """首登改密回调：本地校验后调用 API；成功后清 pending 回登录表单。"""
+    pending = st.session_state.get("_qa_pending_change")
+    token = str(pending.get("token") or "") if isinstance(pending, dict) else ""
+    if not token:
+        st.session_state["_qa_login_notice"] = "会话已失效，请重新登录。"
+        st.rerun()
+        return
+    if not old_password or not new_password or not confirm:
+        st.session_state["_qa_change_error"] = "请完整填写当前密码与新密码。"
+        return
+    if new_password != confirm:
+        st.session_state["_qa_change_error"] = "两次输入的新密码不一致。"
+        return
+    status, payload = api_request(
+        settings,
+        "POST",
+        "/api/v1/auth/change-password",
+        token=token,
+        json={"old_password": old_password, "new_password": new_password},
+    )
+    if status in (200, 401):
+        st.session_state.pop("_qa_pending_change", None)
+        st.session_state.pop("_qa_change_error", None)
+        st.session_state["_qa_login_notice"] = (
+            "密码已更新，请使用新密码重新登录。"
+            if status == 200
+            else "会话已失效，请重新登录。"
+        )
+        st.rerun()
+        return
+    st.session_state["_qa_change_error"] = (
+        api_error_message(payload) or "修改密码失败，请稍后重试。"
+    )
+
+
+def _render_change_password_gate(settings: Settings, pending: dict) -> None:
+    """首登改密：与登录门同款品牌容器，改密成功后回登录表单。"""
+    username = str(pending.get("username") or "—")
+    _left, center, _right = st.columns([1, 1.15, 1])
+    with center:
+        with st.container(key="fs-gate"):
+            st.markdown(
+                '<div class="fs-gate">'
+                f'{brand.mark_img(css_class="fs-gate__mark", alt="FinRAG Saturn 品牌符号")}'
+                '<div class="fs-gate__eyebrow">SECURITY · PASSWORD ROTATION</div>'
+                '<h1 class="fs-gate__title">请设置<span class="fs-gate__accent">新密码</span></h1>'
+                f'<p class="fs-gate__text">账号 {html.escape(username)} 首次登录或口令已被重置，'
+                "请先设置新密码再进入问答。</p>"
+                "</div>",
+                unsafe_allow_html=True,
+                anchors=False,
+            )
+            with st.form("fs_qa_change_form", border=False):
+                old_password = st.text_input(
+                    "当前密码",
+                    type="password",
+                    placeholder="当前密码",
+                    label_visibility="collapsed",
+                    key="fs-qa-change-old",
+                )
+                new_password = st.text_input(
+                    "新密码",
+                    type="password",
+                    placeholder="新密码",
+                    label_visibility="collapsed",
+                    key="fs-qa-change-new",
+                )
+                confirm = st.text_input(
+                    "确认新密码",
+                    type="password",
+                    placeholder="再次输入新密码",
+                    label_visibility="collapsed",
+                    key="fs-qa-change-confirm",
+                )
+                submitted = st.form_submit_button(
+                    "修改密码并返回登录", type="primary", width="stretch"
+                )
+            if submitted:
+                _submit_change_password(settings, old_password, new_password, confirm)
+            error = st.session_state.pop("_qa_change_error", None)
+            if error:
+                st.markdown(
+                    f'<div class="fs-gate__error" role="alert">'
+                    f"{html.escape(str(error))}</div>",
+                    unsafe_allow_html=True,
+                )
+            if st.button(
+                "取消并退出",
+                type="tertiary",
+                width="stretch",
+                key="fs-qa-change-cancel",
+            ):
+                st.session_state.pop("_qa_pending_change", None)
+                st.session_state.pop("_qa_change_error", None)
+                st.session_state["_qa_login_notice"] = "已取消改密，请重新登录。"
+                st.rerun()
+            st.markdown(
+                '<div class="fs-gate__hint">新口令至少 12 位，包含大写、小写、数字、'
+                "特殊字符中的至少 3 类；修改后需使用新密码重新登录</div>",
+                unsafe_allow_html=True,
+            )
+
+
 def _require_login(settings: Settings) -> bool:
     """未登录时渲染登录门禁并阻断问答界面。"""
     if _auth_token():
+        return True
+    if _restore_browser_session(settings):
         return True
     _render_login_gate(settings)
     return False
@@ -258,7 +388,7 @@ def _init_state() -> None:
 
 
 def _auth_state() -> dict:
-    """当前登录态（仅存于 st.session_state，绝不写入 Cookie）。"""
+    """当前登录态：token 仅存服务端（st.session_state），浏览器只有 SID。"""
     auth = st.session_state.get("qa_auth")
     return auth if isinstance(auth, dict) else {}
 
@@ -268,11 +398,87 @@ def _auth_token() -> str | None:
     return str(token) if token else None
 
 
+def _queue_cookie_op(mode: str, sid: str = "") -> None:
+    """排队 Cookie 写/清脚本（回调里 rerun 会丢弃本轮元素，渲染需下一轮执行）。"""
+    st.session_state["_qa_cookie_op"] = (mode, sid)
+
+
+def _flush_cookie_op() -> None:
+    op = st.session_state.pop("_qa_cookie_op", None)
+    if not (isinstance(op, tuple) and len(op) == 2):
+        return
+    mode, sid = op
+    if mode == "set" and sid:
+        browser_state.set_cookie(_SESSION_COOKIE, str(sid))
+    elif mode == "delete":
+        browser_state.delete_cookie(_SESSION_COOKIE)
+
+
+def _persist_session(settings: Settings, token: str) -> None:
+    """登录成功：服务端登记 token，浏览器只写 SID（会话 Cookie）。"""
+    sid = _SESSION_VAULT.issue(
+        token, ttl_seconds=ttl_seconds_from_settings(settings)
+    )
+    st.session_state["qa_sid"] = sid
+    _queue_cookie_op("set", sid)
+
+
+def _drop_persisted_session() -> None:
+    """退出/失效：吊销服务端句柄并排队清除浏览器 SID Cookie。"""
+    sid = str(st.session_state.pop("qa_sid", "") or "")
+    if sid:
+        _SESSION_VAULT.revoke(sid)
+    _queue_cookie_op("delete")
+
+
+def _restore_browser_session(settings: Settings) -> bool:
+    """刷新后按浏览器 SID 恢复登录态；token 只从服务端句柄表取。
+
+    句柄未知/过期、API 复核失败或角色不属于问答端时，吊销并直接清除
+    Cookie（本函数运行在正常渲染轮次，可直接下发脚本）。
+    """
+    sid = browser_state.read_cookie(_SESSION_COOKIE)
+    if not sid:
+        return False
+    token = _SESSION_VAULT.resolve(sid)
+    if token is None:
+        browser_state.delete_cookie(_SESSION_COOKIE)
+        return False
+    status, payload = api_request(settings, "GET", "/api/v1/auth/me", token=token)
+    if status in (401, 403):
+        _SESSION_VAULT.revoke(sid)
+        browser_state.delete_cookie(_SESSION_COOKIE)
+        return False
+    if status != 200 or not isinstance(payload, dict):
+        # API 暂不可达/异常响应：不吊销句柄，下次刷新仍可恢复。
+        return False
+    if str(payload.get("role") or "") not in QA_LOGIN_ROLES:
+        _SESSION_VAULT.revoke(sid)
+        browser_state.delete_cookie(_SESSION_COOKIE)
+        return False
+    st.session_state["qa_auth"] = {
+        "token": token,
+        "username": str(payload.get("username") or ""),
+        "role": str(payload.get("role") or ""),
+    }
+    st.session_state["qa_sid"] = sid
+    st.session_state.sessions = []
+    st.session_state.session_id = None
+    st.session_state.messages = []
+    status_sessions, sessions = api_request(
+        settings, "GET", "/api/v1/qa/sessions", token=token
+    )
+    if status_sessions == 200 and isinstance(sessions, list):
+        st.session_state.sessions = sessions
+    return True
+
+
 def _handle_logout(settings: Settings) -> None:
     """退出登录：best-effort 吊销服务端会话并清空本地登录态与会话视图。"""
     token = _auth_token()
     if token:
         api_request(settings, "POST", "/api/v1/auth/logout", token=token)
+    _drop_persisted_session()
     st.session_state.pop("qa_auth", None)
     st.session_state.sessions = []
     st.session_state.session_id = None
@@ -292,14 +498,20 @@ def _submit_login(settings: Settings, username: str, password: str) -> None:
         settings,
         "POST",
         "/api/v1/auth/login",
-        json={"username": name, "password": password},
+        json={"username": name, "password": password, "client": "qa"},
     )
     if status == 200 and isinstance(payload, dict) and payload.get("token"):
         if payload.get("must_change_password"):
+            # 首登/重置后：改密 token 只存 session_state，门禁内直接完成改密；
+            # 改密态不落浏览器 SID（避免刷新跳过改密）。
+            _drop_persisted_session()
             st.session_state.pop("_qa_login_error", None)
-            st.session_state["_qa_login_notice"] = (
-                "该账号须先修改密码：请前往管理端完成改密后再登录问答端。"
-            )
+            st.session_state.pop("_qa_login_notice", None)
+            st.session_state["_qa_pending_change"] = {
+                "token": str(payload["token"]),
+                "username": name,
+            }
+            st.rerun()
             return
         user_info = payload.get("user") if isinstance(payload.get("user"), dict) else {}
         st.session_state["qa_auth"] = {
@@ -307,6 +519,7 @@ def _submit_login(settings: Settings, username: str, password: str) -> None:
             "username": str(user_info.get("username") or name),
             "role": str(user_info.get("role") or ""),
         }
+        _persist_session(settings, str(payload["token"]))
         st.session_state.pop("_qa_login_error", None)
         st.session_state.pop("_qa_login_notice", None)
         st.session_state.sessions = []
@@ -546,7 +759,8 @@ def _render_identity_zone(settings: Settings, auth: dict) -> None:
     st.markdown('<div class="fs-side-label">登录身份</div>', unsafe_allow_html=True)
     username = str(auth.get("username") or "")
     role = str(auth.get("role") or "")
-    st.caption(f"{username} · 角色 {role or '—'}")
+    role_text = _ROLE_LABELS.get(role, role or "—")
+    st.caption(f"{username} · 角色 {role_text}")
     if st.button(
         "退出登录",
         icon=":material/logout:",
@@ -875,6 +1089,7 @@ def main() -> None:
 
     settings = load_app_settings()
     _init_state()
+    _flush_cookie_op()
     if not _require_login(settings):
         return
     _restore_from_query(settings)
