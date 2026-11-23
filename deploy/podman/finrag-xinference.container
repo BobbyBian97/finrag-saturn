@@ -1,0 +1,106 @@
+# FinRAG-Saturn WP-1 - Xinference rerank inference (rootful Quadlet unit)
+# Installed to /etc/containers/systemd/ by deploy/podman/install-quadlets.sh
+#
+# Serves bge-reranker-v2-m3 rerank (CPU) for the QA pipeline's rerank stage:
+# the app calls POST {FINRAG_RERANK_BASE_URL}/rerank = /v1/rerank on this
+# port (Jina-compatible). CPU-only tag on purpose: the 6GB GPU is fully
+# reserved for the Ollama LLM + embedding stack (WP-2 warm-up contention).
+#
+# Exec: the xprobe image has NO default server command (Cmd=/bin/bash,
+# verified via podman inspect), so the unit starts xinference-local
+# explicitly, listening on all container interfaces; only 127.0.0.1:9997
+# is published to the host (loopback, LAN/public unreachable).
+#
+# WP-4 fix F1 (2026-11-21, drill record section 5.4-F1): Exec now runs the
+# staggered-entry wrapper deploy/podman/xinference-entry.sh (ro bind-mounted
+# from the repo below) instead of calling xinference-local directly. On a
+# fresh WSL VM boot (/proc/uptime < 900s) the wrapper sleeps 300s BEFORE
+# starting the server: the 2026-11-21 real-reboot drill showed Xinference's
+# torch + ~5GB model cold reads saturating the 5400rpm D: HDD for ~12 min,
+# starving the API/worker/Streamlit imports (PageIn stalls, A-clock 1153s
+# FAIL). Late restarts (uptime >= 900s, e.g. controlled service restarts)
+# start with no delay. The wrapper also best-effort wraps the server in
+# `ionice -c2 -n7` (best-effort idle) when the image ships ionice.
+# Invoked via /bin/sh because the drvfs bind mount carries no Unix exec
+# bit; HealthStartPeriod below is widened to cover the stagger window so
+# healthchecks do not misfire during the delay.
+#
+# Volume: model weights, xinference metadata (including the launched-model
+# registry used for auto-restore after restart) live in the named volume
+# finrag-xinference-data -> /data/xinference via XINFERENCE_HOME. The ext4
+# vhdx sits on D: - zero C: writes, same policy as the other finrag volumes.
+#
+# Model download source: HuggingFace is NOT reachable from this host, so
+# HF_ENDPOINT points downloads at hf-mirror.com (verified reachable from
+# WSL, 2026-11-21; bge-reranker-v2-m3 download succeeded on first launch).
+# Fallback if the mirror breaks: XINFERENCE_MODEL_SRC=modelscope (also
+# verified reachable) - swap the Environment line and restart.
+#
+# Auth: xinference v4 ships with mandatory first-run admin setup + Bearer
+# auth on every API route (verified: GET /v1/models returned 401 with
+# "Bearer scope=models:list"). The app's rerank wiring is designed for an
+# auth-free Jina-compatible endpoint (OpenAICompatRerankProvider reuses
+# FINRAG_API_KEY, no rerank-specific token), so auth is switched off via
+# XINFERENCE_AUTH_ADVANCED=false - the switch xinference's own test suite
+# uses (src conftest.py). Exposure stays loopback-only, same posture as
+# the rest of the finrag middleware stack.
+#
+# CPU threads: torch defaults to intra-op = nproc/2 = 6 on the 12-vCPU WSL
+# VM. Raising OMP_NUM_THREADS/MKL_NUM_THREADS to 12 was measured (2026-11-21)
+# and gave NO rerank speedup (30 real chunks ~575 chars: 187/129/111s at 12
+# threads vs 192/110s at 6) while saturating all vCPUs and starving the
+# co-located Qdrant/Meili containers - so the bump is deliberately NOT set.
+#
+# Health: curl is present in the image (verified via podman run), so the
+# probe is a plain curl GET like finrag-meili. Endpoint GET /v1/models
+# (verified live against the server; returns 200 with an empty list even
+# before any model is launched). "healthy" therefore means "server up",
+# NOT "model ready" - see the restore semantics below.
+#
+# Model auto-restore after restart: xinference v4 does NOT relaunch models
+# from the plain launch history (verified empirically 2026-11-21: after
+# `systemctl restart finrag-xinference` the model list stayed empty for
+# 10+ minutes). The supported mechanism is the autostart registry:
+# POST /v1/autostart/models
+#   {"model_name":"bge-reranker-v2-m3","model_uid":"bge-reranker-v2-m3",
+#    "model_type":"rerank","enabled":true,"priority":100,
+#    "max_retries":20,"retry_interval_seconds":30}
+# which persists in XINFERENCE_HOME (volume) and relaunches the model on
+# every supervisor start. Registered once on 2026-11-21; verified with TWO
+# restart cycles (model back in ~4.3 / ~4.7 min, rerank 200 after each).
+# No ExecStartPost fallback needed. Caveat: during the post-restart
+# restore window the container is already "healthy" but /v1/rerank 404s;
+# QA queries in that window fail at the rerank stage (documented residual
+# risk, see README WP-1 section).
+[Unit]
+Description=FinRAG-Saturn: Xinference rerank inference (finrag-xinference)
+
+[Container]
+Image=docker.io/xprobe/xinference:v4.2.0-cpu
+ContainerName=finrag-xinference
+PublishPort=127.0.0.1:9997:9997
+Volume=finrag-xinference-data:/data/xinference
+# WP-4 F1: ro bind mount of the staggered-entry wrapper from the repo
+# (WSL-side /mnt/d path; drvfs has no SELinux labeling, so no :Z; no exec
+# bit on drvfs, hence the /bin/sh invocation in Exec=). The repo path is
+# the single source of truth - no copy of the wrapper is installed.
+Volume=/mnt/d/workspace/AI-RAGFinance/finrag-saturn/deploy/podman/xinference-entry.sh:/usr/local/bin/finrag-xinference-entry.sh:ro
+Environment=XINFERENCE_HOME=/data/xinference
+Environment=HF_ENDPOINT=https://hf-mirror.com
+Environment=XINFERENCE_AUTH_ADVANCED=false
+Exec=/bin/sh /usr/local/bin/finrag-xinference-entry.sh
+HealthCmd=curl -sf http://localhost:9997/v1/models
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=5
+# First start (and restart-with-model-restore) can be slow on CPU; do not
+# mark unhealthy during the ramp-up window. WP-4 F1: 120s -> 450s to also
+# cover the wrapper's 300s boot-stagger sleep on fresh VM boots.
+HealthStartPeriod=450s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

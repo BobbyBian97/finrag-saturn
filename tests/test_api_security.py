@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import base64
+
 import pytest
 from fastapi.testclient import TestClient
 from starlette.types import ASGIApp
@@ -23,6 +25,8 @@ from finrag_saturn.core.security.passwords import hash_password
 from finrag_saturn.types import User
 
 PASSWORD = "Str0ng-Passw0rd!"
+# 3a：测试用 TOTP 加密主密钥（prod 档配置校验必填；仅测试值）。
+_TEST_TOTP_ENC_KEY = base64.b64encode(b"A" * 32).decode()
 
 
 class FakeChat:
@@ -31,6 +35,9 @@ class FakeChat:
 
 
 def _settings(tmp_path, *, env: str = "test", **overrides) -> Settings:
+    # 3a：prod 档必须持 TOTP 加密主密钥（Settings 校验 fail-closed）。
+    if env == "prod":
+        overrides.setdefault("totp_enc_key", _TEST_TOTP_ENC_KEY)
     return Settings(
         db_path=str(tmp_path / f"finrag-{env}-sec.db"),
         data_dir=str(tmp_path / "data"),

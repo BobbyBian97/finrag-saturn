@@ -2,19 +2,22 @@
 # FinRAG-Saturn T1 - idempotent installer for the Quadlet middleware stack.
 #
 # Run INSIDE the WSL2 Ubuntu-22.04 distro as root:
-#   bash /mnt/d/workspace/AI-RAGFinance/.wt/integration/deploy/podman/install-quadlets.sh
+#   bash /mnt/d/workspace/AI-RAGFinance/finrag-saturn/deploy/podman/install-quadlets.sh
 #
 # What it does (all steps safe to re-run):
 #   1. Creates /root/finrag-secrets.env (mode 600) if missing, with freshly
 #      generated random values (openssl rand). An existing file is REUSED
-#      as-is, so re-runs never rotate secrets behind your back.
+#      as-is, so re-runs never rotate secrets behind your back. Since 3b the
+#      file also carries QDRANT_API_KEY (Qdrant bearer auth; pre-3b files
+#      get the missing line appended idempotently, never rotating others).
 #   2. Copies a host-side backup of the secrets env into the repo at
 #      data/t1/finrag-secrets.env (repo .gitignore ignores the whole data/ dir).
-#   3. Creates podman secrets pg_password / meili_master_key / valkey_password
-#      if (and only if) they do not already exist.
-#   4. Installs the 4 Quadlet units into /etc/containers/systemd/ and the
+#   3. Creates podman secrets pg_password / meili_master_key /
+#      valkey_password / qdrant_api_key if (and only if) they do not
+#      already exist.
+#   4. Installs the Quadlet units into /etc/containers/systemd/ and the
 #      valkey wrapper into /etc/finrag/.
-#   5. daemon-reload + start the four services.
+#   5. daemon-reload + start the services.
 #
 # Rotating a secret: `podman secret rm <name>`, delete its line from
 # /root/finrag-secrets.env (a fresh one will be generated), re-run this
@@ -39,16 +42,24 @@ if [ ! -f "$SECRETS_ENV" ]; then
         echo "PG_PASSWORD=$(openssl rand -hex 24)"
         echo "MEILI_MASTER_KEY=$(openssl rand -hex 32)"
         echo "VALKEY_PASSWORD=$(openssl rand -hex 24)"
+        echo "QDRANT_API_KEY=$(openssl rand -hex 32)"
     } > "$SECRETS_ENV"
     echo "[secrets] generated new $SECRETS_ENV"
 else
     echo "[secrets] reusing existing $SECRETS_ENV"
 fi
+# 3b 幂等补齐：3b 之前的旧文件缺 QDRANT_API_KEY 行——仅追加缺失行，
+# 绝不触碰已有行（与「缺省才生成」语义一致，不轮换既有密钥）。
+if ! grep -q '^QDRANT_API_KEY=' "$SECRETS_ENV"; then
+    umask 077
+    printf 'QDRANT_API_KEY=%s\n' "$(openssl rand -hex 32)" >> "$SECRETS_ENV"
+    echo "[secrets] appended missing QDRANT_API_KEY (pre-3b file)"
+fi
 chmod 600 "$SECRETS_ENV"
 
 # shellcheck disable=SC1090
 . "$SECRETS_ENV"
-for var in PG_PASSWORD MEILI_MASTER_KEY VALKEY_PASSWORD; do
+for var in PG_PASSWORD MEILI_MASTER_KEY VALKEY_PASSWORD QDRANT_API_KEY; do
     [ -n "${!var:-}" ] || { echo "[secrets] $var missing in $SECRETS_ENV" >&2; exit 1; }
 done
 
@@ -76,11 +87,14 @@ ensure_secret() {
 ensure_secret pg_password "$PG_PASSWORD"
 ensure_secret meili_master_key "$MEILI_MASTER_KEY"
 ensure_secret valkey_password "$VALKEY_PASSWORD"
-unset PG_PASSWORD MEILI_MASTER_KEY VALKEY_PASSWORD
+ensure_secret qdrant_api_key "$QDRANT_API_KEY"
+unset PG_PASSWORD MEILI_MASTER_KEY VALKEY_PASSWORD QDRANT_API_KEY
 
 # --- 4. install units + entrypoint wrapper -----------------------------------
 install -d "$UNIT_DIR" "$FINRAG_DIR"
-for f in finrag-pg.container finrag-qdrant.container finrag-meili.container finrag-valkey.container; do
+# WP-1 (2026-11-21): finrag-xinference carries no secret (loopback-only
+# rerank inference); it joins the same idempotent install/start flow.
+for f in finrag-pg.container finrag-qdrant.container finrag-meili.container finrag-valkey.container finrag-xinference.container; do
     install -m 644 "$SCRIPT_DIR/$f" "$UNIT_DIR/$f"
     echo "[units] installed $UNIT_DIR/$f"
 done
@@ -89,7 +103,7 @@ echo "[units] installed $FINRAG_DIR/valkey-entrypoint.sh"
 
 # --- 5. activate -------------------------------------------------------------
 systemctl daemon-reload
-for svc in finrag-pg finrag-qdrant finrag-meili finrag-valkey; do
+for svc in finrag-pg finrag-qdrant finrag-meili finrag-valkey finrag-xinference; do
     # Quadlet's generator applies the [Install] section automatically, so the
     # services are already enabled for boot; "start" is a no-op if running.
     systemctl start "$svc.service"
@@ -99,4 +113,4 @@ done
 echo
 echo "OK. Verify with:"
 echo "  podman ps --filter name=finrag-"
-echo "  systemctl status finrag-pg finrag-qdrant finrag-meili finrag-valkey --no-pager"
+echo "  systemctl status finrag-pg finrag-qdrant finrag-meili finrag-valkey finrag-xinference --no-pager"

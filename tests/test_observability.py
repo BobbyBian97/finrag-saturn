@@ -5,6 +5,7 @@ T2 之后口径：管理端 Bearer 会话（storage_backend=local、临时 SQLit
 """
 from __future__ import annotations
 
+import base64
 import re
 
 import pytest
@@ -23,6 +24,8 @@ _TEXT = (
     "归属于上市公司股东的净利润为3.2亿元，同比增长15%。"
 )
 PASSWORD = "Str0ng-Passw0rd!"
+# 3a：测试用 TOTP 加密主密钥（prod 档配置校验必填；仅测试值）。
+_TEST_TOTP_ENC_KEY = base64.b64encode(b"A" * 32).decode()
 
 # Prometheus 文本格式样本行：<metric>([{label="v",...}]) <number>
 _SAMPLE_LINE = re.compile(
@@ -46,6 +49,9 @@ def _settings(tmp_path, **overrides) -> Settings:
         "storage_backend": "local",
     }
     values.update(overrides)
+    # 3a：prod 档必须持 TOTP 加密主密钥（Settings 校验 fail-closed）。
+    if values.get("env") == "prod":
+        values.setdefault("totp_enc_key", _TEST_TOTP_ENC_KEY)
     return Settings(**values)  # type: ignore[arg-type]
 
 

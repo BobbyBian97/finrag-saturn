@@ -38,6 +38,9 @@ class AuditAction:
     TOTP_ENROLL = "TOTP_ENROLL"
     TOTP_ENABLE = "TOTP_ENABLE"
     TOTP_DISABLE = "TOTP_DISABLE"
+    # 3a：密文解密失败（主密钥不匹配/密文损坏，fail-closed）；detail 仅
+    # username/reason，绝不含密文/密钥原文。
+    TOTP_SECRET_ERROR = "TOTP_SECRET_ERROR"
 
 
 class AuditService:

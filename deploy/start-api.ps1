@@ -51,11 +51,18 @@ if ($listener) {
 }
 
 # Explicit env selection. dev keeps the legacy e2e channel (X-FinRAG-User fallback,
-# embedding off); prod is fail-closed (Bearer/Cookie only, /docs off, anonymous
-# public-level single-turn QA) and carries the T0-1 production vector channel:
-# Ollama bge-m3, all corpora at 1024 dims. Rerank stays off (F-05 phase 1);
-# T0-2 thresholds live in .env, except the rerank-off cosine fallback below,
-# which must move together with FINRAG_RERANK_ENABLE.
+# embedding off, rerank off); prod is fail-closed (Bearer/Cookie only, /docs off,
+# anonymous public-level single-turn QA) and carries the T0-1 production vector
+# channel: Ollama bge-m3, all corpora at 1024 dims.
+# Prod rerank is GOVERNED BY .env (WP-1 final ruling 2026-11-21: enabled via
+# FINRAG_RERANK_ENABLE=true; refusal threshold 0.80 is calibrated on RERANK
+# scores, not cosine). One-key rollback = edit .env; this script no longer
+# hard-codes the switch. Hard dependency: Xinference 127.0.0.1:9997
+# (bge-reranker-v2-m3) must be up - during its recovery window prod QA fails
+# LOUD at the rerank stage (ProviderError, no silent degradation; measured
+# WSL cold-boot autostart ~16.5 min). Supersedes F-05 phase 1 "rerank off".
+# T0-2 thresholds live in .env, never here. Rerank-off rollback must also
+# switch FINRAG_REFUSAL_MIN_SCORE to the cosine scale (0.595) - see .env.
 $env:FINRAG_ENV = $Env
 if ($Env -eq "prod") {
     $env:FINRAG_EMBEDDING_ENABLE = "true"
@@ -63,13 +70,10 @@ if ($Env -eq "prod") {
     $env:FINRAG_EMBEDDING_DIM = "1024"
     $env:FINRAG_EMBEDDING_BATCH_SIZE = "32"
 } else {
+    # dev: legacy e2e channel - deterministic without vector/rerank deps.
     $env:FINRAG_EMBEDDING_ENABLE = "false"
+    $env:FINRAG_RERANK_ENABLE = "false"
 }
-$env:FINRAG_RERANK_ENABLE = "false"
-# Rerank off => threshold applies to cosine raw scores (typically 0.55-0.78);
-# the .env value 0.80 is calibrated for rerank raw scores and would refuse
-# every query as low_score. 0.595 is the documented cosine-scale fallback.
-$env:FINRAG_REFUSAL_MIN_SCORE = "0.595"
 $env:FINRAG_BASE_URL = "http://127.0.0.1:11434/v1"
 $env:FINRAG_API_KEY = "ollama"
 $env:FINRAG_CHAT_MODEL = "qwen2.5-8k"
