@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞 / Security vulnerability
+    url: https://github.com/BobbyBian97/finrag-saturn/security/policy
+    about: 请勿通过公开 issue 报告安全问题；先阅读 SECURITY.md
+  - name: 文档 / Documentation
+    url: https://github.com/BobbyBian97/finrag-saturn#readme
+    about: 安装、配置与使用说明

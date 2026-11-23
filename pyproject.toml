@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "FinRAG-Saturn 金融检索增强生成系统"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Proprietary" }
+license = { text = "Apache-2.0" }
 authors = [{ name = "FinRAG-Saturn 团队" }]
 dependencies = [
     "httpx>=0.27",

@@ -1,0 +1,7 @@
+# Default owner for all files.
+* @BobbyBian97
+
+# Security-sensitive areas.
+/.github/ @BobbyBian97
+/deploy/ @BobbyBian97
+/src/finrag_saturn/core/security/ @BobbyBian97
