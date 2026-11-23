@@ -12,11 +12,236 @@ from typing import Any
 import streamlit as st
 
 ADMIN_CSS = """
+/* ---------- 管理端：冰蓝控制台身份 ---------- */
+/* 别名在 App 根节点重新声明，light-dark(亮, 暗) 随 Streamlit 主题解析；
+   金色仍留给警告/慢语义，危险保留红色。 */
+:root, [data-testid="stApp"] {
+  --fs-admin-accent: var(--fs-ice);
+  --fs-admin-accent-soft: light-dark(rgba(47, 96, 143, 0.10), rgba(143, 183, 217, 0.08));
+  --fs-admin-accent-line: light-dark(rgba(47, 96, 143, 0.30), rgba(143, 183, 217, 0.28));
+  --fs-admin-accent-strong: light-dark(rgba(47, 96, 143, 0.55), rgba(143, 183, 217, 0.55));
+  --fs-admin-ink: #0B1220;
+  --fs-admin-grid: light-dark(rgba(47, 96, 143, 0.055), rgba(143, 183, 217, 0.035));
+  --fs-admin-card-line: light-dark(rgba(47, 96, 143, 0.18), rgba(143, 183, 217, 0.15));
+  --fs-admin-hover: light-dark(rgba(47, 96, 143, 0.08), rgba(143, 183, 217, 0.10));
+}
+
+/* 冷色网格画布：亮色晨光冰蓝，暗色保留 night→void 深空底 */
+.stApp {
+  background:
+    radial-gradient(
+      1040px 600px at 88% -12%,
+      light-dark(rgba(47, 96, 143, 0.10), rgba(143, 183, 217, 0.10)),
+      transparent 62%
+    ),
+    repeating-linear-gradient(
+      0deg,
+      var(--fs-admin-grid) 0,
+      var(--fs-admin-grid) 1px,
+      transparent 1px,
+      transparent 48px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      var(--fs-admin-grid) 0,
+      var(--fs-admin-grid) 1px,
+      transparent 1px,
+      transparent 48px
+    ),
+    linear-gradient(
+      180deg,
+      light-dark(#F4F7FA, var(--fs-night)) 0%,
+      light-dark(#E7EDF4, var(--fs-void)) 100%
+    );
+  background-attachment: fixed;
+}
+[data-testid="stSidebar"] {
+  border-right: 1px solid light-dark(rgba(47, 96, 143, 0.18), rgba(143, 183, 217, 0.16));
+  background: linear-gradient(
+    180deg,
+    light-dark(rgba(47, 96, 143, 0.07), rgba(143, 183, 217, 0.055)) 0%,
+    var(--fs-night) 34%,
+    var(--fs-void) 100%
+  );
+}
+
+/* 控制台式页头：冰蓝竖轨、冷色渐变、等宽眉题与方角 chips */
+.fs-hero--console {
+  gap: 20px;
+  padding: 20px 24px;
+  border: 1px solid var(--fs-admin-accent-line);
+  border-radius: 14px;
+  background: linear-gradient(
+    135deg,
+    light-dark(rgba(47, 96, 143, 0.08), rgba(143, 183, 217, 0.10)) 0%,
+    light-dark(rgba(255, 255, 255, 0.94), rgba(22, 33, 53, 0.88)) 46%,
+    light-dark(rgba(244, 248, 252, 0.88), rgba(11, 18, 32, 0.78)) 100%
+  );
+  box-shadow: 0 24px 58px -38px light-dark(rgba(47, 72, 100, 0.16), rgba(0, 0, 0, 0.95)),
+    inset 2px 0 0 var(--fs-ice),
+    inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0.05));
+}
+.fs-hero--console::before,
+.fs-hero--console::after {
+  border-color: light-dark(rgba(47, 96, 143, 0.14), rgba(143, 183, 217, 0.13));
+}
+.fs-hero--console .fs-hero__mark {
+  width: 76px;
+  height: 76px;
+  filter: drop-shadow(
+    0 12px 22px light-dark(rgba(47, 96, 143, 0.17), rgba(143, 183, 217, 0.17))
+  );
+}
+.fs-hero--console .fs-hero__eyebrow {
+  margin-bottom: 0.3rem;
+  color: var(--fs-ice);
+  font-family: var(--fs-font-mono);
+  font-size: 0.64rem;
+  letter-spacing: 0.2em;
+}
+[data-testid="stMarkdownContainer"] .fs-hero--console .fs-hero__title {
+  font-size: clamp(1.75rem, 2.9vw, 2.4rem);
+}
+.fs-hero--console .fs-hero__title .fs-hero__accent { color: var(--fs-ice); }
+.fs-hero--console .fs-chip,
+.fs-chip--console {
+  padding: 5px 10px;
+  border: 1px solid var(--fs-admin-accent-line);
+  border-radius: 6px;
+  background: var(--fs-admin-accent-soft);
+  color: var(--fs-ice);
+  font-family: var(--fs-font-mono);
+  font-size: 0.66rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+}
+.fs-side-brand--console {
+  border-bottom-color: light-dark(rgba(47, 96, 143, 0.18), rgba(143, 183, 217, 0.18));
+}
+.fs-side-brand--console .fs-side-brand__name b { color: var(--fs-ice); }
+.fs-side-brand--console .fs-side-brand__sub {
+  color: light-dark(rgba(47, 96, 143, 0.95), rgba(143, 183, 217, 0.78));
+}
+
+/* 门禁卡片：管理端控制台变体；亮色白底冰蓝描边，暗色维持控制台深底 */
+.st-key-fs-gate {
+  border-color: light-dark(rgba(47, 96, 143, 0.25), rgba(143, 183, 217, 0.28));
+  background: linear-gradient(
+    160deg,
+    light-dark(rgba(255, 255, 255, 0.97), rgba(22, 33, 53, 0.94)) 0%,
+    light-dark(rgba(238, 244, 250, 0.94), rgba(9, 15, 27, 0.86)) 100%
+  );
+}
+.st-key-fs-gate .fs-gate__mark {
+  filter: drop-shadow(
+    0 12px 24px light-dark(rgba(47, 96, 143, 0.18), rgba(143, 183, 217, 0.18))
+  );
+}
+.fs-gate--console .fs-gate__eyebrow { color: var(--fs-ice); }
+.fs-gate--console .fs-gate__accent { color: var(--fs-ice); }
+
+/* ---------- 管理端：控件层冰蓝覆写 ---------- */
+/* theme 先注入、此处后注入，同特异性后者胜出；
+   theme 的输入框规则带 !important，这里也必须带。 */
+[data-testid="stBaseButton-primary"],
+[data-testid="stBaseButton-primaryFormSubmit"] {
+  background: linear-gradient(
+    135deg,
+    light-dark(#C4DAEC, #A9CBE8),
+    light-dark(#9DBFDB, var(--fs-ice))
+  );
+  color: var(--fs-admin-ink);
+  box-shadow: 0 12px 28px -16px light-dark(rgba(47, 96, 143, 0.5), rgba(143, 183, 217, 0.8));
+}
+[data-testid="stBaseButton-primary"] p,
+[data-testid="stBaseButton-primaryFormSubmit"] p {
+  color: var(--fs-admin-ink);
+}
+[data-testid="stBaseButton-primary"]:hover,
+[data-testid="stBaseButton-primaryFormSubmit"]:hover {
+  color: var(--fs-admin-ink);
+  filter: brightness(1.07);
+  box-shadow: 0 16px 30px -14px light-dark(rgba(47, 96, 143, 0.55), rgba(143, 183, 217, 0.9));
+}
+[data-testid="stBaseButton-secondary"]:hover,
+[data-testid="stBaseButton-secondaryFormSubmit"]:hover {
+  border-color: var(--fs-admin-accent-strong);
+  color: var(--fs-ice);
+  background: var(--fs-admin-accent-soft);
+}
+[data-testid="stBaseButton-tertiary"]:hover {
+  color: var(--fs-ice);
+  background: var(--fs-admin-accent-soft);
+}
+[data-baseweb="input"]:focus-within,
+[data-baseweb="textarea"]:focus-within,
+[data-baseweb="select"] > div:focus-within {
+  border-color: var(--fs-admin-accent-strong) !important;
+  box-shadow: 0 0 0 1px var(--fs-admin-accent-line) !important;
+}
+[data-baseweb="popover"] [role="option"]:hover {
+  background: var(--fs-admin-accent-soft);
+  color: var(--fs-ice);
+}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"],
+[data-testid="stTabs"] button[aria-selected="true"] {
+  color: var(--fs-ice);
+  background: var(--fs-admin-accent-soft);
+}
+[data-testid="stTabs"] .react-aria-SelectionIndicator,
+[data-testid="stTabs"] [data-baseweb="tab-highlight"] {
+  background: linear-gradient(90deg, var(--fs-ice), var(--fs-admin-accent-strong));
+}
+[data-testid="stMarkdownContainer"] a { color: var(--fs-ice); }
+[data-testid="stMarkdownContainer"] a:hover { color: light-dark(#244C73, #A9CBE8); }
+[data-testid="stMarkdownContainer"] code {
+  color: var(--fs-ice);
+  background: var(--fs-admin-accent-soft);
+}
+[data-testid="stMarkdownContainer"] blockquote {
+  border-left-color: var(--fs-admin-accent-strong);
+}
+[data-testid="stFileUploaderDropzone"] {
+  border-color: var(--fs-admin-accent-line);
+  background: light-dark(rgba(47, 96, 143, 0.045), rgba(143, 183, 217, 0.045));
+}
+::selection {
+  background: light-dark(rgba(47, 96, 143, 0.30), rgba(143, 183, 217, 0.30));
+  color: var(--fs-text);
+}
+[data-testid="stAppScrollToBottomContainer"] {
+  scrollbar-color: light-dark(rgba(47, 96, 143, 0.55), rgba(143, 183, 217, 0.62))
+    light-dark(rgba(47, 96, 143, 0.08), rgba(232, 237, 247, 0.07));
+}
+[data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar-thumb {
+  background: light-dark(rgba(47, 96, 143, 0.55), rgba(143, 183, 217, 0.62));
+  background-clip: padding-box;
+}
+[data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar-thumb:hover {
+  background: light-dark(rgba(47, 96, 143, 0.75), rgba(169, 203, 232, 0.9));
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: light-dark(rgba(47, 96, 143, 0.6), rgba(143, 183, 217, 0.6));
+  background-clip: padding-box;
+}
+:where(button, [role="button"], a, input, textarea, [role="tab"], summary):focus-visible {
+  outline: 2px solid light-dark(rgba(47, 96, 143, 0.7), rgba(143, 183, 217, 0.7));
+  outline-offset: 2px;
+}
+[data-testid="stMetricValue"] { color: var(--fs-ice); }
+/* 共享主题里残留的金色悬停/成功语义在管理端收敛为冰蓝；警告仍保留金色 */
+[data-testid="stExpander"] summary:hover { color: var(--fs-ice); }
+[data-testid="stCode"] button:hover { color: var(--fs-ice); }
+[data-testid="stAlert"]:has([data-testid="stAlertContentSuccess"]) {
+  border-left-color: var(--fs-ice);
+}
+
 /* ---------- 管理端：页面标题 ---------- */
 .fs-page-head { margin: 0.1rem 0 1rem; }
 .fs-page-head__eyebrow {
-  color: var(--fs-gold);
-  font-family: var(--fs-font-sans);
+  color: var(--fs-ice);
+  font-family: var(--fs-font-mono);
   font-size: 0.66rem;
   font-weight: 600;
   letter-spacing: 0.22em;
@@ -55,14 +280,14 @@ ADMIN_CSS = """
   border-radius: var(--fs-radius-card);
   background: linear-gradient(
     135deg,
-    rgba(143, 183, 217, 0.075) 0%,
-    rgba(11, 18, 32, 0.55) 100%
+    light-dark(rgba(47, 96, 143, 0.06), rgba(143, 183, 217, 0.075)) 0%,
+    light-dark(rgba(255, 255, 255, 0.9), rgba(11, 18, 32, 0.55)) 100%
   );
 }
 .fs-impact__label {
   flex: 0 0 auto;
   padding: 2px 9px;
-  border: 1px solid rgba(143, 183, 217, 0.3);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.32), rgba(143, 183, 217, 0.3));
   border-radius: var(--fs-radius-pill);
   color: var(--fs-ice);
   font-size: 0.64rem;
@@ -83,7 +308,7 @@ ADMIN_CSS = """
   padding: 1rem 1.1rem;
   border: 1px solid var(--fs-line);
   border-radius: var(--fs-radius-card);
-  background: rgba(17, 26, 43, 0.45);
+  background: light-dark(rgba(255, 255, 255, 0.82), rgba(17, 26, 43, 0.45));
 }
 [class*="st-key-fs-panel-"] [data-testid="stForm"] {
   padding: 0;
@@ -100,7 +325,7 @@ ADMIN_CSS = """
 }
 .fs-form-section b {
   margin-right: 0.45rem;
-  color: var(--fs-gold);
+  color: var(--fs-ice);
   font-weight: 600;
 }
 .fs-form-hint {
@@ -113,7 +338,7 @@ ADMIN_CSS = """
   display: flex;
   align-items: center;
   gap: 8px;
-  color: var(--fs-gold-bright);
+  color: var(--fs-ice);
 }
 .fs-form-hint--busy::before {
   content: "";
@@ -121,13 +346,13 @@ ADMIN_CSS = """
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--fs-gold);
+  background: var(--fs-ice);
   animation: fs-ingest-pulse 1.6s ease-out infinite;
 }
 @keyframes fs-ingest-pulse {
-  0% { box-shadow: 0 0 0 0 rgba(227, 179, 83, 0.45); }
-  70% { box-shadow: 0 0 0 7px rgba(227, 179, 83, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(227, 179, 83, 0); }
+  0% { box-shadow: 0 0 0 0 light-dark(rgba(47, 96, 143, 0.45), rgba(143, 183, 217, 0.45)); }
+  70% { box-shadow: 0 0 0 7px light-dark(rgba(47, 96, 143, 0), rgba(143, 183, 217, 0)); }
+  100% { box-shadow: 0 0 0 0 light-dark(rgba(47, 96, 143, 0), rgba(143, 183, 217, 0)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .fs-form-hint--busy::before { animation: none; }
@@ -136,13 +361,13 @@ ADMIN_CSS = """
 .st-key-fs-panel-ingest [data-testid="stBaseButton-primaryFormSubmit"]:disabled {
   opacity: 1;
   cursor: progress;
-  color: var(--fs-gold-bright);
-  background: rgba(227, 179, 83, 0.14);
-  box-shadow: inset 0 0 0 1px rgba(227, 179, 83, 0.42);
+  color: var(--fs-ice);
+  background: light-dark(rgba(47, 96, 143, 0.12), rgba(143, 183, 217, 0.14));
+  box-shadow: inset 0 0 0 1px light-dark(rgba(47, 96, 143, 0.4), rgba(143, 183, 217, 0.42));
   transform: none;
 }
 .st-key-fs-panel-ingest [data-testid="stBaseButton-primaryFormSubmit"]:disabled p {
-  color: var(--fs-gold-bright);
+  color: var(--fs-ice);
   font-weight: 600;
   letter-spacing: 0.02em;
 }
@@ -152,10 +377,12 @@ ADMIN_CSS = """
   margin: 0.2rem 0 0.8rem;
   padding: 10px 12px 10px 14px;
   border: 1px solid var(--fs-line-strong);
-  border-left: 2px solid rgba(143, 183, 217, 0.65);
+  border-left: 2px solid light-dark(rgba(47, 96, 143, 0.55), rgba(143, 183, 217, 0.65));
   border-radius: var(--fs-radius-card);
   background: linear-gradient(
-    135deg, rgba(143, 183, 217, 0.075) 0%, rgba(11, 18, 32, 0.55) 100%
+    135deg,
+    light-dark(rgba(47, 96, 143, 0.06), rgba(143, 183, 217, 0.075)) 0%,
+    light-dark(rgba(255, 255, 255, 0.9), rgba(11, 18, 32, 0.55)) 100%
   );
 }
 .fs-stop-wait__note { display: flex; align-items: flex-start; gap: 9px; }
@@ -166,7 +393,7 @@ ADMIN_CSS = """
   margin-top: 0.45rem;
   border-radius: 50%;
   background: var(--fs-ice);
-  box-shadow: 0 0 0 3px rgba(143, 183, 217, 0.14);
+  box-shadow: 0 0 0 3px light-dark(rgba(47, 96, 143, 0.14), rgba(143, 183, 217, 0.14));
 }
 .st-key-fs-stop-wait .fs-stop-wait__note p {
   margin: 0;
@@ -181,9 +408,9 @@ ADMIN_CSS = """
 .st-key-fs-stop-wait [data-testid="stBaseButton-secondary"] {
   min-height: 2.75rem;
   padding: 0.4rem 0.9rem;
-  border: 1px solid rgba(143, 183, 217, 0.55);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.5), rgba(143, 183, 217, 0.55));
   border-radius: var(--fs-radius-control);
-  background: rgba(143, 183, 217, 0.08);
+  background: light-dark(rgba(47, 96, 143, 0.06), rgba(143, 183, 217, 0.08));
   color: var(--fs-text);
   font-weight: 500;
   transition: border-color var(--fs-ease), background var(--fs-ease),
@@ -194,8 +421,8 @@ ADMIN_CSS = """
   font-size: 0.875rem;
 }
 .st-key-fs-stop-wait [data-testid="stBaseButton-secondary"]:hover {
-  border-color: rgba(143, 183, 217, 0.85);
-  background: rgba(143, 183, 217, 0.16);
+  border-color: light-dark(rgba(47, 96, 143, 0.75), rgba(143, 183, 217, 0.85));
+  background: light-dark(rgba(47, 96, 143, 0.12), rgba(143, 183, 217, 0.16));
   color: var(--fs-text);
 }
 .st-key-fs-stop-wait [data-testid="stBaseButton-secondary"]:active {
@@ -230,28 +457,28 @@ ADMIN_CSS = """
   opacity: 0.9;
 }
 .fs-badge--ok {
-  color: var(--fs-gold-bright);
-  border-color: rgba(227, 179, 83, 0.32);
-  background: var(--fs-gold-soft);
+  color: var(--fs-ice);
+  border-color: light-dark(rgba(47, 96, 143, 0.32), rgba(143, 183, 217, 0.32));
+  background: var(--fs-ice-soft);
 }
 .fs-badge--warn {
-  color: var(--fs-ice);
-  border-color: rgba(143, 183, 217, 0.32);
-  background: var(--fs-ice-soft);
+  color: var(--fs-gold-bright);
+  border-color: light-dark(rgba(138, 97, 31, 0.32), rgba(227, 179, 83, 0.32));
+  background: var(--fs-gold-soft);
 }
 .fs-badge--muted {
   color: var(--fs-muted);
   border-color: var(--fs-line-strong);
-  background: rgba(147, 160, 184, 0.06);
+  background: light-dark(rgba(90, 101, 117, 0.07), rgba(147, 160, 184, 0.06));
 }
 .fs-badge--danger {
   color: var(--fs-danger);
-  border-color: rgba(229, 115, 115, 0.34);
-  background: rgba(229, 115, 115, 0.08);
+  border-color: light-dark(rgba(179, 38, 30, 0.30), rgba(229, 115, 115, 0.34));
+  background: light-dark(rgba(179, 38, 30, 0.07), rgba(229, 115, 115, 0.08));
 }
 .fs-badge--ice {
   color: var(--fs-ice);
-  border-color: rgba(143, 183, 217, 0.32);
+  border-color: light-dark(rgba(47, 96, 143, 0.32), rgba(143, 183, 217, 0.32));
   background: var(--fs-ice-soft);
 }
 
@@ -263,8 +490,8 @@ ADMIN_CSS = """
   border-radius: var(--fs-radius-card);
   background: linear-gradient(
     160deg,
-    rgba(22, 33, 53, 0.72) 0%,
-    rgba(11, 18, 32, 0.6) 100%
+    light-dark(rgba(255, 255, 255, 0.92), rgba(22, 33, 53, 0.72)) 0%,
+    light-dark(rgba(248, 251, 253, 0.85), rgba(11, 18, 32, 0.6)) 100%
   );
 }
 .fs-table-card__head {
@@ -316,7 +543,7 @@ ADMIN_CSS = """
   vertical-align: top;
 }
 .fs-table tr:last-child td { border-bottom: 0; }
-.fs-table tbody tr:hover td { background: rgba(227, 179, 83, 0.035); }
+.fs-table tbody tr:hover td { background: var(--fs-admin-hover); }
 .fs-doc-title {
   color: var(--fs-text);
   font-size: 0.84rem;
@@ -374,8 +601,8 @@ ADMIN_CSS = """
   border-radius: var(--fs-radius-card);
   background: linear-gradient(
     160deg,
-    rgba(22, 33, 53, 0.8) 0%,
-    rgba(12, 20, 34, 0.68) 100%
+    light-dark(rgba(255, 255, 255, 0.94), rgba(22, 33, 53, 0.8)) 0%,
+    light-dark(rgba(248, 251, 253, 0.88), rgba(12, 20, 34, 0.68)) 100%
   );
 }
 .fs-stat__label {
@@ -387,7 +614,7 @@ ADMIN_CSS = """
 }
 .fs-stat__value {
   margin-top: 5px;
-  color: var(--fs-gold-bright);
+  color: var(--fs-ice);
   font-family: var(--fs-font-mono);
   font-size: 1.35rem;
   font-weight: 600;
@@ -409,13 +636,13 @@ ADMIN_CSS = """
 .fs-success {
   margin: 0.3rem 0 1rem;
   padding: 16px 18px 4px;
-  border: 1px solid rgba(227, 179, 83, 0.28);
-  border-left: 2px solid var(--fs-gold);
+  border: 1px solid var(--fs-admin-accent-line);
+  border-left: 2px solid var(--fs-ice);
   border-radius: var(--fs-radius-card);
   background: linear-gradient(
     135deg,
-    rgba(227, 179, 83, 0.07) 0%,
-    rgba(11, 18, 32, 0.6) 100%
+    light-dark(rgba(47, 96, 143, 0.06), rgba(143, 183, 217, 0.08)) 0%,
+    light-dark(rgba(255, 255, 255, 0.9), rgba(11, 18, 32, 0.6)) 100%
   );
 }
 .fs-success__head {
@@ -429,9 +656,9 @@ ADMIN_CSS = """
 .fs-success__tag {
   margin-left: auto;
   padding: 2px 9px;
-  border: 1px solid rgba(227, 179, 83, 0.35);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.32), rgba(143, 183, 217, 0.35));
   border-radius: var(--fs-radius-pill);
-  color: var(--fs-gold-bright);
+  color: var(--fs-ice);
   font-size: 0.64rem;
   font-weight: 500;
   letter-spacing: 0.1em;
@@ -454,11 +681,11 @@ ADMIN_CSS = """
   padding: 13px 14px;
   border: 1px solid var(--fs-line);
   border-radius: var(--fs-radius-card);
-  background: rgba(17, 26, 43, 0.6);
+  background: light-dark(rgba(255, 255, 255, 0.85), rgba(17, 26, 43, 0.6));
 }
 .fs-flow__step--next {
-  border-color: rgba(227, 179, 83, 0.3);
-  background: var(--fs-gold-soft);
+  border-color: var(--fs-admin-accent-line);
+  background: var(--fs-admin-accent-soft);
 }
 .fs-flow__num {
   display: inline-flex;
@@ -466,9 +693,9 @@ ADMIN_CSS = """
   justify-content: center;
   min-width: 1.45rem;
   padding: 0 0.35rem;
-  border: 1px solid rgba(227, 179, 83, 0.32);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.32), rgba(143, 183, 217, 0.32));
   border-radius: 7px;
-  color: var(--fs-gold-bright);
+  color: var(--fs-ice);
   font-family: var(--fs-font-mono);
   font-size: 0.68rem;
   font-weight: 700;
@@ -494,13 +721,13 @@ ADMIN_CSS = """
   margin: 0.3rem 0 1rem;
   padding: 18px 20px 16px;
   overflow: hidden;
-  border: 1px solid rgba(227, 179, 83, 0.24);
-  border-left: 2px solid var(--fs-gold);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.26), rgba(143, 183, 217, 0.26));
+  border-left: 2px solid var(--fs-ice);
   border-radius: var(--fs-radius-card);
   background: linear-gradient(
     135deg,
-    rgba(227, 179, 83, 0.08) 0%,
-    rgba(11, 18, 32, 0.62) 100%
+    light-dark(rgba(47, 96, 143, 0.06), rgba(143, 183, 217, 0.08)) 0%,
+    light-dark(rgba(255, 255, 255, 0.9), rgba(11, 18, 32, 0.62)) 100%
   );
 }
 .fs-complete__edge {
@@ -510,8 +737,8 @@ ADMIN_CSS = """
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(244, 214, 140, 0.85) 18%,
-    rgba(227, 179, 83, 0.55) 55%,
+    light-dark(rgba(47, 96, 143, 0.75), rgba(169, 203, 232, 0.85)) 18%,
+    light-dark(rgba(47, 96, 143, 0.45), rgba(143, 183, 217, 0.55)) 55%,
     transparent 100%
   );
   opacity: 0.25;
@@ -533,7 +760,7 @@ ADMIN_CSS = """
 .fs-complete__halo {
   position: absolute;
   inset: 3px;
-  border: 1px solid rgba(227, 179, 83, 0.55);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.5), rgba(143, 183, 217, 0.55));
   border-radius: 50%;
   opacity: 0;
   pointer-events: none;
@@ -545,23 +772,23 @@ ADMIN_CSS = """
 }
 .fs-complete__orbit {
   fill: none;
-  stroke: var(--fs-gold);
+  stroke: var(--fs-ice);
   stroke-width: 1.6;
   stroke-dasharray: 104;
   stroke-dashoffset: 0;
 }
 .fs-complete__ring2 {
   fill: none;
-  stroke: rgba(244, 214, 140, 0.38);
+  stroke: light-dark(rgba(47, 96, 143, 0.38), rgba(143, 183, 217, 0.38));
   stroke-width: 1;
 }
-.fs-complete__core { fill: var(--fs-gold-bright); }
+.fs-complete__core { fill: var(--fs-ice); }
 .fs-complete__heading {
   flex: 1;
   min-width: 0;
 }
 .fs-complete__eyebrow {
-  color: var(--fs-gold);
+  color: var(--fs-ice);
   font-size: 0.62rem;
   font-weight: 600;
   letter-spacing: 0.2em;
@@ -593,14 +820,14 @@ ADMIN_CSS = """
 }
 .fs-complete__sep {
   margin: 0 7px;
-  color: rgba(147, 160, 184, 0.6);
+  color: light-dark(rgba(90, 101, 117, 0.6), rgba(147, 160, 184, 0.6));
 }
 .fs-complete__source {
   display: inline-block;
   max-width: 100%;
 }
 .fs-complete__mono {
-  color: rgba(147, 160, 184, 0.92);
+  color: light-dark(rgba(90, 101, 117, 0.95), rgba(147, 160, 184, 0.92));
   font-family: var(--fs-font-mono);
   font-size: 0.7rem;
   overflow-wrap: anywhere;
@@ -609,10 +836,10 @@ ADMIN_CSS = """
   flex: none;
   margin-left: auto;
   padding: 3px 10px;
-  border: 1px solid rgba(227, 179, 83, 0.38);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.38), rgba(143, 183, 217, 0.38));
   border-radius: var(--fs-radius-pill);
-  background: rgba(227, 179, 83, 0.08);
-  color: var(--fs-gold-bright);
+  background: light-dark(rgba(47, 96, 143, 0.06), rgba(143, 183, 217, 0.08));
+  color: var(--fs-ice);
   font-size: 0.64rem;
   font-weight: 600;
   letter-spacing: 0.08em;
@@ -626,12 +853,12 @@ ADMIN_CSS = """
 }
 .fs-complete__stats .fs-stat {
   padding: 10px 12px;
-  background: rgba(7, 12, 22, 0.35);
+  background: light-dark(rgba(255, 255, 255, 0.75), rgba(7, 12, 22, 0.35));
 }
 .fs-complete__stats .fs-stat__value { font-size: 1.15rem; }
 .fs-complete__fallback {
   margin: 0 0 10px;
-  color: rgba(147, 160, 184, 0.9);
+  color: light-dark(rgba(90, 101, 117, 0.95), rgba(147, 160, 184, 0.9));
   font-size: 0.74rem;
   line-height: 1.55;
 }
@@ -642,7 +869,7 @@ ADMIN_CSS = """
 .fs-complete__impact-label {
   display: inline-block;
   padding: 2px 9px;
-  border: 1px solid rgba(143, 183, 217, 0.32);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.32), rgba(143, 183, 217, 0.32));
   border-radius: var(--fs-radius-pill);
   background: var(--fs-ice-soft);
   color: var(--fs-ice);
@@ -667,7 +894,7 @@ ADMIN_CSS = """
 .fs-complete__next b {
   display: block;
   margin-bottom: 2px;
-  color: var(--fs-gold);
+  color: var(--fs-ice);
   font-size: 0.6rem;
   font-weight: 600;
   letter-spacing: 0.18em;
@@ -698,17 +925,17 @@ ADMIN_CSS = """
   100% { opacity: 0.25; transform: scaleX(1); }
 }
 @keyframes fs-complete-settle {
-  /* 只动光晕，不碰 border-color：左侧金色描边必须始终可见 */
-  0% { box-shadow: 0 0 0 0 rgba(227, 179, 83, 0); }
-  35% { box-shadow: 0 0 22px -6px rgba(227, 179, 83, 0.28); }
-  100% { box-shadow: 0 0 0 0 rgba(227, 179, 83, 0); }
+  /* 只动光晕，不碰 border-color：左侧冰蓝描边必须始终可见 */
+  0% { box-shadow: 0 0 0 0 light-dark(rgba(47, 96, 143, 0), rgba(143, 183, 217, 0)); }
+  35% { box-shadow: 0 0 22px -6px light-dark(rgba(47, 96, 143, 0.28), rgba(143, 183, 217, 0.28)); }
+  100% { box-shadow: 0 0 0 0 light-dark(rgba(47, 96, 143, 0), rgba(143, 183, 217, 0)); }
 }
 .st-key-fs-ingest-complete [data-testid="stBaseButton-secondary"] {
   min-height: 2.75rem;
   padding: 0.4rem 0.9rem;
-  border: 1px solid rgba(143, 183, 217, 0.5);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.5), rgba(143, 183, 217, 0.5));
   border-radius: var(--fs-radius-control);
-  background: rgba(143, 183, 217, 0.08);
+  background: light-dark(rgba(47, 96, 143, 0.06), rgba(143, 183, 217, 0.08));
   color: var(--fs-text);
   font-weight: 500;
   transition:
@@ -721,8 +948,8 @@ ADMIN_CSS = """
   font-size: 0.875rem;
 }
 .st-key-fs-ingest-complete [data-testid="stBaseButton-secondary"]:hover {
-  border-color: rgba(143, 183, 217, 0.85);
-  background: rgba(143, 183, 217, 0.16);
+  border-color: light-dark(rgba(47, 96, 143, 0.75), rgba(143, 183, 217, 0.85));
+  background: light-dark(rgba(47, 96, 143, 0.12), rgba(143, 183, 217, 0.16));
   color: var(--fs-text);
 }
 .st-key-fs-ingest-complete [data-testid="stExpander"] summary {
@@ -763,10 +990,10 @@ ADMIN_CSS = """
 .fs-danger-note {
   margin: 0.5rem 0 0.7rem;
   padding: 0.6rem 0.75rem;
-  border: 1px solid rgba(229, 115, 115, 0.25);
+  border: 1px solid light-dark(rgba(179, 38, 30, 0.25), rgba(229, 115, 115, 0.25));
   border-left: 2px solid var(--fs-danger);
   border-radius: 10px;
-  background: rgba(229, 115, 115, 0.06);
+  background: light-dark(rgba(179, 38, 30, 0.06), rgba(229, 115, 115, 0.06));
   color: var(--fs-text-body);
   font-size: 0.78rem;
   line-height: 1.6;
@@ -775,15 +1002,15 @@ ADMIN_CSS = """
 .fs-confirm-note {
   margin: 0.5rem 0 0.7rem;
   padding: 0.6rem 0.75rem;
-  border: 1px solid rgba(227, 179, 83, 0.22);
-  border-left: 2px solid var(--fs-gold-deep);
+  border: 1px solid var(--fs-admin-accent-line);
+  border-left: 2px solid var(--fs-ice);
   border-radius: 10px;
-  background: var(--fs-gold-soft);
+  background: var(--fs-ice-soft);
   color: var(--fs-text-body);
   font-size: 0.78rem;
   line-height: 1.6;
 }
-.fs-confirm-note b { color: var(--fs-gold-bright); font-weight: 600; }
+.fs-confirm-note b { color: var(--fs-ice); font-weight: 600; }
 
 /* ---------- 管理端：空态 / 警示 / 评测 ---------- */
 .fs-emptycard {
@@ -791,7 +1018,7 @@ ADMIN_CSS = """
   padding: 1.1rem 1.2rem;
   border: 1px dashed var(--fs-line-strong);
   border-radius: var(--fs-radius-card);
-  background: rgba(17, 26, 43, 0.4);
+  background: light-dark(rgba(255, 255, 255, 0.8), rgba(17, 26, 43, 0.4));
 }
 .fs-emptycard__title {
   color: var(--fs-text);
@@ -807,10 +1034,10 @@ ADMIN_CSS = """
 .fs-warncard {
   margin: 0.3rem 0 1rem;
   padding: 0.9rem 1.05rem;
-  border: 1px solid rgba(143, 183, 217, 0.24);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.24), rgba(143, 183, 217, 0.24));
   border-left: 2px solid var(--fs-ice);
   border-radius: var(--fs-radius-card);
-  background: rgba(143, 183, 217, 0.055);
+  background: light-dark(rgba(47, 96, 143, 0.05), rgba(143, 183, 217, 0.055));
 }
 .fs-warncard__title {
   color: var(--fs-text);
@@ -843,8 +1070,8 @@ ADMIN_CSS = """
   border-radius: var(--fs-radius-card);
   background: linear-gradient(
     160deg,
-    rgba(22, 33, 53, 0.7) 0%,
-    rgba(11, 18, 32, 0.58) 100%
+    light-dark(rgba(255, 255, 255, 0.92), rgba(22, 33, 53, 0.7)) 0%,
+    light-dark(rgba(248, 251, 253, 0.86), rgba(11, 18, 32, 0.58)) 100%
   );
 }
 .fs-eval-card__metric {
@@ -869,7 +1096,7 @@ ADMIN_CSS = """
   line-height: 1.5;
 }
 .fs-eval-card__pending {
-  color: var(--fs-gold);
+  color: var(--fs-muted);
   font-family: var(--fs-font-mono);
   font-size: 0.66rem;
   letter-spacing: 0.06em;
@@ -881,9 +1108,9 @@ ADMIN_CSS = """
   margin: 0.3rem 0 0.8rem;
   padding: 13px 15px;
   border: 1px solid var(--fs-line);
-  border-left: 2px solid rgba(227, 179, 83, 0.55);
+  border-left: 2px solid light-dark(rgba(47, 96, 143, 0.55), rgba(143, 183, 217, 0.55));
   border-radius: var(--fs-radius-card);
-  background: rgba(17, 26, 43, 0.55);
+  background: light-dark(rgba(255, 255, 255, 0.85), rgba(17, 26, 43, 0.55));
 }
 .fs-detail__head {
   display: flex;
@@ -930,7 +1157,7 @@ ADMIN_CSS = """
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
-.fs-audit-detail__q b { color: var(--fs-gold); font-weight: 600; }
+.fs-audit-detail__q b { color: var(--fs-ice); font-weight: 600; }
 .fs-audit-detail__row {
   display: flex;
   gap: 10px;
@@ -951,7 +1178,7 @@ ADMIN_CSS = """
 /* ---------- 管理端：侧栏导航与健康摘要 ---------- */
 .fs-nav-group {
   margin: 0.9rem 0 0.35rem;
-  color: var(--fs-muted);
+  color: var(--fs-ice);
   font-size: 0.64rem;
   font-weight: 600;
   letter-spacing: 0.2em;
@@ -964,7 +1191,6 @@ ADMIN_CSS = """
   font-weight: 400;
   letter-spacing: 0.03em;
   text-transform: none;
-  opacity: 0.8;
 }
 [class*="st-key-fs-nav-"] { margin-bottom: 2px; }
 [class*="st-key-fs-nav-"] button {
@@ -983,16 +1209,16 @@ ADMIN_CSS = """
   font-size: 0.84rem;
 }
 [class*="st-key-fs-nav-"] button:hover {
-  border-color: rgba(227, 179, 83, 0.2);
-  background: var(--fs-gold-soft);
-  color: var(--fs-gold-bright);
+  border-color: var(--fs-admin-accent-line);
+  background: var(--fs-admin-accent-soft);
+  color: var(--fs-ice);
 }
 .fs-health {
   margin: 0.6rem 0 0.4rem;
   padding: 11px 12px;
   border: 1px solid var(--fs-line);
   border-radius: var(--fs-radius-control);
-  background: rgba(17, 26, 43, 0.55);
+  background: light-dark(rgba(255, 255, 255, 0.85), rgba(17, 26, 43, 0.55));
 }
 .fs-health__head {
   display: flex;
@@ -1044,8 +1270,8 @@ ADMIN_CSS = """
   background: var(--fs-muted);
   vertical-align: middle;
 }
-.fs-health__dot--ok { background: var(--fs-gold); }
-.fs-health__dot--warn { background: var(--fs-ice); }
+.fs-health__dot--ok { background: var(--fs-ice); }
+.fs-health__dot--warn { background: var(--fs-gold); }
 .fs-health__dot--bad { background: var(--fs-danger); }
 .fs-health__hint {
   margin-top: 5px;
@@ -1058,11 +1284,11 @@ ADMIN_CSS = """
 .fs-gate__notice {
   margin-top: 0.8rem;
   padding: 0.55rem 0.8rem;
-  border: 1px solid rgba(227, 179, 83, 0.28);
-  border-left: 2px solid var(--fs-gold);
+  border: 1px solid light-dark(rgba(47, 96, 143, 0.3), rgba(143, 183, 217, 0.3));
+  border-left: 2px solid var(--fs-ice);
   border-radius: 10px;
-  background: var(--fs-gold-soft);
-  color: var(--fs-gold-bright);
+  background: var(--fs-ice-soft);
+  color: var(--fs-ice);
   font-size: 0.82rem;
   line-height: 1.6;
   text-align: left;
@@ -1107,8 +1333,48 @@ ADMIN_CSS = """
   line-height: 1.5;
 }
 
+/* ---------- 管理端：卡片边界 ---------- */
+/* 共享 --fs-line 的 8% 白线在深底与右上冷光上会沉底；
+   管理端卡片改用 15% 冰蓝描边（问答端不受影响），保留各卡左侧语义描边。 */
+[class*="st-key-fs-panel-"],
+.fs-impact,
+.fs-table-card,
+.fs-stat,
+.fs-flow__step,
+.fs-health,
+.fs-emptycard,
+.fs-eval-card,
+.fs-detail,
+[data-testid="stExpander"] {
+  border-color: var(--fs-admin-card-line);
+}
+.fs-impact { border-left-color: var(--fs-ice); }
+.fs-detail { border-left-color: var(--fs-admin-accent-strong); }
+.fs-eval-card { border-left-color: var(--fs-line-strong); }
+.fs-flow__step--next { border-color: var(--fs-admin-accent-line); }
+
+/* ---------- 管理端：加载态（冰蓝覆盖 theme.py 的金色加载条） ---------- */
+[data-testid="stApp"]::after {
+  background-image: linear-gradient(
+    90deg,
+    light-dark(rgba(47, 96, 143, 0), rgba(143, 183, 217, 0)) 0%,
+    light-dark(rgba(47, 96, 143, 0.85), rgba(143, 183, 217, 0.85)) 40%,
+    light-dark(rgba(47, 96, 143, 0.95), rgba(196, 218, 236, 0.95)) 50%,
+    light-dark(rgba(47, 96, 143, 0.85), rgba(143, 183, 217, 0.85)) 60%,
+    light-dark(rgba(47, 96, 143, 0), rgba(143, 183, 217, 0)) 100%
+  );
+  box-shadow: 0 0 12px light-dark(rgba(47, 96, 143, 0.32), rgba(143, 183, 217, 0.42));
+}
+[data-testid="stApp"][data-test-script-state="running"] .st-key-fs-gate::before {
+  border-color: var(--fs-admin-accent-line);
+  color: var(--fs-ice);
+  background: light-dark(rgba(255, 255, 255, 0.95), rgba(11, 18, 32, 0.92));
+}
+
 /* ---------- 管理端：响应式 ---------- */
 @media (max-width: 900px) {
+  .fs-hero--console { gap: 16px; padding: 16px 18px; }
+  .fs-hero--console .fs-hero__mark { width: 64px; height: 64px; }
   .fs-impact { flex-direction: column; gap: 7px; }
   .fs-impact__label { align-self: flex-start; }
   .fs-page-head .fs-page-head__title { font-size: 1.28rem; }
