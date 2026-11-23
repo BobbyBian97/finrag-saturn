@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -198,6 +200,11 @@ class Settings:
     # 关闭时登录/接口行为与现状逐字节一致（不产生任何 TOTP 查询）。
     totp_enable: bool = False
     totp_issuer: str = "FinRAG-Saturn"  # otpauth 展示名（管理端绑定用）
+    # 3a TOTP 密钥加密主密钥（base64，32 字节，openssl rand -base64 32）。
+    # prod 必填（缺失即配置校验失败，fail-closed：迁移后库内全为密文，缺钥
+    # 即不可用）；dev/test 可缺省——缺省时 totp_secret 以明文落库（一次性
+    # 警告），兼容既有本地库与单测。值绝不回显/入 git。
+    totp_enc_key: str = field(default="", repr=False)
 
     # 认证与会话（等保三级；.env.example 注明的下限不得调低）
     auth_session_hours: int = 8
@@ -245,7 +252,9 @@ class Settings:
     # 引擎不可达 fail-closed，绝不静默回退 local。
     index_backend: str = "local"
     qdrant_url: str = "http://127.0.0.1:6333"
-    # 3b Qdrant API Key（FINRAG_QDRANT_API_KEY；空 = 引擎未启用鉴权）。
+    # 3b Qdrant API Key（FINRAG_QDRANT_API_KEY；与容器 secret qdrant_api_key
+    # 同值）。空 = 引擎未启用鉴权（保持兼容）；Qdrant 开启鉴权后应用必须
+    # 持此键，否则构造即 fail-closed。值绝不回显/入 git。
     qdrant_api_key: str = field(default="", repr=False)
     qdrant_collection: str = "finrag_chunks"
     # 检索/点级操作热路径超时（秒）。
@@ -495,6 +504,27 @@ class Settings:
                     "FINRAG_STORAGE_ENDPOINT 必须是 http(s):// 开头的完整地址，"
                     f"当前：{self.storage_endpoint}"
                 )
+        # 3a TOTP 密钥加密主密钥：设置即校验（合法 base64 且解码 32 字节）；
+        # prod 缺失 fail-closed——迁移后库内全为密文，缺钥即不可用。
+        if self.totp_enc_key:
+            try:
+                key_bytes = base64.b64decode(self.totp_enc_key, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError(
+                    "FINRAG_TOTP_ENC_KEY 不是合法 base64：" f"{exc}"
+                ) from exc
+            if len(key_bytes) != 32:
+                raise ValueError(
+                    "FINRAG_TOTP_ENC_KEY 解码后必须为 32 字节"
+                    "（生成：openssl rand -base64 32），"
+                    f"当前 {len(key_bytes)} 字节"
+                )
+        elif self.env == "prod":
+            raise ValueError(
+                "FINRAG_ENV=prod 必须设置 FINRAG_TOTP_ENC_KEY"
+                "（TOTP 密钥加密主密钥，openssl rand -base64 32；"
+                "缺失则库内密文不可解，fail-closed）"
+            )
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> Settings:

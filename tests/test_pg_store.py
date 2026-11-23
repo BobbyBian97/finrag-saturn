@@ -6,6 +6,7 @@ finrag_t2a_test）时运行。测试库 schema 由 Alembic baseline 程序化建
 """
 from __future__ import annotations
 
+import base64
 import os
 import threading
 from datetime import datetime, timedelta, timezone
@@ -55,15 +56,29 @@ _ALL_TABLES = (
 )
 
 
+# 3a：测试用 TOTP 加密主密钥（t3t0002 迁移必填；仅测试值）。
+TEST_TOTP_ENC_KEY = base64.b64encode(b"A" * 32).decode()
+
+
 @pytest.fixture(scope="session")
 def _schema() -> None:
     """Alembic baseline：等价 CLI alembic upgrade head（可重复执行）。"""
     from alembic import command
     from alembic.config import Config
 
-    cfg = Config()
-    cfg.set_main_option("script_location", os.path.join(_REPO, "alembic"))
-    command.upgrade(cfg, "head")
+    # t3t0002 缺钥即中止（fail-closed）：临时注入测试钥，跑完还原进程环境。
+    saved_key = os.environ.get("FINRAG_TOTP_ENC_KEY")
+    if saved_key is None:
+        os.environ["FINRAG_TOTP_ENC_KEY"] = TEST_TOTP_ENC_KEY
+    try:
+        cfg = Config()
+        cfg.set_main_option("script_location", os.path.join(_REPO, "alembic"))
+        command.upgrade(cfg, "head")
+    finally:
+        if saved_key is None:
+            os.environ.pop("FINRAG_TOTP_ENC_KEY", None)
+        else:
+            os.environ["FINRAG_TOTP_ENC_KEY"] = saved_key
 
 
 @pytest.fixture()
@@ -559,3 +574,93 @@ def test_missing_schema_fails_closed(_schema) -> None:
         with psycopg.connect(dsn) as conn:
             conn.execute("ALTER TABLE chunks_tmp_probe RENAME TO chunks")
     pg.close()
+
+
+# ---------------------------------------------------------------------------
+# 3a t3t0002：users.totp_secret 应用层 AES-256-GCM 加密迁移。
+# 覆盖：新旧混合两行（明文加密、密文跳过）、重放幂等、缺钥 fail-closed。
+# ---------------------------------------------------------------------------
+def _alembic_cfg():
+    from alembic.config import Config
+
+    cfg = Config()
+    cfg.set_main_option("script_location", os.path.join(_REPO, "alembic"))
+    return cfg
+
+
+def _set_totp_secret(user_id: str, value: str) -> None:
+    import psycopg
+
+    with psycopg.connect(PG_DSN) as conn:
+        conn.execute(
+            "UPDATE users SET totp_secret = %s WHERE id = %s", (value, user_id)
+        )
+
+
+def _all_totp_secrets() -> dict[str, str]:
+    import psycopg
+
+    with psycopg.connect(PG_DSN) as conn:
+        rows = conn.execute("SELECT id, totp_secret FROM users").fetchall()
+    return dict(rows)
+
+
+def test_t3t0002_encrypts_plaintext_rows_idempotently(
+    _schema, store, monkeypatch
+) -> None:
+    """明文行 → enc:v1: 密文；已加密行原值未触碰；重放逐字节幂等。"""
+    from alembic import command
+
+    from finrag_saturn.core.security.secret_box import (
+        SecretBox,
+        load_key,
+        looks_encrypted,
+    )
+
+    box = SecretBox(load_key(TEST_TOTP_ENC_KEY))
+    legacy_plain = "JBSWY3DPEHPK3PXP"  # 旧明文行（迁移前形态）
+    modern_cipher = box.seal("MFRGGZDFMZTWQ2LK")  # 迁移前已加密行
+    store.save_user(User(id="u-legacy", username="legacy", role="sysadmin"))
+    store.save_user(User(id="u-modern", username="modern", role="sysadmin"))
+    _set_totp_secret("u-legacy", legacy_plain)
+    _set_totp_secret("u-modern", modern_cipher)
+
+    cfg = _alembic_cfg()
+    monkeypatch.setenv("FINRAG_TOTP_ENC_KEY", TEST_TOTP_ENC_KEY)
+    # 版本表退回 t3t0001 再升级 → 实际执行 t3t0002（不触发 downgrade）。
+    command.stamp(cfg, "t3t0001")
+    command.upgrade(cfg, "head")
+
+    rows = _all_totp_secrets()
+    assert looks_encrypted(rows["u-legacy"])
+    assert box.unseal(rows["u-legacy"]) == legacy_plain
+    assert rows["u-modern"] == modern_cipher  # NOT LIKE 'enc:v1:%' 跳过
+
+    # 幂等重放：两行均已带前缀，再跑一遍值逐字节不变。
+    command.stamp(cfg, "t3t0001")
+    command.upgrade(cfg, "head")
+    assert _all_totp_secrets() == rows
+
+
+def test_t3t0002_aborts_without_enc_key(
+    _schema, store, monkeypatch, tmp_path
+) -> None:
+    """缺钥 fail-closed：中止迁移并给出明确错误，明文行无半迁移态。"""
+    from alembic import command
+
+    plain = "JBSWY3DPEHPK3PXP"
+    store.save_user(User(id="u-plain", username="plain", role="sysadmin"))
+    _set_totp_secret("u-plain", plain)
+
+    cfg = _alembic_cfg()
+    monkeypatch.delenv("FINRAG_TOTP_ENC_KEY", raising=False)
+    # cwd 指向无 .env 的临时目录：_load_enc_key 的 .env 兜底也为空。
+    monkeypatch.chdir(tmp_path)
+    command.stamp(cfg, "t3t0001")
+    try:
+        with pytest.raises(SystemExit, match="FINRAG_TOTP_ENC_KEY"):
+            command.upgrade(cfg, "head")
+    finally:
+        command.stamp(cfg, "head")  # 还原版本表，不影响后续用例
+    # 事务回滚：明文行保持明文，未出现半迁移态。
+    assert _all_totp_secrets()["u-plain"] == plain

@@ -957,9 +957,9 @@ class SqliteStore:
         )
 
     # ---- TOTP 双因素（T3）----
-    # 安全说明：totp_secret 以 base32 明文落库（项目无既有加密设施；
-    # 不自创弱加密）。风险与缓解见服务层注释——泄露该列 + 持续口令才
-    # 可伪造动态码，列值绝不回显到日志/审计/普通查询。
+    # 安全说明（3a）：totp_secret 为哑存储——应用层（auth_service）经
+    # SecretBox AES-256-GCM 加密封装，落库值带 enc:v1: 前缀；本层不做任何
+    # 加解密，列值绝不回显到日志/审计/普通查询。
 
     def get_user_totp(self, user_id: str) -> dict[str, Any] | None:
         rows = self._query(

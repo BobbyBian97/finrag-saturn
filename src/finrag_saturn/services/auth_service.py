@@ -8,13 +8,16 @@
   登录门与 verify/disable 的 TOTP 失败统一计入既有锁定阈值，成功清零
   （验证码只接受 ASCII 0-9，Unicode 数字一律按无效码处理，绝不抛 500）。
 
-secret 存储说明：``totp_secret`` 以 base32 明文落库——项目无既有加密
-设施，不自创弱加密；泄露该列须同时持有持续口令才可伪造动态码。
+secret 存储说明（3a）：``totp_secret`` 落库一律经 SecretBox（AES-256-GCM，
+``enc:v1:`` 前缀）——设置 FINRAG_TOTP_ENC_KEY 时写密文、读取时双读兼容
+（旧明文原样返回）；dev/test 缺钥时保持明文兼容（一次性警告）。解密
+失败 fail-closed：记审计后抛 SecretBoxError（不含密文/密钥原文）。
 所有日志/审计 detail 绝不含 secret 或 otpauth URL。
 """
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,6 +29,7 @@ from finrag_saturn.core.exceptions import (
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
+    SecretBoxError,
     TotpInvalidError,
     TotpRequiredError,
     ValidationError,
@@ -34,6 +38,7 @@ from finrag_saturn.core.protocols import AuditLogger, AuthStore
 from finrag_saturn.core.security.audit import AuditAction, AuditService
 from finrag_saturn.core.security.password_policy import validate_password
 from finrag_saturn.core.security.passwords import hash_password, verify_password
+from finrag_saturn.core.security.secret_box import SecretBox, load_key, looks_encrypted
 from finrag_saturn.core.totp import (
     DEFAULT_DRIFT_STEPS,
     DEFAULT_PERIOD,
@@ -58,6 +63,18 @@ ALLOWED_LOGIN_ROLES = ADMIN_LOGIN_ROLES
 TOTP_ROLES = frozenset({"sysadmin", "secadmin"})
 TOTP_REQUIRED_MESSAGE = "该账号已启用动态口令（TOTP），请输入验证码后重新登录"
 TOTP_INVALID_MESSAGE = "动态口令错误或已失效，请确认后重试"
+# dev/test 缺主密钥时落明文：仅警告一次（模块级去重），避免每请求刷屏。
+_PLAINTEXT_SECRET_WARNED = False
+
+
+def _warn_plaintext_totp_once() -> None:
+    global _PLAINTEXT_SECRET_WARNED
+    if not _PLAINTEXT_SECRET_WARNED:
+        _PLAINTEXT_SECRET_WARNED = True
+        logging.getLogger("finrag").warning(
+            "FINRAG_TOTP_ENC_KEY 未设置：totp_secret 以明文落库（仅限 dev/test "
+            "兼容；FINRAG_ENV=prod 缺此键会在启动配置校验时失败）"
+        )
 # 未知/禁用/锁定账号也执行一次等价 PBKDF2 校验，避免以响应时间枚举账号状态。
 _DUMMY_PASSWORD_HASH = (
     "pbkdf2_sha256$600000$0kzg+I70NdZGPzXD9HGs4g==$"
@@ -130,6 +147,13 @@ class AuthService:
         self.settings = settings or Settings()
         self._audit = AuditService(audit_logger) if audit_logger is not None else None
         self._now = now or _utcnow
+        # 3a：TOTP 密钥密封器（配置校验已保证 base64/32B 合法）；缺钥 =
+        # dev/test 明文兼容路径。存储层保持哑存储，加解密只在本服务发生。
+        self._secret_box: SecretBox | None = (
+            SecretBox(load_key(self.settings.totp_enc_key))
+            if self.settings.totp_enc_key
+            else None
+        )
 
     # ---- 视图 ----
 
@@ -348,6 +372,42 @@ class AuthService:
 
     # ---- TOTP 双因素（T3）----
 
+    def _encrypt_totp_secret(self, secret: str) -> str:
+        """落库前封装：有主密钥一律写密文；dev/test 缺钥写明文并警告一次。"""
+        if self._secret_box is None:
+            _warn_plaintext_totp_once()
+            return secret
+        return self._secret_box.seal(secret)
+
+    def _decrypt_totp_secret(
+        self,
+        stored: str,
+        *,
+        user: User | None = None,
+    ) -> str:
+        """读取侧封装：双读兼容（旧明文原样返回）；解密失败 fail-closed。
+
+        密钥不匹配/密文损坏时记审计（detail 仅 username/reason，绝不含
+        密文/密钥原文）后抛 ``SecretBoxError``（对外 500），绝不静默当
+        空值——静默会把已启用 TOTP 的账号误判为「未绑定」从而绕过二因素。
+        """
+        if self._secret_box is None or not looks_encrypted(stored):
+            return str(stored)
+        try:
+            return self._secret_box.unseal(stored)
+        except SecretBoxError:
+            self._record(
+                user_id=user.id if user else "",
+                action=AuditAction.TOTP_SECRET_ERROR,
+                resource="auth",
+                detail={
+                    "username": user.username if user else "",
+                    "reason": "totp_secret_unseal_failed",
+                },
+                outcome="failed",
+            )
+            raise
+
     def _totp_step(self) -> int:
         """当前步计数器（与注入时钟一致，测试可冻结时间）。"""
         return step_for(self._now().timestamp(), period=DEFAULT_PERIOD)
@@ -374,9 +434,11 @@ class AuthService:
         审计 detail 绝不含 secret/验证码原文。
         """
         totp = self.store.get_user_totp(user.id) or {}
-        secret = str(totp.get("totp_secret") or "")
-        if not totp.get("totp_enabled") or not secret:
+        if not totp.get("totp_enabled") or not totp.get("totp_secret"):
             return
+        secret = self._decrypt_totp_secret(
+            str(totp.get("totp_secret") or ""), user=user
+        )
         if not code:
             raise TotpRequiredError(TOTP_REQUIRED_MESSAGE)
         step = self._totp_step()
@@ -524,7 +586,10 @@ class AuthService:
         if existing.get("totp_enabled") and existing.get("totp_secret"):
             raise ConflictError("TOTP 已启用，请先禁用后再重新绑定")
         secret = generate_secret()
-        self.store.set_user_totp_secret(user.id, secret)
+        # 绑定流程对用户透明：下发 otpauth 用明文，落库写密文。
+        self.store.set_user_totp_secret(
+            user.id, self._encrypt_totp_secret(secret)
+        )
         url = otpauth_url(
             secret, account=user.username, issuer=self.settings.totp_issuer
         )
@@ -556,9 +621,11 @@ class AuthService:
         """
         self._totp_manage_gate(user)
         totp = self.store.get_user_totp(user.id) or {}
-        secret = str(totp.get("totp_secret") or "")
-        if not secret:
+        if not totp.get("totp_secret"):
             raise ValidationError("尚未生成 TOTP 密钥，请先绑定（enroll）")
+        secret = self._decrypt_totp_secret(
+            str(totp.get("totp_secret") or ""), user=user
+        )
         step = self._totp_step()
         matched = verify_totp(
             secret,
@@ -619,9 +686,11 @@ class AuthService:
         """
         self._totp_manage_gate(user)
         totp = self.store.get_user_totp(user.id) or {}
-        secret = str(totp.get("totp_secret") or "")
-        if not secret:
+        if not totp.get("totp_secret"):
             raise ConflictError("该账号未绑定 TOTP")
+        secret = self._decrypt_totp_secret(
+            str(totp.get("totp_secret") or ""), user=user
+        )
         step = self._totp_step()
         matched = verify_totp(
             secret,

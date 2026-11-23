@@ -1,14 +1,15 @@
 # FinRAG-Saturn T1-4 — 中间件加密备份与恢复
 
-WSL Quadlet 四中间件（PostgreSQL/Qdrant/Meilisearch/Valkey）的备份 → age 加密 →
-出机审批 → 恢复演练全链路。产物与密钥一律落在 D 盘（`data/backups/t1/`、
-`data/t1/`，已被 `.gitignore` 的 `data/` 整目录忽略），全程不写 C 盘。
+WSL Quadlet 四中间件（PostgreSQL/Qdrant/Meilisearch/Valkey）与仓库 `.env`
+应用主密钥的备份 → age 加密 → 出机审批 → 恢复演练全链路。产物与密钥一律
+落在 D 盘（`data/backups/t1/`、`data/t1/`，已被 `.gitignore` 的 `data/`
+整目录忽略），全程不写 C 盘。
 
 ## 脚本组成
 
 | 文件 | 侧 | 作用 |
 | --- | --- | --- |
-| `backup-middleware.sh` | WSL(root) | 四中间件一致性备份到 staging + manifest（sha256/大小） |
+| `backup-middleware.sh` | WSL(root) | 四中间件一致性备份到 staging + manifest（sha256/大小）；另将仓库 `.env` 备入 staging（WP-3 3a 联动，见"应用主密钥备份"） |
 | `encrypt-backups.ps1` | Windows | staging 内每个产物 `age -r <pub>` 加密为 `.age`，删除明文（保留 manifest），逐文件记账 `data/t1/backup-log.csv` |
 | `restore-drill.ps1` + `restore-drill-pg.sh` | Windows 编排 + WSL 执行 | 解密最新 `.age`（与 manifest 对账 sha256）→ PG canary 全流程演练 → 报告 `data/t1/restore-drill-<ts>.md` |
 
@@ -19,6 +20,7 @@ WSL Quadlet 四中间件（PostgreSQL/Qdrant/Meilisearch/Valkey）的备份 → 
 
 ```
 data/backups/t1/staging/          # staging（.age + manifest）
+  env-<ts>.env.age                # 仓库 .env 全量（应用主密钥，见“应用主密钥备份”）
   pg-<ts>.dump.age                # pg_dump -Fc 自定义格式
   qdrant-<c>-<ts>.snapshot.age    # 逐集合快照（0 集合时为 qdrant-empty-<ts>.txt.age）
   meili-dump-<ts>.dump.age        # POST /dumps 导出（0 索引时为 meili-empty-<ts>.txt.age）
@@ -48,6 +50,26 @@ icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
 
 `encrypt-backups.ps1` 每次运行都会对 `age.key` 重放这条收紧命令（幂等），
 避免新建/恢复密钥后 ACL 回退到继承状态；失败仅告警，不阻断加密。
+
+## 应用主密钥备份（WP-3 3a/3b 联动）
+
+- 仓库根 `.env`（git-ignored）持有应用主密钥：`FINRAG_TOTP_ENC_KEY`
+  （TOTP 密钥库 AES-256-GCM 主密钥）、`FINRAG_QDRANT_API_KEY`、PG DSN
+  口令等。`backup-middleware.sh` 每次运行把它整份复制进 staging
+  （`env-<ts>.env`），随后由 `encrypt-backups.ps1` 与其余产物一起 age
+  加密、删除明文——与中间件备份同链路、同审批。
+- **缺钥即 TOTP 全体失效**：`FINRAG_TOTP_ENC_KEY` 丢失时，恢复出来的
+  备份中所有 `enc:v1:` TOTP 密文**永久不可解密**——恢复后全部用户的
+  TOTP 绑定失效，只能解绑重绑（管理员置空后用户重新走绑定引导）。
+  这是 3a 的 fail-closed 语义在恢复侧的体现：宁可失效重绑，不可静默
+  接受不可验的密钥库。
+- 恢复演练后如换机/换 `.env`：**必须**用备份里同一把 `FINRAG_TOTP_ENC_KEY`
+  启动应用（`.env` 从 `env-<ts>.env.age` 解出落位），否则 TOTP 密文全部
+  解不开；Qdrant 同理需 `FINRAG_QDRANT_API_KEY` 与容器侧
+  `QDRANT_API_KEY`（`/root/finrag-secrets.env`）一致。
+- WP-3 3b 起 Qdrant 强制鉴权：`backup-middleware.sh` 的 Qdrant 调用与
+  恢复上传都必须带 `api-key` 头（脚本内经 `curl -K -` 从 stdin 喂入，
+  不上命令行）。
 
 ## 出机审批流程（.age 包离机）
 
@@ -93,8 +115,9 @@ icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
   `podman exec -i finrag-pg pg_restore -U finrag -d <目标库> < pg.dump`
   （注意 `-i`：dump 在 WSL 侧，容器看不到，必须走 stdin；不带 `-i` 时
   `podman exec` 会静默丢弃 stdin）。
-- **Qdrant**：`curl -X PUT --data-binary @<snapshot> http://127.0.0.1:6333/collections/<c>/snapshots/upload`
-  恢复整集合。
+- **Qdrant**：`curl -X PUT --data-binary @<snapshot> -H "api-key: $QDRANT_API_KEY" http://127.0.0.1:6333/collections/<c>/snapshots/upload`
+  恢复整集合（3b 起 Qdrant 强制鉴权，`QDRANT_API_KEY` 取自
+  `/root/finrag-secrets.env`；命令行引用变量而非明文落键）。
 - **Meili**：`curl -X POST -H "Authorization: Bearer $MEILI_MASTER_KEY" -H 'Content-Type: application/json' -d '{"path":"/meili_data/<dumpdir>"}' http://127.0.0.1:7700/dumps`
   （dump 先解出 tar.gz 放回 `finrag-meili-data` 卷内再导入）。
 - **Valkey**：停 `finrag-valkey.service` → 将解密出的 `dump.rdb` 经

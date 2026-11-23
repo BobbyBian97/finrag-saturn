@@ -32,6 +32,26 @@ if (-not $env:FINRAG_ENV_FILE -and (Test-Path $envFile)) {
     $env:FINRAG_ENV_FILE = $envFile
 }
 
+# WSL keepalive FIRST (WP-4 fix F5, 2026-11-21, drill record section 5.4-F5):
+# WSL2 shuts the whole distro down once the last wsl.exe client exits, which
+# kills Podman/MinIO inside Ubuntu-22.04. A hidden `sleep infinity` client
+# holds the distro open. Idempotent: skip when a holder process already
+# exists (same trick as data\run-minio.bat). Moved to the head of the chain
+# (before start-ollama) so the distro/systemd/Quadlet container startup
+# runs in PARALLEL with the Windows-side services - in the 2026-11-21
+# drill the keepalive ran last and the finrag-* containers only reached
+# Running ~90s after logon, on the A-clock critical path.
+$wslHolder = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" |
+    Where-Object { $_.CommandLine -like "*sleep infinity*" }
+if (-not $wslHolder) {
+    Start-Process -FilePath "wsl.exe" `
+        -ArgumentList @("-d", "Ubuntu-22.04", "-u", "root", "--", "sleep", "infinity") `
+        -WindowStyle Hidden
+    Write-Host "WSL keepalive started (Ubuntu-22.04)"
+} else {
+    Write-Host "WSL keepalive already running; nothing to do"
+}
+
 # Backing services: local Ollama LLM + FinRAG API (idempotent, detached).
 & (Join-Path $root "deploy\start-ollama.ps1")
 & (Join-Path $root "deploy\start-api.ps1") -Env $Env
@@ -95,21 +115,6 @@ if (Test-Path $startCaddy) {
     Write-Host "deploy\start-caddy.ps1 missing; Caddy edge not started"
 }
 
-# WSL keepalive: WSL2 shuts the whole distro down once the last wsl.exe
-# client exits, which kills Podman/MinIO inside Ubuntu-22.04. A hidden
-# `sleep infinity` client holds the distro open. Idempotent: skip when a
-# holder process already exists (same trick as data\run-minio.bat).
-$wslHolder = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" |
-    Where-Object { $_.CommandLine -like "*sleep infinity*" }
-if (-not $wslHolder) {
-    Start-Process -FilePath "wsl.exe" `
-        -ArgumentList @("-d", "Ubuntu-22.04", "-u", "root", "--", "sleep", "infinity") `
-        -WindowStyle Hidden
-    Write-Host "WSL keepalive started (Ubuntu-22.04)"
-} else {
-    Write-Host "WSL keepalive already running; nothing to do"
-}
-
 # Tunnel daemon: hidden background script (survives this shell, reconnects with
 # exponential backoff, rotates data\tunnel.log). start-tunnel.ps1 exits on its
 # own when a tunnel is already running, so repeated starts are safe.
@@ -118,3 +123,18 @@ Start-Process -FilePath "powershell.exe" `
                     "-File", (Join-Path $root "deploy\start-tunnel.ps1")) `
     -WorkingDirectory $root -WindowStyle Hidden
 Write-Host "Tunnel daemon started (deploy\start-tunnel.ps1); log: data\tunnel.log"
+
+# WP-2 b'' (2026-11-21) - warm-up hook, non-blocking. WP-4 fix F2
+# (2026-11-21): embedding CPU pinning and the LLM warm-up are unified in
+# start-warmup.ps1, which runs bge-m3 num_gpu=0 pinning right after the
+# API is ready, then the qwen generate warm-up behind a free-VRAM gate
+# (nvidia-smi, default >=4096 MiB; skips silently when another service
+# e.g. ComfyUI holds the card), then the final bge-m3 re-pin. Both models
+# stay resident (OLLAMA_MAX_LOADED_MODELS=2 from start-ollama.ps1, which
+# no longer warms anything itself). Evidence and ruling:
+# WP-2 b'' final ruling doc, 2026-11-21 (supersedes the earlier measured
+# rollback - the old thrash only happened when bge-m3 first claimed GPU).
+# Detached by contract: never waited on, exit code never checked; a
+# warm-up failure must never break the boot chain.
+Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile","-ExecutionPolicy","Bypass","-File",(Join-Path $root "deploy\start-warmup.ps1")) -WorkingDirectory $root -WindowStyle Hidden
+Write-Host "Warm-up started detached (deploy\start-warmup.ps1: embedding CPU pin + LLM warmup); log: data\ollama-llm-warmup.out.log"

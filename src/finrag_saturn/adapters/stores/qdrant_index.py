@@ -99,7 +99,7 @@ class QdrantIndex:
         # 用构造级超时兜底（须容忍演示环境 ~20s 级的创建/索引耗时）。
         admin = max(float(admin_timeout), float(timeout))
         # 3b：Qdrant 开启鉴权后必须持 API Key（空 = 引擎未启用鉴权，兼容
-        # 旧部署）；错钥/缺钥由服务端 401 拒绝 → 下方探测 fail-closed。
+        # 旧部署）；错钥/缺钥的请求被服务端 401 拒绝 → fail-closed 抛错。
         try:
             self._client = QdrantClient(
                 url=url, timeout=int(admin), api_key=api_key or None
