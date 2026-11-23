@@ -1,18 +1,15 @@
-"""问答端入口（Streamlit）：访问验证 + 登录身份 + 会话管理 + 引用溯源 + 拒答提示。
+"""问答端入口（Streamlit）：系统账号登录门禁 + 会话管理 + 引用溯源 + 拒答提示。
 
 所有数据仍经 REST API 获取；本文件只负责呈现层。
-身份（T0-3）：登录经 POST /api/v1/auth/login，token 仅存
-``st.session_state``（绝不写 Cookie）；未登录以匿名身份使用无 session 的
-单轮问答（仅公开级语料），不发送任何身份请求头。最外层 FINRAG_ACCESS_TOKEN
-共享访问门保留不变。
+最外层门禁即系统账号登录：经 POST /api/v1/auth/login 校验用户名/密码，
+成功后即进入问答界面；登录 token 仅存 ``st.session_state``（绝不写 Cookie）。
+未登录不进入问答界面；进入后侧栏只展示身份区与会话管理，不提供匿名通道。
 启动：
     python -m streamlit run src/finrag_saturn/ui/qa_app.py
 """
 from __future__ import annotations
 
-import hmac
 import html
-import os
 
 import streamlit as st
 
@@ -25,7 +22,6 @@ from finrag_saturn.ui.components.citations import render_citations
 from finrag_saturn.ui.stream_client import stream_ask
 
 _TEMP_SESSION_LABEL = "（临时对话 · 不保存）"
-_ACCESS_COOKIE = "finrag_access_token"
 _ASSISTANT_AVATAR = brand.app_icon_data_uri() or brand.mark_data_uri() or "🪐"
 
 _REASON_LABELS = {
@@ -58,24 +54,24 @@ _BUSY_CSS = """
   transform: translateX(-50%);
   z-index: 3;
   padding: 3px 11px;
-  border: 1px solid rgba(227, 179, 83, 0.3);
+  border: 1px solid light-dark(rgba(138, 97, 31, 0.3), rgba(227, 179, 83, 0.3));
   border-radius: var(--fs-radius-pill);
-  background: rgba(11, 18, 32, 0.92);
+  background: light-dark(rgba(255, 253, 247, 0.95), rgba(11, 18, 32, 0.92));
   color: var(--fs-gold-bright);
   font-size: 0.7rem;
   font-weight: 500;
   letter-spacing: 0.08em;
   white-space: nowrap;
-  box-shadow: 0 10px 28px -18px rgba(227, 179, 83, 0.85);
+  box-shadow: 0 10px 28px -18px light-dark(rgba(138, 97, 31, 0.35), rgba(227, 179, 83, 0.85));
   animation: fs-busy-breathe 1.6s ease-in-out infinite;
   pointer-events: none;
 }
 
 [data-testid="stChatInput"] {
   position: relative;
-  border-color: rgba(227, 179, 83, 0.5) !important;
-  box-shadow: 0 0 0 1px rgba(227, 179, 83, 0.16),
-    0 18px 44px -30px rgba(227, 179, 83, 0.75);
+  border-color: light-dark(rgba(138, 97, 31, 0.55), rgba(227, 179, 83, 0.5)) !important;
+  box-shadow: 0 0 0 1px light-dark(rgba(138, 97, 31, 0.18), rgba(227, 179, 83, 0.16)),
+    0 18px 44px -30px light-dark(rgba(138, 97, 31, 0.28), rgba(227, 179, 83, 0.75));
 }
 
 [data-testid="stChatInput"]::after {
@@ -88,11 +84,11 @@ _BUSY_CSS = """
   border-radius: 0 0 var(--fs-radius-card) var(--fs-radius-card);
   background: linear-gradient(
     90deg,
-    rgba(227, 179, 83, 0) 0%,
-    rgba(227, 179, 83, 0.85) 35%,
-    rgba(244, 214, 140, 0.95) 50%,
-    rgba(227, 179, 83, 0.85) 65%,
-    rgba(227, 179, 83, 0) 100%
+    light-dark(rgba(138, 97, 31, 0), rgba(227, 179, 83, 0)) 0%,
+    light-dark(rgba(138, 97, 31, 0.85), rgba(227, 179, 83, 0.85)) 35%,
+    light-dark(rgba(111, 75, 16, 0.95), rgba(244, 214, 140, 0.95)) 50%,
+    light-dark(rgba(138, 97, 31, 0.85), rgba(227, 179, 83, 0.85)) 65%,
+    light-dark(rgba(138, 97, 31, 0), rgba(227, 179, 83, 0)) 100%
   );
   background-size: 45% 100%;
   background-repeat: no-repeat;
@@ -110,8 +106,8 @@ _BUSY_CSS = """
 }
 
 [data-testid="stChatInput"] textarea::placeholder {
-  color: rgba(244, 214, 140, 0.72);
-  -webkit-text-fill-color: rgba(244, 214, 140, 0.72);
+  color: light-dark(rgba(111, 75, 16, 0.72), rgba(244, 214, 140, 0.72));
+  -webkit-text-fill-color: light-dark(rgba(111, 75, 16, 0.72), rgba(244, 214, 140, 0.72));
 }
 
 @keyframes fs-busy-scan {
@@ -120,8 +116,8 @@ _BUSY_CSS = """
 }
 
 @keyframes fs-busy-breathe {
-  0%, 100% { border-color: rgba(227, 179, 83, 0.22); }
-  50% { border-color: rgba(227, 179, 83, 0.55); }
+  0%, 100% { border-color: light-dark(rgba(138, 97, 31, 0.22), rgba(227, 179, 83, 0.22)); }
+  50% { border-color: light-dark(rgba(138, 97, 31, 0.55), rgba(227, 179, 83, 0.55)); }
 }
 
 @media (max-width: 900px) {
@@ -166,10 +162,10 @@ def _inject_busy_css() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 访问验证
+# 登录门禁
 # ---------------------------------------------------------------------------
-def _render_access_gate(expected: str) -> None:
-    """品牌化访问验证页：符号、说明与克制的表单，不呈现系统弹窗感。"""
+def _render_login_gate(settings: Settings) -> None:
+    """品牌化系统账号登录门禁：登录成功即进入问答，未登录不展示问答界面。"""
     _left, center, _right = st.columns([1, 1.15, 1])
     with center:
         with st.container(key="fs-gate"):
@@ -180,38 +176,40 @@ def _render_access_gate(expected: str) -> None:
                 '<h1 class="fs-gate__title">FinRAG '
                 '<span class="fs-gate__accent">Saturn</span></h1>'
                 '<p class="fs-gate__text">金融级可信问答 · 引用可溯源 · 私有化部署。'
-                "<br/>请输入管理员分配的访问令牌。</p>"
+                "<br/>请使用系统账号登录。</p>"
                 "</div>",
                 unsafe_allow_html=True,
                 anchors=False,
             )
-            error: str | None = None
-            with st.form("fs_access_form", border=False):
-                token = st.text_input(
-                    "访问令牌",
-                    type="password",
-                    placeholder="访问令牌",
+            with st.form("fs_login_form", border=False):
+                username = st.text_input(
+                    "用户名",
+                    placeholder="用户名",
                     label_visibility="collapsed",
+                    key="fs-gate-username",
+                )
+                password = st.text_input(
+                    "密码",
+                    type="password",
+                    placeholder="密码",
+                    label_visibility="collapsed",
+                    key="fs-gate-password",
                 )
                 submitted = st.form_submit_button(
-                    "进入问答", type="primary", width="stretch"
+                    "登录并进入", type="primary", width="stretch"
                 )
             if submitted:
-                value = token.strip()
-                if not value:
-                    error = "请输入访问令牌。"
-                elif hmac.compare_digest(value, expected):
-                    st.session_state["_token_ok"] = True
-                    _queue_access_cookie(value)
-                    st.rerun()
-                else:
-                    error = "令牌无效，请核对后重试。"
+                _submit_login(settings, username, password)
+            error = st.session_state.pop("_qa_login_error", None)
             if error:
                 st.markdown(
                     f'<div class="fs-gate__error" role="alert">'
-                    f"{html.escape(error)}</div>",
+                    f"{html.escape(str(error))}</div>",
                     unsafe_allow_html=True,
                 )
+            notice = st.session_state.get("_qa_login_notice")
+            if notice:
+                st.warning(str(notice))
             st.markdown(
                 '<div class="fs-gate__hint">本系统面向内部授权用户 · '
                 "请在可信网络中访问</div>",
@@ -219,39 +217,12 @@ def _render_access_gate(expected: str) -> None:
             )
 
 
-def _check_access_token() -> bool:
-    """访问令牌校验；未设置 FINRAG_ACCESS_TOKEN 时放行（纯本机开发）。"""
-    expected = os.environ.get("FINRAG_ACCESS_TOKEN", "").strip()
-    if not expected or st.session_state.get("_token_ok"):
+def _require_login(settings: Settings) -> bool:
+    """未登录时渲染登录门禁并阻断问答界面。"""
+    if _auth_token():
         return True
-    provided = str(st.query_params.get("token", "") or "").strip()
-    from_cookie = False
-    if not provided:
-        provided = browser_state.read_cookie(_ACCESS_COOKIE)
-        from_cookie = bool(provided)
-    if provided and hmac.compare_digest(provided, expected):
-        st.session_state["_token_ok"] = True
-        if not from_cookie:
-            _remember_access_token(provided)
-        return True
-    _render_access_gate(expected)
+    _render_login_gate(settings)
     return False
-
-
-def _remember_access_token(token: str) -> None:
-    """已验证的访问令牌写入会话 Cookie，刷新后无需再次输入。"""
-    browser_state.set_cookie(_ACCESS_COOKIE, token)
-
-
-def _queue_access_cookie(token: str) -> None:
-    """Cookie 写入排队到下一轮：st.rerun 会丢弃本轮已排队的元素。"""
-    st.session_state["_qa_access_cookie"] = token
-
-
-def _flush_access_cookie_op() -> None:
-    token = st.session_state.pop("_qa_access_cookie", None)
-    if token:
-        _remember_access_token(str(token))
 
 
 def _queue_scroll_bottom() -> None:
@@ -311,9 +282,10 @@ def _handle_logout(settings: Settings) -> None:
 
 
 def _submit_login(settings: Settings, username: str, password: str) -> None:
-    """登录表单回调：token 只写入 session_state；错误按 API 返回如实展示。"""
+    """登录回调（门禁与身份共用）：token 只写入 session_state；错误按 API 返回如实展示。"""
     name = username.strip()
     if not name or not password:
+        st.session_state.pop("_qa_login_notice", None)
         st.session_state["_qa_login_error"] = "请输入用户名和密码。"
         return
     status, payload = api_request(
@@ -348,6 +320,7 @@ def _submit_login(settings: Settings, username: str, password: str) -> None:
             st.session_state.sessions = sessions
         st.rerun()
         return
+    st.session_state.pop("_qa_login_notice", None)
     st.session_state["_qa_login_error"] = (
         api_error_message(payload) or "登录失败，请核对用户名与密码。"
     )
@@ -568,40 +541,6 @@ def _delete_session_zone(settings: Settings, token: str | None) -> None:
                 st.error(api_error_message(payload))
 
 
-def _render_login_zone(settings: Settings) -> None:
-    """未登录区块：用户名/口令登录表单 + 匿名能力说明。
-
-    token 只存 ``st.session_state``（绝不写 Cookie）；错误按 API 返回如实展示
-    （口令错误/锁定/角色不允许登录/须先改密）。
-    """
-    st.markdown('<div class="fs-side-label">登录</div>', unsafe_allow_html=True)
-    with st.form("fs_qa_login_form", border=False):
-        username = st.text_input(
-            "用户名",
-            placeholder="用户名",
-            key="fs-qa-login-username",
-            label_visibility="collapsed",
-        )
-        password = st.text_input(
-            "密码",
-            type="password",
-            placeholder="密码",
-            key="fs-qa-login-password",
-            label_visibility="collapsed",
-        )
-        submitted = st.form_submit_button("登录", type="primary", width="stretch")
-    if submitted:
-        _submit_login(settings, username, password)
-    login_error = st.session_state.get("_qa_login_error")
-    if login_error:
-        st.error(str(login_error))
-        st.session_state.pop("_qa_login_error", None)
-    login_notice = st.session_state.get("_qa_login_notice")
-    if login_notice:
-        st.warning(str(login_notice))
-    st.caption("匿名：仅公开级语料 · 单轮问答不保存历史")
-
-
 def _render_identity_zone(settings: Settings, auth: dict) -> None:
     """登录态区块：当前用户名/角色与退出按钮（T0-3 登录 UI）。"""
     st.markdown('<div class="fs-side-label">登录身份</div>', unsafe_allow_html=True)
@@ -618,49 +557,42 @@ def _render_identity_zone(settings: Settings, auth: dict) -> None:
 
 
 def _render_sidebar(settings: Settings) -> str | None:
-    """渲染侧栏并返回当前会话令牌（未登录返回 None，即匿名单轮问答）。"""
+    """渲染侧栏并返回当前会话令牌（登录后仅身份区与会话管理）。"""
     auth = _auth_state()
     token = _auth_token()
     with st.sidebar:
-        brand.render_compact_brand(subtitle="金融知识问答")
+        brand.render_compact_brand(subtitle="问答端 · 金融知识对话")
 
-        if token and auth:
-            _render_identity_zone(settings, auth)
-        else:
-            _render_login_zone(settings)
+        _render_identity_zone(settings, auth)
 
         st.markdown(
             '<div class="fs-side-label">会话</div>', unsafe_allow_html=True
         )
-        if not (token and auth):
-            st.caption("登录后可保存与管理会话历史。")
-            _render_current_session()
-        else:
-            col_new, col_refresh = st.columns(2)
-            with col_new:
-                if st.button(
-                    "新建",
-                    icon=":material/add:",
-                    width="stretch",
-                    help="创建一个可保留历史的会话",
-                ):
-                    _create_session(settings, token)
-            with col_refresh:
-                if st.button(
-                    "刷新",
-                    icon=":material/refresh:",
-                    type="tertiary",
-                    width="stretch",
-                    help="重新拉取会话列表",
-                ):
-                    _refresh_sessions(settings, token)
+        col_new, col_refresh = st.columns(2)
+        with col_new:
+            if st.button(
+                "新建",
+                icon=":material/add:",
+                width="stretch",
+                help="创建一个可保留历史的会话",
+            ):
+                _create_session(settings, token)
+        with col_refresh:
+            if st.button(
+                "刷新",
+                icon=":material/refresh:",
+                type="tertiary",
+                width="stretch",
+                help="重新拉取会话列表",
+            ):
+                _refresh_sessions(settings, token)
 
-            if st.session_state.sessions:
-                _session_picker(settings, token)
-            else:
-                st.caption("暂无历史会话 · 点击「刷新」加载，或「新建」开始")
-            _render_current_session()
-            _delete_session_zone(settings, token)
+        if st.session_state.sessions:
+            _session_picker(settings, token)
+        else:
+            st.caption("暂无历史会话 · 点击「刷新」加载，或「新建」开始")
+        _render_current_session()
+        _delete_session_zone(settings, token)
 
         st.divider()
         st.markdown(
@@ -775,11 +707,7 @@ def _session_title_from_prompt(prompt: str) -> str:
 
 
 def _submit_prompt(settings: Settings, token: str | None, prompt: str) -> None:
-    """默认对话首次提问时自动建立可恢复会话；显式临时对话除外。
-
-    匿名（未登录）没有会话能力：一律走无 session 的单轮问答，
-    不尝试创建会话（prod 下匿名会话端点会被 401 拒绝）。
-    """
+    """默认对话首次提问时自动建立可恢复会话；显式临时对话除外。"""
     if (
         token
         and st.session_state.get("session_id") is None
@@ -944,13 +872,11 @@ def main() -> None:
         initial_sidebar_state="auto",
     )
     theme.inject_theme()
-    _flush_access_cookie_op()
-
-    if not _check_access_token():
-        return
 
     settings = load_app_settings()
     _init_state()
+    if not _require_login(settings):
+        return
     _restore_from_query(settings)
     busy = bool(st.session_state.get("_qa_pending"))
     if busy:
@@ -961,7 +887,7 @@ def main() -> None:
         eyebrow="FINANCE · RETRIEVAL · ANSWERS",
         title_prefix="FinRAG",
         title_accent="Saturn",
-        tagline="分层知识 · 多级检索 · 可溯源问答",
+        tagline="问答端 · 分层知识 · 多级检索 · 可溯源问答",
         chips=("引用溯源", "拒答机制", "私有化合规"),
     )
     st.markdown(
@@ -994,4 +920,6 @@ def main() -> None:
         _submit_prompt(settings, token, prompt)
 
 
-main()
+# streamlit run 以 __main__ 执行本脚本；标准 guard 让测试可安全 import 本模块。
+if __name__ == "__main__":
+    main()

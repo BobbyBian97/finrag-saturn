@@ -1,9 +1,12 @@
-"""深空金环设计令牌与全局样式注入（问答端 / 管理端共用）。
+"""深空金环（暗）/ 晨光金环（亮）设计令牌与全局样式注入（问答端 / 管理端共用）。
 
 用法：
     st.set_page_config(...)
     theme.inject_theme()
 
+样式通过 CSS ``light-dark(亮色, 暗色)`` 跟随 Streamlit 双主题（主菜单
+System / Light / Dark）；``inject_theme()`` 在样式之后另注入同文档脚本，
+把 ``:root`` 与 body 下浮层的 ``color-scheme`` 同步到 App 当前主题。
 只使用 ``--fs-*`` 令牌，不引入额外调色板；品牌图形由
 ``finrag_saturn.ui.components.brand`` 负责 base64 内联。
 """
@@ -11,7 +14,11 @@ from __future__ import annotations
 
 import streamlit as st
 
+from finrag_saturn.ui.browser_state import run_script
+
 # 设计令牌：与 docs/设计规格书-深空金环.md 第 3 节一致。
+# 暗色为深空金环，亮色为晨光金环；CSS 中的 light-dark() 是唯一事实源，
+# 这两份字典仅作可读性参考与一致性对照。
 TOKENS: dict[str, str] = {
     "void": "#070C16",
     "night": "#0B1220",
@@ -27,27 +34,55 @@ TOKENS: dict[str, str] = {
     "danger": "#E57373",
 }
 
-_GLOBAL_CSS = """
-:root {
-  color-scheme: dark;
-  --fs-void: #070C16;
-  --fs-night: #0B1220;
-  --fs-surface: #111A2B;
-  --fs-surface-2: #162135;
-  --fs-text: #E8EDF7;
-  --fs-text-body: #D7DEEA;
-  --fs-muted: #93A0B8;
-  --fs-gold: #E3B353;
-  --fs-gold-bright: #F4D68C;
-  --fs-gold-deep: #B9852F;
-  --fs-ice: #8FB7D9;
-  --fs-danger: #E57373;
+TOKENS_LIGHT: dict[str, str] = {
+    "void": "#EFE9DD",
+    "night": "#FAF7F0",
+    "surface": "#FFFFFF",
+    "surface-2": "#FBF8F1",
+    "text": "#1B2434",
+    "text-body": "#33404F",
+    "muted": "#5A6575",
+    "gold": "#8A611F",
+    "gold-bright": "#6F4B10",
+    "gold-deep": "#A9781F",
+    "ice": "#2F5F8C",
+    "danger": "#B3261E",
+}
 
-  --fs-line: rgba(232, 237, 247, 0.08);
-  --fs-line-strong: rgba(232, 237, 247, 0.15);
-  --fs-gold-line: rgba(227, 179, 83, 0.20);
-  --fs-gold-soft: rgba(227, 179, 83, 0.07);
-  --fs-ice-soft: rgba(143, 183, 217, 0.08);
+_GLOBAL_CSS = """
+/* 从此刻起 CSS 同时支持浅色与深色；light-dark() 按元素文本的 color-scheme 解析 */
+:root { color-scheme: light dark; }
+
+/* .stApp 由 Streamlit Emotion 携带 color-scheme（随主菜单主题切换）；
+   绝不在 stApp 上覆盖它。令牌在 :root 与 stApp 上各声明一份：stApp 内按
+   App 主题解析，body 下浮层经主题同步脚本让 :root 与之保持一致。 */
+:root, [data-testid="stApp"] {
+  --fs-void: light-dark(#EFE9DD, #070C16);
+  --fs-night: light-dark(#FAF7F0, #0B1220);
+  --fs-surface: light-dark(#FFFFFF, #111A2B);
+  --fs-surface-2: light-dark(#FBF8F1, #162135);
+  --fs-text: light-dark(#1B2434, #E8EDF7);
+  --fs-text-body: light-dark(#33404F, #D7DEEA);
+  --fs-muted: light-dark(#5A6575, #93A0B8);
+  --fs-gold: light-dark(#8A611F, #E3B353);
+  --fs-gold-bright: light-dark(#6F4B10, #F4D68C);
+  --fs-gold-deep: light-dark(#A9781F, #B9852F);
+  --fs-ice: light-dark(#2F5F8C, #8FB7D9);
+  --fs-danger: light-dark(#B3261E, #E57373);
+
+  --fs-line: light-dark(rgba(27, 36, 52, 0.12), rgba(232, 237, 247, 0.08));
+  --fs-line-strong: light-dark(rgba(27, 36, 52, 0.22), rgba(232, 237, 247, 0.15));
+  --fs-gold-line: light-dark(rgba(138, 97, 31, 0.30), rgba(227, 179, 83, 0.20));
+  --fs-gold-soft: light-dark(rgba(169, 118, 31, 0.10), rgba(227, 179, 83, 0.07));
+  --fs-ice-soft: light-dark(rgba(47, 95, 140, 0.10), rgba(143, 183, 217, 0.08));
+
+  /* 功能色：主按钮渐变与文字、输入底、焦点环、文本选区 */
+  --fs-btn-primary-a: light-dark(#966818, #F4D68C);
+  --fs-btn-primary-b: light-dark(#7E5514, #E3B353);
+  --fs-btn-primary-ink: light-dark(#FFF9EC, #1A1204);
+  --fs-input-bg: light-dark(rgba(255, 255, 255, 0.92), rgba(8, 13, 23, 0.78));
+  --fs-focus-ring: light-dark(rgba(138, 97, 31, 0.65), rgba(227, 179, 83, 0.65));
+  --fs-selection-bg: light-dark(rgba(169, 118, 31, 0.25), rgba(227, 179, 83, 0.28));
 
   --fs-font-sans: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei",
     "Noto Sans SC", system-ui, sans-serif;
@@ -69,8 +104,16 @@ html, body, .stApp, [data-testid="stAppViewContainer"] {
 }
 .stApp {
   background:
-    radial-gradient(1100px 620px at 88% -12%, rgba(227, 179, 83, 0.13), transparent 62%),
-    radial-gradient(900px 560px at -10% 0%, rgba(143, 183, 217, 0.08), transparent 58%),
+    radial-gradient(
+      1100px 620px at 88% -12%,
+      light-dark(rgba(185, 133, 47, 0.10), rgba(227, 179, 83, 0.13)),
+      transparent 62%
+    ),
+    radial-gradient(
+      900px 560px at -10% 0%,
+      light-dark(rgba(47, 95, 140, 0.06), rgba(143, 183, 217, 0.08)),
+      transparent 58%
+    ),
     linear-gradient(180deg, var(--fs-night) 0%, var(--fs-void) 100%);
   background-attachment: fixed;
 }
@@ -123,8 +166,24 @@ html, body, .stApp, [data-testid="stAppViewContainer"] {
   white-space: nowrap;
   color: var(--fs-text);
 }
-/* 产品仅提供深色主题：隐藏主题切换器 */
-[data-testid="stThemeSwitcher"] { display: none; }
+/* 主题单选（System / Light / Dark）中文化：按钮内除图标外是裸文本，
+   图标 span 自带字号与尺寸，不受 font-size: 0 影响 */
+[data-testid="stMainMenuItem-theme-System"],
+[data-testid="stMainMenuItem-theme-Light"],
+[data-testid="stMainMenuItem-theme-Dark"] { font-size: 0; }
+[data-testid="stMainMenuItem-theme-System"]::after,
+[data-testid="stMainMenuItem-theme-Light"]::after,
+[data-testid="stMainMenuItem-theme-Dark"]::after {
+  font-family: var(--fs-font-sans);
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  color: var(--fs-text);
+}
+[data-testid="stMainMenuItem-theme-System"]::after { content: "跟随系统"; }
+[data-testid="stMainMenuItem-theme-Light"]::after { content: "浅色"; }
+[data-testid="stMainMenuItem-theme-Dark"]::after { content: "深色"; }
 [data-testid="stMainMenuPopover"] div:has(> .stMenuVersionCopyButton) > span {
   font-size: 0;
 }
@@ -141,6 +200,85 @@ html, body, .stApp, [data-testid="stAppViewContainer"] {
 /* 运行状态统一隐藏：加载反馈放在交互框上，与问答端一致 */
 [data-testid="stStatusWidget"] { display: none !important; }
 
+/* ---------- 全局加载交互 ---------- */
+/* Streamlit 在 App 根节点标记 script 运行态（running / notRunning），
+   纯 CSS 据此在顶部滑过一道主题色光带（管理端由 ADMIN_CSS 覆盖为冰蓝）。
+   延迟 0.22s 才显现：极快重跑不闪烁；接入轮询期间由页面自带状态卡呈现，
+   这里用 :has 抑制，避免每 2 秒闪一次。 */
+[data-testid="stApp"]::after {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 2147483000;
+  pointer-events: none;
+  opacity: 0;
+  background-image: linear-gradient(
+    90deg,
+    light-dark(rgba(138, 97, 31, 0), rgba(227, 179, 83, 0)) 0%,
+    light-dark(rgba(138, 97, 31, 0.9), rgba(227, 179, 83, 0.9)) 40%,
+    light-dark(rgba(111, 75, 16, 0.95), rgba(244, 214, 140, 0.95)) 50%,
+    light-dark(rgba(138, 97, 31, 0.9), rgba(227, 179, 83, 0.9)) 60%,
+    light-dark(rgba(138, 97, 31, 0), rgba(227, 179, 83, 0)) 100%
+  );
+  background-repeat: no-repeat;
+  background-size: 42% 100%;
+  box-shadow: 0 0 12px light-dark(rgba(138, 97, 31, 0.35), rgba(227, 179, 83, 0.4));
+  transition: opacity 0.12s ease;
+}
+[data-testid="stApp"][data-test-script-state="running"]::after {
+  opacity: 1;
+  transition: opacity 0.18s ease 0.22s;
+  animation: fs-global-loading 1.15s linear infinite;
+}
+[data-testid="stApp"]:has([class*="st-key-fs-stop-wait"])::after {
+  opacity: 0 !important;
+  animation: none !important;
+  transition: none !important;
+}
+@keyframes fs-global-loading {
+  0% { background-position: -45% 0; }
+  100% { background-position: 145% 0; }
+}
+
+/* 门禁提交中：卡片右上角状态药丸 + 按钮进度光标 */
+[data-testid="stApp"][data-test-script-state="running"] .st-key-fs-gate::before {
+  content: "正在提交…";
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  z-index: 3;
+  padding: 3px 10px;
+  border: 1px solid light-dark(rgba(138, 97, 31, 0.3), rgba(227, 179, 83, 0.3));
+  border-radius: var(--fs-radius-pill);
+  background: light-dark(rgba(255, 253, 247, 0.95), rgba(11, 18, 32, 0.92));
+  color: var(--fs-gold-bright);
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: fs-gate-busy 1.6s ease-in-out infinite;
+}
+[data-testid="stApp"][data-test-script-state="running"] .st-key-fs-gate
+  [data-testid="stFormSubmitButton"] button { cursor: progress; }
+@keyframes fs-gate-busy {
+  0%, 100% { border-color: light-dark(rgba(138, 97, 31, 0.22), rgba(227, 179, 83, 0.22)); }
+  50% { border-color: light-dark(rgba(138, 97, 31, 0.55), rgba(227, 179, 83, 0.55)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-testid="stApp"][data-test-script-state="running"]::after {
+    animation: none;
+    background-size: 100% 100%;
+  }
+  [data-testid="stApp"][data-test-script-state="running"] .st-key-fs-gate::before {
+    animation: none;
+  }
+}
+
 [data-testid="stMainBlockContainer"],
 .block-container {
   width: 100%;
@@ -149,7 +287,7 @@ html, body, .stApp, [data-testid="stAppViewContainer"] {
   margin: 0 auto;
 }
 
-::selection { background: rgba(227, 179, 83, 0.28); color: var(--fs-text); }
+::selection { background: var(--fs-selection-bg); color: var(--fs-text); }
 
 /* ---------- 字体与 Markdown ---------- */
 h1, h2, h3, h4, h5, h6 {
@@ -240,12 +378,12 @@ h1, h2, h3, h4, h5, h6 {
   border-radius: var(--fs-radius-hero);
   background: linear-gradient(
     135deg,
-    rgba(22, 33, 53, 0.92) 0%,
-    rgba(13, 21, 36, 0.76) 58%,
-    rgba(11, 18, 32, 0.62) 100%
+    light-dark(rgba(255, 253, 247, 0.96), rgba(22, 33, 53, 0.92)) 0%,
+    light-dark(rgba(253, 249, 240, 0.93), rgba(13, 21, 36, 0.76)) 58%,
+    light-dark(rgba(250, 244, 230, 0.90), rgba(11, 18, 32, 0.62)) 100%
   );
-  box-shadow: 0 28px 70px -38px rgba(0, 0, 0, 0.95),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: 0 28px 70px -38px light-dark(rgba(74, 57, 25, 0.18), rgba(0, 0, 0, 0.95)),
+    inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.90), rgba(255, 255, 255, 0.05));
 }
 .fs-hero::before,
 .fs-hero::after {
@@ -254,7 +392,7 @@ h1, h2, h3, h4, h5, h6 {
   right: -120px;
   width: 560px;
   height: 190px;
-  border: 1px solid rgba(227, 179, 83, 0.16);
+  border: 1px solid light-dark(rgba(138, 97, 31, 0.16), rgba(227, 179, 83, 0.16));
   border-radius: 50%;
   transform: rotate(-14deg);
   pointer-events: none;
@@ -266,7 +404,9 @@ h1, h2, h3, h4, h5, h6 {
   flex: 0 0 auto;
   width: 112px;
   height: 112px;
-  filter: drop-shadow(0 14px 26px rgba(227, 179, 83, 0.14));
+  filter: drop-shadow(
+    0 14px 26px light-dark(rgba(138, 97, 31, 0.16), rgba(227, 179, 83, 0.14))
+  );
 }
 .fs-hero__mark--fallback {
   display: inline-flex;
@@ -317,7 +457,7 @@ h1, h2, h3, h4, h5, h6 {
 }
 .fs-chip {
   padding: 6px 11px;
-  border: 1px solid rgba(227, 179, 83, 0.25);
+  border: 1px solid light-dark(rgba(138, 97, 31, 0.26), rgba(227, 179, 83, 0.25));
   border-radius: var(--fs-radius-pill);
   background: var(--fs-gold-soft);
   color: var(--fs-gold-bright);
@@ -362,17 +502,18 @@ h1, h2, h3, h4, h5, h6 {
 
 /* 访问验证卡片 */
 .st-key-fs-gate {
+  position: relative;
   margin-top: clamp(0.5rem, 9vh, 6rem);
   padding: 2.2rem 2rem 1.6rem;
   border: 1px solid var(--fs-gold-line);
   border-radius: var(--fs-radius-hero);
   background: linear-gradient(
     160deg,
-    rgba(22, 33, 53, 0.94) 0%,
-    rgba(9, 15, 27, 0.86) 100%
+    light-dark(rgba(255, 253, 247, 0.97), rgba(22, 33, 53, 0.94)) 0%,
+    light-dark(rgba(250, 244, 230, 0.92), rgba(9, 15, 27, 0.86)) 100%
   );
-  box-shadow: 0 32px 80px -40px rgba(0, 0, 0, 0.95),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  box-shadow: 0 32px 80px -40px light-dark(rgba(74, 57, 25, 0.20), rgba(0, 0, 0, 0.95)),
+    inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.90), rgba(255, 255, 255, 0.04));
 }
 .fs-gate { text-align: center; }
 .fs-gate__mark {
@@ -380,7 +521,9 @@ h1, h2, h3, h4, h5, h6 {
   width: 96px;
   height: 96px;
   margin: 0 auto 14px;
-  filter: drop-shadow(0 12px 24px rgba(227, 179, 83, 0.16));
+  filter: drop-shadow(
+    0 12px 24px light-dark(rgba(138, 97, 31, 0.16), rgba(227, 179, 83, 0.16))
+  );
 }
 .st-key-fs-gate [data-testid="stForm"] {
   padding: 0;
@@ -419,10 +562,10 @@ h1, h2, h3, h4, h5, h6 {
 .fs-gate__error {
   margin-top: 0.8rem;
   padding: 0.55rem 0.8rem;
-  border: 1px solid rgba(229, 115, 115, 0.28);
+  border: 1px solid light-dark(rgba(179, 38, 30, 0.28), rgba(229, 115, 115, 0.28));
   border-left: 2px solid var(--fs-danger);
   border-radius: 10px;
-  background: rgba(229, 115, 115, 0.07);
+  background: light-dark(rgba(179, 38, 30, 0.07), rgba(229, 115, 115, 0.07));
   color: var(--fs-danger);
   font-size: 0.82rem;
   text-align: left;
@@ -440,21 +583,21 @@ h1, h2, h3, h4, h5, h6 {
 [data-testid="stBaseButton-primary"],
 [data-testid="stBaseButton-primaryFormSubmit"] {
   border: 0;
-  background: linear-gradient(135deg, var(--fs-gold-bright), var(--fs-gold));
-  color: #1A1204;
+  background: linear-gradient(135deg, var(--fs-btn-primary-a), var(--fs-btn-primary-b));
+  color: var(--fs-btn-primary-ink);
   border-radius: 11px;
   font-weight: 600;
-  box-shadow: 0 12px 28px -16px rgba(227, 179, 83, 0.85);
+  box-shadow: 0 12px 28px -16px light-dark(rgba(138, 97, 31, 0.35), rgba(227, 179, 83, 0.85));
   transition: transform var(--fs-ease), box-shadow var(--fs-ease),
     background var(--fs-ease);
 }
 [data-testid="stBaseButton-primary"] p,
-[data-testid="stBaseButton-primaryFormSubmit"] p { color: #1A1204; }
+[data-testid="stBaseButton-primaryFormSubmit"] p { color: var(--fs-btn-primary-ink); }
 [data-testid="stBaseButton-primary"]:hover,
 [data-testid="stBaseButton-primaryFormSubmit"]:hover {
-  color: #1A1204;
+  color: var(--fs-btn-primary-ink);
   transform: translateY(-1px);
-  box-shadow: 0 16px 30px -14px rgba(227, 179, 83, 0.9);
+  box-shadow: 0 16px 30px -14px light-dark(rgba(138, 97, 31, 0.42), rgba(227, 179, 83, 0.9));
 }
 [data-testid="stBaseButton-primary"]:active,
 [data-testid="stBaseButton-primaryFormSubmit"]:active { transform: translateY(0); }
@@ -462,7 +605,7 @@ h1, h2, h3, h4, h5, h6 {
 [data-testid="stBaseButton-secondary"],
 [data-testid="stBaseButton-secondaryFormSubmit"] {
   border: 1px solid var(--fs-line-strong);
-  background: rgba(22, 33, 53, 0.6);
+  background: light-dark(rgba(255, 255, 255, 0.72), rgba(22, 33, 53, 0.6));
   color: var(--fs-text);
   border-radius: 11px;
   font-weight: 500;
@@ -473,7 +616,7 @@ h1, h2, h3, h4, h5, h6 {
 [data-testid="stBaseButton-secondaryFormSubmit"] p { color: inherit; }
 [data-testid="stBaseButton-secondary"]:hover,
 [data-testid="stBaseButton-secondaryFormSubmit"]:hover {
-  border-color: rgba(227, 179, 83, 0.45);
+  border-color: light-dark(rgba(138, 97, 31, 0.45), rgba(227, 179, 83, 0.45));
   color: var(--fs-gold-bright);
   background: var(--fs-gold-soft);
 }
@@ -501,13 +644,13 @@ h1, h2, h3, h4, h5, h6 {
 .st-key-fs-delete-popover button { color: var(--fs-muted); }
 .st-key-fs-delete-popover button:hover { color: var(--fs-danger); }
 .st-key-fs-delete-confirm-button button {
-  border: 1px solid rgba(229, 115, 115, 0.38);
-  background: rgba(229, 115, 115, 0.07);
+  border: 1px solid light-dark(rgba(179, 38, 30, 0.38), rgba(229, 115, 115, 0.38));
+  background: light-dark(rgba(179, 38, 30, 0.07), rgba(229, 115, 115, 0.07));
   color: var(--fs-danger);
 }
 .st-key-fs-delete-confirm-button button:hover {
-  border-color: rgba(229, 115, 115, 0.6);
-  background: rgba(229, 115, 115, 0.12);
+  border-color: light-dark(rgba(179, 38, 30, 0.6), rgba(229, 115, 115, 0.6));
+  background: light-dark(rgba(179, 38, 30, 0.12), rgba(229, 115, 115, 0.12));
   color: var(--fs-danger);
 }
 .st-key-fs-delete-confirm-button button p { color: inherit; }
@@ -523,13 +666,13 @@ h1, h2, h3, h4, h5, h6 {
 [data-testid="stForm"] {
   border: 1px solid var(--fs-line);
   border-radius: var(--fs-radius-card);
-  background: rgba(17, 26, 43, 0.45);
+  background: light-dark(rgba(255, 253, 247, 0.82), rgba(17, 26, 43, 0.45));
   padding: 1.15rem;
 }
 [data-baseweb="input"],
 [data-baseweb="textarea"],
 [data-baseweb="select"] > div {
-  background: rgba(8, 13, 23, 0.78) !important;
+  background: var(--fs-input-bg) !important;
   border-color: var(--fs-line-strong) !important;
   border-radius: var(--fs-radius-control) !important;
   color: var(--fs-text) !important;
@@ -537,8 +680,8 @@ h1, h2, h3, h4, h5, h6 {
 [data-baseweb="input"]:focus-within,
 [data-baseweb="textarea"]:focus-within,
 [data-baseweb="select"] > div:focus-within {
-  border-color: rgba(227, 179, 83, 0.55) !important;
-  box-shadow: 0 0 0 1px rgba(227, 179, 83, 0.22);
+  border-color: light-dark(rgba(138, 97, 31, 0.55), rgba(227, 179, 83, 0.55)) !important;
+  box-shadow: 0 0 0 1px light-dark(rgba(138, 97, 31, 0.22), rgba(227, 179, 83, 0.22));
 }
 [data-testid="stTextInput"] input,
 [data-testid="stNumberInput"] input,
@@ -546,8 +689,13 @@ h1, h2, h3, h4, h5, h6 {
   color: var(--fs-text);
   font-family: var(--fs-font-sans);
 }
+/* 显式 opacity: 1：Firefox 默认给 placeholder 加 0.54 透明度，
+   把 muted 压到约 2.9:1；这里覆盖 UA 样式，保证 AA */
 [data-testid="stTextInput"] input::placeholder,
-[data-testid="stTextArea"] textarea::placeholder { color: var(--fs-muted); }
+[data-testid="stTextArea"] textarea::placeholder {
+  color: var(--fs-muted);
+  opacity: 1;
+}
 [data-testid="stWidgetLabel"] p {
   color: var(--fs-muted);
   font-size: 0.78rem;
@@ -600,7 +748,11 @@ h1, h2, h3, h4, h5, h6 {
   padding: 0.8rem 0.95rem;
   border: 1px solid var(--fs-line);
   border-radius: var(--fs-radius-card);
-  background: linear-gradient(160deg, rgba(22, 33, 53, 0.8), rgba(12, 20, 34, 0.7));
+  background: linear-gradient(
+    160deg,
+    light-dark(rgba(255, 253, 247, 0.92), rgba(22, 33, 53, 0.8)),
+    light-dark(rgba(250, 244, 230, 0.84), rgba(12, 20, 34, 0.7))
+  );
 }
 [data-testid="stMetricLabel"] p {
   color: var(--fs-muted);
@@ -619,7 +771,7 @@ h1, h2, h3, h4, h5, h6 {
 [data-testid="stExpander"] {
   border: 1px solid var(--fs-line);
   border-radius: var(--fs-radius-card);
-  background: rgba(17, 26, 43, 0.55);
+  background: light-dark(rgba(255, 255, 255, 0.72), rgba(17, 26, 43, 0.55));
 }
 [data-testid="stExpander"] details { border: 0; background: transparent; }
 [data-testid="stExpander"] summary { color: var(--fs-text); }
@@ -628,7 +780,7 @@ h1, h2, h3, h4, h5, h6 {
   border: 1px solid var(--fs-line);
   border-left-width: 2px;
   border-radius: var(--fs-radius-card);
-  background: rgba(17, 26, 43, 0.7);
+  background: light-dark(rgba(255, 253, 247, 0.9), rgba(17, 26, 43, 0.7));
 }
 [data-testid="stAlertContainer"] { background: transparent !important; }
 [data-testid="stAlert"]:has([data-testid="stAlertContentInfo"]) {
@@ -642,9 +794,9 @@ h1, h2, h3, h4, h5, h6 {
   border-left-color: var(--fs-danger);
 }
 [data-testid="stFileUploaderDropzone"] {
-  border: 1px dashed rgba(227, 179, 83, 0.35);
+  border: 1px dashed light-dark(rgba(138, 97, 31, 0.35), rgba(227, 179, 83, 0.35));
   border-radius: var(--fs-radius-card);
-  background: rgba(227, 179, 83, 0.035);
+  background: light-dark(rgba(169, 118, 31, 0.05), rgba(227, 179, 83, 0.035));
 }
 [data-testid="stPopoverBody"] {
   background: var(--fs-surface);
@@ -670,7 +822,7 @@ h1, h2, h3, h4, h5, h6 {
   padding: 0.6rem 0.95rem;
   border: 1px solid var(--fs-line);
   border-radius: var(--fs-radius-card);
-  background: rgba(143, 183, 217, 0.055);
+  background: light-dark(rgba(47, 95, 140, 0.07), rgba(143, 183, 217, 0.055));
 }
 [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"])
   [data-testid="stChatMessageAvatarUser"] { display: none; }
@@ -689,14 +841,17 @@ h1, h2, h3, h4, h5, h6 {
 [data-testid="stChatInput"] {
   border: 1px solid var(--fs-line-strong);
   border-radius: var(--fs-radius-card);
-  background: rgba(8, 13, 23, 0.85);
+  background: light-dark(rgba(255, 255, 255, 0.90), rgba(8, 13, 23, 0.85));
 }
 [data-testid="stChatInput"]:focus-within {
-  border-color: rgba(227, 179, 83, 0.5);
-  box-shadow: 0 0 0 1px rgba(227, 179, 83, 0.2);
+  border-color: light-dark(rgba(138, 97, 31, 0.50), rgba(227, 179, 83, 0.5));
+  box-shadow: 0 0 0 1px light-dark(rgba(138, 97, 31, 0.20), rgba(227, 179, 83, 0.2));
 }
 [data-testid="stChatInput"] textarea { color: var(--fs-text); }
-[data-testid="stChatInput"] textarea::placeholder { color: var(--fs-muted); }
+[data-testid="stChatInput"] textarea::placeholder {
+  color: var(--fs-muted);
+  opacity: 1;
+}
 [data-testid="stChatInputSubmitButton"] {
   color: var(--fs-gold-bright);
   border-radius: 10px;
@@ -713,9 +868,9 @@ h1, h2, h3, h4, h5, h6 {
 [data-testid="stBottom"] {
   background: linear-gradient(
     180deg,
-    rgba(7, 12, 22, 0) 0%,
-    rgba(7, 12, 22, 0.86) 38%,
-    var(--fs-void) 100%
+    light-dark(rgba(250, 247, 240, 0), rgba(7, 12, 22, 0)) 0%,
+    light-dark(rgba(250, 247, 240, 0.9), rgba(7, 12, 22, 0.86)) 38%,
+    light-dark(#FAF7F0, var(--fs-void)) 100%
   );
 }
 [data-testid="stBottomBlockContainer"] {
@@ -741,7 +896,7 @@ h1, h2, h3, h4, h5, h6 {
   height: 5px;
   border-radius: 50%;
   background: var(--fs-gold);
-  box-shadow: 0 0 0 3px rgba(227, 179, 83, 0.12);
+  box-shadow: 0 0 0 3px light-dark(rgba(138, 97, 31, 0.14), rgba(227, 179, 83, 0.12));
 }
 .fs-answer-head__brand {
   color: var(--fs-gold);
@@ -764,8 +919,8 @@ h1, h2, h3, h4, h5, h6 {
   border-radius: var(--fs-radius-card);
   background: linear-gradient(
     135deg,
-    rgba(143, 183, 217, 0.07) 0%,
-    rgba(11, 18, 32, 0.6) 100%
+    light-dark(rgba(47, 95, 140, 0.08), rgba(143, 183, 217, 0.07)) 0%,
+    light-dark(rgba(255, 253, 247, 0.92), rgba(11, 18, 32, 0.6)) 100%
   );
 }
 .fs-refusal__head {
@@ -782,7 +937,7 @@ h1, h2, h3, h4, h5, h6 {
   justify-content: center;
   width: 18px;
   height: 18px;
-  border: 1px solid rgba(143, 183, 217, 0.4);
+  border: 1px solid light-dark(rgba(47, 95, 140, 0.42), rgba(143, 183, 217, 0.4));
   border-radius: 50%;
   color: var(--fs-ice);
   font-size: 0.72rem;
@@ -791,7 +946,7 @@ h1, h2, h3, h4, h5, h6 {
 .fs-refusal__tag {
   margin-left: auto;
   padding: 2px 9px;
-  border: 1px solid rgba(143, 183, 217, 0.32);
+  border: 1px solid light-dark(rgba(47, 95, 140, 0.36), rgba(143, 183, 217, 0.32));
   border-radius: var(--fs-radius-pill);
   color: var(--fs-ice);
   font-size: 0.66rem;
@@ -848,7 +1003,7 @@ h1, h2, h3, h4, h5, h6 {
   padding: 0.55rem 1rem;
   border: 1px solid var(--fs-line-strong);
   border-radius: var(--fs-radius-pill);
-  background: rgba(17, 26, 43, 0.55);
+  background: light-dark(rgba(255, 255, 255, 0.72), rgba(17, 26, 43, 0.55));
   color: var(--fs-text-body);
   font-weight: 500;
   text-align: left;
@@ -864,7 +1019,7 @@ h1, h2, h3, h4, h5, h6 {
   text-align: left;
 }
 .st-key-fs-suggestions [data-testid="stBaseButton-secondary"]:hover {
-  border-color: rgba(227, 179, 83, 0.45);
+  border-color: light-dark(rgba(138, 97, 31, 0.45), rgba(227, 179, 83, 0.45));
   background: var(--fs-gold-soft);
   color: var(--fs-gold-bright);
 }
@@ -888,12 +1043,12 @@ h1, h2, h3, h4, h5, h6 {
 [class*="st-key-fs-cite-"] {
   padding: 0.8rem 1rem 0.45rem;
   margin-bottom: 8px;
-  border-left: 2px solid rgba(227, 179, 83, 0.7);
+  border-left: 2px solid light-dark(rgba(138, 97, 31, 0.75), rgba(227, 179, 83, 0.7));
   border-radius: var(--fs-radius-card);
   background: linear-gradient(
     135deg,
-    rgba(17, 26, 43, 0.92) 0%,
-    rgba(7, 12, 22, 0.74) 100%
+    light-dark(rgba(255, 253, 247, 0.96), rgba(17, 26, 43, 0.92)) 0%,
+    light-dark(rgba(250, 244, 230, 0.90), rgba(7, 12, 22, 0.74)) 100%
   );
 }
 .fs-cite__meta {
@@ -909,9 +1064,9 @@ h1, h2, h3, h4, h5, h6 {
   justify-content: center;
   min-width: 1.75rem;
   padding: 0.08rem 0.45rem;
-  border: 1px solid rgba(227, 179, 83, 0.35);
+  border: 1px solid light-dark(rgba(138, 97, 31, 0.4), rgba(227, 179, 83, 0.35));
   border-radius: 8px;
-  background: rgba(227, 179, 83, 0.14);
+  background: light-dark(rgba(138, 97, 31, 0.12), rgba(227, 179, 83, 0.14));
   color: var(--fs-gold-bright);
   font-family: var(--fs-font-mono);
   font-size: 0.76rem;
@@ -951,7 +1106,7 @@ h1, h2, h3, h4, h5, h6 {
 [data-testid="stCode"] {
   border: 1px solid var(--fs-line);
   border-radius: 10px;
-  background: rgba(7, 12, 22, 0.65);
+  background: light-dark(rgba(27, 36, 52, 0.05), rgba(7, 12, 22, 0.65));
 }
 [data-testid="stCode"] pre {
   background: transparent !important;
@@ -990,8 +1145,8 @@ h1, h2, h3, h4, h5, h6 {
   border-radius: var(--fs-radius-control);
   background: linear-gradient(
     135deg,
-    rgba(22, 33, 53, 0.82) 0%,
-    rgba(11, 18, 32, 0.55) 100%
+    light-dark(rgba(255, 253, 247, 0.90), rgba(22, 33, 53, 0.82)) 0%,
+    light-dark(rgba(250, 244, 230, 0.82), rgba(11, 18, 32, 0.55)) 100%
   );
 }
 .fs-session-current__dot {
@@ -1001,7 +1156,7 @@ h1, h2, h3, h4, h5, h6 {
   margin-top: 0.42rem;
   border-radius: 50%;
   background: var(--fs-gold);
-  box-shadow: 0 0 0 3px rgba(227, 179, 83, 0.14);
+  box-shadow: 0 0 0 3px light-dark(rgba(138, 97, 31, 0.16), rgba(227, 179, 83, 0.14));
 }
 .fs-session-current--temp .fs-session-current__dot {
   background: var(--fs-muted);
@@ -1061,7 +1216,7 @@ h1, h2, h3, h4, h5, h6 {
 
 /* ---------- 焦点与滚动条 ---------- */
 :where(button, [role="button"], a, input, textarea, [role="tab"], summary):focus-visible {
-  outline: 2px solid rgba(227, 179, 83, 0.65);
+  outline: 2px solid var(--fs-focus-ring);
   outline-offset: 2px;
 }
 
@@ -1070,23 +1225,24 @@ h1, h2, h3, h4, h5, h6 {
   overflow-y: auto;
   scrollbar-width: auto;
   scrollbar-gutter: stable;
-  scrollbar-color: rgba(227, 179, 83, 0.62) rgba(232, 237, 247, 0.07);
+  scrollbar-color: light-dark(rgba(138, 97, 31, 0.55), rgba(227, 179, 83, 0.62))
+    light-dark(rgba(27, 36, 52, 0.08), rgba(232, 237, 247, 0.07));
 }
 [data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar {
   width: 12px;
   height: 12px;
 }
 [data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar-track {
-  background: rgba(232, 237, 247, 0.06);
+  background: light-dark(rgba(27, 36, 52, 0.08), rgba(232, 237, 247, 0.06));
 }
 [data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar-thumb {
   border: 3px solid transparent;
   border-radius: var(--fs-radius-pill);
-  background: rgba(227, 179, 83, 0.62);
+  background: light-dark(rgba(138, 97, 31, 0.55), rgba(227, 179, 83, 0.62));
   background-clip: padding-box;
 }
 [data-testid="stAppScrollToBottomContainer"]::-webkit-scrollbar-thumb:hover {
-  background: rgba(244, 214, 140, 0.9);
+  background: light-dark(rgba(110, 75, 16, 0.85), rgba(244, 214, 140, 0.9));
   background-clip: padding-box;
 }
 
@@ -1096,14 +1252,18 @@ h1, h2, h3, h4, h5, h6 {
 ::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   border-radius: var(--fs-radius-pill);
-  background: rgba(147, 160, 184, 0.45);
+  background: light-dark(rgba(90, 101, 117, 0.45), rgba(147, 160, 184, 0.45));
   background-clip: padding-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(227, 179, 83, 0.55);
+  background: light-dark(rgba(110, 75, 16, 0.85), rgba(227, 179, 83, 0.55));
   background-clip: padding-box;
 }
-* { scrollbar-width: thin; scrollbar-color: rgba(147, 160, 184, 0.42) transparent; }
+* {
+  scrollbar-width: thin;
+  scrollbar-color: light-dark(rgba(90, 101, 117, 0.42), rgba(147, 160, 184, 0.42))
+    transparent;
+}
 
 /* ---------- 响应式 ---------- */
 @media (max-width: 900px) {
@@ -1159,6 +1319,61 @@ h1, h2, h3, h4, h5, h6 {
 """
 
 
+# 主题同步脚本：light-dark() 在 .stApp 内按 Streamlit 设置的 color-scheme 解析；
+# :root 与 body 下的浮层（popover/menu 等）需要同一 color-scheme，否则会退回系统
+# 偏好、出现强制定色。脚本读取 stApp 计算后的 color-scheme 并写到 documentElement，
+# 并用 MutationObserver 跟随主菜单主题切换。第一个 <style> 隐藏承载脚本的容器。
+# 长行按字符边界折为相邻字符串（拼接结果与原脚本逐字一致）。
+_THEME_SYNC_SCRIPT = (
+    """<style>[data-testid="stElementContainer"]:has([data-testid="stHtml"] """
+    """script[data-fs-theme-sync]){display:none;}</style>
+<script data-fs-theme-sync="1">
+(function () {
+  function apply() {
+    var app = document.querySelector('[data-testid="stApp"]');
+    if (!app) return false;
+    var cs = window.getComputedStyle(app).colorScheme || '';
+    var mode = cs.indexOf('light') !== -1 && cs.indexOf('dark') === -1
+      ? 'light'
+      : cs.indexOf('dark') !== -1
+        ? 'dark'
+        : (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)')"""
+    """.matches ? 'light' : 'dark');
+    document.documentElement.style.colorScheme = mode;
+    document.documentElement.setAttribute('data-fs-theme', mode);
+    return true;
+  }
+  if (!apply()) {
+    var tries = 0;
+    var timer = window.setInterval(function () {
+      if (apply() || ++tries > 40) window.clearInterval(timer);
+    }, 100);
+  }
+  if (window.__fsThemeSync) { return; }
+  window.__fsThemeSync = apply;
+  (function install() {
+    var app = document.querySelector('[data-testid="stApp"]');
+    if (!app) { window.setTimeout(install, 100); return; }
+    new MutationObserver(apply).observe(app, { attributes: true,"""
+    """ attributeFilter: ['class', 'style'] });
+    if (window.matchMedia) {
+      var mq = window.matchMedia('(prefers-color-scheme: light)');
+      if (mq.addEventListener) { mq.addEventListener('change', function () { """
+    """window.setTimeout(apply, 0); }); }
+    }
+  })();
+})();
+</script>
+"""
+)
+
+
 def inject_theme() -> None:
-    """在 ``st.set_page_config`` 之后调用，注入深空金环全局样式。"""
+    """在 ``st.set_page_config`` 之后调用：注入深/浅双主题全局样式与主题同步脚本。
+
+    样式以 ``light-dark(亮, 暗)`` 跟随 App 当前主题；随后注入的同文档脚本把
+    ``:root`` 与 body 下浮层的 ``color-scheme`` 同步为 App 主题，保证浮层
+    （主菜单、下拉、popover）与主画布配色一致。
+    """
     st.markdown(f"<style>{_GLOBAL_CSS}</style>", unsafe_allow_html=True)
+    run_script(_THEME_SYNC_SCRIPT)
