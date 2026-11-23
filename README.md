@@ -1,301 +1,384 @@
-# FinRAG-Saturn
+<p align="center">
+  <img src="assets/brand/saturn-app-icon-128.png" width="92" alt="FinRAG-Saturn 土星环图标">
+</p>
 
-企业级金融检索增强生成（RAG）系统：金融级可信问答——引用溯源 · 拒答机制 · 私有化合规 · 评测体系。
+<h1 align="center">FinRAG-Saturn</h1>
 
-设计依据：`docs/开发架构设计及功能设计书-企业级金融RAG.md`（FRS-RA-003）。
-当前阶段：一期功能已点亮（F-01~F-11，里程碑 M1~M3）；评测（F-12）仍为二期占位（501）。
+<p align="center">
+  <strong>金融 RAG 问答引擎</strong><br>
+  让每一个金融答案，都能回到原文的那一行。
+</p>
 
-## 一期能力
+<p align="center"><sub>FINANCE · RETRIEVAL · ANSWERS</sub></p>
 
-| 功能 | 说明 |
+<p align="center">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white">
+  <img alt="Streamlit" src="https://img.shields.io/badge/UI-Streamlit-FF4B4B?logo=streamlit&logoColor=white">
+  <img alt="License" src="https://img.shields.io/badge/License-Proprietary-B08D57">
+</p>
+
+<p align="center">
+  <strong>简体中文</strong> · <a href="README.en.md">English</a>
+</p>
+
+---
+
+**FinRAG-Saturn** 是面向财报、研报、公告与监管文件的检索增强生成（RAG）系统。它把「引用溯源、无据拒答、私有化合规、全链路可观测」做成系统能力，而不是提示词里的软约束：每个结论都能回到原文的页码与片段，检索不到依据时明确拒答，账号、审计、模型与存储全部可在内网闭环。
+
+> **为什么叫 Saturn？** 土星的行星环，是一层层环绕核心的语料；多级检索像轨道，把答案精确送回它出发的那一行原文。
+
+## 目录
+
+- [界面预览](#界面预览)
+- [核心能力](#核心能力)
+- [系统架构](#系统架构)
+- [快速开始](#快速开始)
+- [默认用户与权限](#默认用户与权限)
+- [使用指南](#使用指南)
+- [配置说明](#配置说明)
+- [部署与运维](#部署与运维)
+- [路线图](#路线图)
+- [项目结构](#项目结构)
+- [开发与测试](#开发与测试)
+- [文档](#文档)
+- [安全说明](#安全说明)
+- [License](#license)
+
+## 界面预览
+
+### 问答端 · 引用溯源与拒答
+
+回答中的 `[1]`、`[2]` 与引用卡片一一对应，可展开原文片段；语料没有依据时显示「未生成回答」，并给出原因与下一步建议。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/qa-citations-dark.png">
+    <img src="assets/screenshots/qa-citations-light.png" alt="问答端：回答带 [n] 引用，无依据时明确拒答" width="100%">
+  </picture>
+</p>
+
+| 问答端 · 开始提问 | 管理端 · 文档接入 |
+| :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/qa-home-dark.png"><img src="assets/screenshots/qa-home-light.png" alt="问答端首页：会话侧栏与推荐问题" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/admin-ingest-dark.png"><img src="assets/screenshots/admin-ingest-light.png" alt="管理端：文档接入、语料库与数据分级" width="100%"></picture> |
+
+### 管理端 · 链路监控
+
+每个问答请求从 HTTP 入口、鉴权、BM25/向量召回、RRF、重排到生成与引用，逐阶段可回放；只记录结构与耗时，不记录问题与答案正文。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/admin-monitor-dark.png">
+    <img src="assets/screenshots/admin-monitor-light.png" alt="管理端：问答全链路监控与阶段瀑布" width="100%">
+  </picture>
+</p>
+
+## 核心能力
+
+| 模块 | 能力 |
 | --- | --- |
-| F-01/F-02 文档接入 | pdf/docx/html/xlsx/csv/txt/md（OFD 明确报错）；块级切片 + 句读边界 + 表格整体保留 |
-| F-03 索引 | SQLite 持久化 + BM25（中文双字切分）+ numpy 余弦向量，支持增量/删除/全量重建 |
-| F-04/F-05 检索 | BM25 + 向量双路召回，RRF 融合；可选外部重排（未启用时按融合序截断） |
-| F-06/F-08 生成 | 定界资料提示词、[n] 引用对齐、三条件拒答；拒答不入引用 |
-| F-07 会话 | 会话列表/追问/历史，历史注入生成上下文（条数可配） |
-| F-09 语料管理 | 文档列表/状态/删除、解析质量报告、索引统计与重建 |
-| F-10/F-11 安全 | 登录认证与会话、口令策略、三员分立、角色×部门×语料×分级前置过滤；全链路审计（登录/账号/业务事件） |
+| **文档接入** | PDF / DOCX / HTML / XLSX / CSV / TXT / MD；OFD 明确报错。大文档异步接入，状态机 `pending → parsing → indexing → indexed / failed`，同源任务在飞去重。 |
+| **切片与索引** | 结构感知切片（标题 / 条款 / TOC）+ token 预算；表格整体保留、超长按行组切分并重复表头；确定性上下文前缀。支持增量、删除与全量重建。 |
+| **混合检索** | BM25（中文双字切分）+ 向量双路召回，RRF 融合；可选外部重排（如 bge-reranker）。按角色 × 部门 × 语料 × 数据分级（public / internal / sensitive）前置过滤。 |
+| **可信生成** | 定界资料提示词、`[n]` 引用对齐、三条件拒答（无召回 / 低分 / 生成端判定无依据）、流式输出、AI 免责声明。拒答内容不进入引用。 |
+| **会话管理** | 多会话、追问、历史注入（条数可配）、会话删除；历史与引用随会话持久化。 |
+| **语料治理** | 文档列表 / 状态 / 删除、解析质量报告、切片审计、索引统计与重建；非终态文档删除返回 409。 |
+| **安全合规** | 登录会话、口令策略、三员分立、TOTP 双因素（可选）、登录锁定、接口限流；审计事件按 SHA-256 哈希链落库，可检测中途篡改与尾部截断。 |
+| **全链路可观测** | HTTP → 鉴权 → 召回 → 重排 → 生成 → 引用 / 拒答 → 会话 → 审计的阶段追踪；`/metrics` 暴露 Prometheus 指标，可接 Grafana / Loki。 |
+| **可切换基础设施** | SQLite / PostgreSQL；本地向量索引 / Qdrant + Meilisearch；本地队列 / Valkey + arq；本地文件存储 / MinIO。 |
 
-管理端全部业务端点（文档、索引、审计、评测、用户管理）只接受登录会话
-（`Authorization: Bearer`），不再信任可伪造的 `X-FinRAG-User`；问答端一期仍以
-`X-FinRAG-User` 标识（本地 users 表，dev 环境空库自动预置 admin，TQ-6 确认后升级 SSO）。
-管理动作按三员角色隔离执行。
+## 系统架构
 
-## 安装
+- **分层单向依赖**：`ui/`、`api/` → `services/` → `core/` → `types/config/exceptions`；`adapters/` 实现 `core/` 定义的 Protocol。`core/` 禁止依赖 FastAPI / Streamlit / Pydantic，由测试固化。
+- **问答主链路**：鉴权与限流 → 权限过滤 → BM25 + 向量双路召回 → RRF 融合 → 可选重排 → 定界提示词 → LLM 流式生成 → `[n]` 引用对齐 / 拒答 → 会话落库 → 审计哈希链。
+- **双端分工**：问答端负责「对话与溯源」，管理端负责「语料、索引、用户、审计与观测」；管理端服务于问答端。
 
+<details>
+<summary><b>展开总体架构图（FRS-RA-003）</b></summary>
+<p align="center">
+  <img src="docs/架构图-企业级金融RAG-总体架构.png" alt="FinRAG-Saturn 总体架构图" width="100%">
+</p>
+</details>
+
+## 快速开始
+
+### 环境要求
+
+- Python **3.10+**
+- 一个 OpenAI 兼容的 LLM 端点（本机 Ollama、Xinference、内网网关或云端 API 均可）
+- 可选：Podman / Docker，用于 PostgreSQL、Qdrant、Meilisearch、Valkey、MinIO 等生产中间件
+
+最低配只需 SQLite + 本地文件存储，无需任何容器即可跑通。
+
+### 1. 克隆与安装
+
+<!-- 发布前：把 <your-github-org> 替换为实际 GitHub 组织或用户名 -->
 ```bash
+git clone https://github.com/<your-github-org>/finrag-saturn.git
+cd finrag-saturn
+
 python -m venv .venv
-# pip 缓存默认落 C 盘（%LocalAppData%\pip\cache）；先重定向到数据盘再安装
-export PIP_CACHE_DIR=/d/workspace/AI-RAGFinance/finrag-saturn/data/pip-cache   # PowerShell: $env:PIP_CACHE_DIR="D:\...\data\pip-cache"
-.venv/Scripts/python.exe -m pip install -e ".[api,ui,dev]"   # Windows Git Bash
+source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
+                                   # Windows Git Bash:  source .venv/Scripts/activate
+pip install -e ".[api,ui,dev]"
 ```
 
-T1 中间件（PostgreSQL/Qdrant/Meilisearch/Valkey）连接模板见
-`deploy/podman/env.example`，部署与 secrets 说明见 `deploy/podman/README.md`。
+需要 PostgreSQL、分布式索引、arq 队列或 MinIO 时，再追加对应 extra：`.[pg]`、`.[search]`、`.[queue]`、`.[minio]`。
 
-## 启动
+### 2. 配置 `.env`
 
 ```bash
-# API 服务（健康检查 http://127.0.0.1:8000/healthz）
-.venv/Scripts/python.exe -m uvicorn finrag_saturn.api.app:create_app --factory
-
-# 问答端 / 管理端（Streamlit）
-.venv/Scripts/python.exe -m streamlit run src/finrag_saturn/ui/qa_app.py
-.venv/Scripts/python.exe -m streamlit run src/finrag_saturn/ui/admin_app.py
+cp .env.example .env
 ```
 
-## 文件存储
+最小可运行配置（本机 Ollama + 本地文件存储）如下；其余项保持默认即可：
 
-管理端上传的文件经可切换存储中间层落盘，检索/问答链路不直接依赖存储后端。
+```dotenv
+FINRAG_ENV=dev
+FINRAG_DATA_DIR=data
 
-### 默认 MinIO（对象存储）
+# --- LLM / Embedding（OpenAI 兼容端点）---
+FINRAG_BASE_URL=http://127.0.0.1:11434/v1
+FINRAG_API_KEY=ollama
+FINRAG_CHAT_MODEL=qwen2.5:7b
 
-1. 一次性安装依赖：`pip install -e ".[api,ui,dev,minio]"`（boto3 为可选 extra）。
-2. `.env` 默认 `FINRAG_STORAGE_BACKEND=minio`；填写
-   `FINRAG_STORAGE_ENDPOINT`（默认 `http://127.0.0.1:9000`，须为 `http(s)://host:port`）、
-   `FINRAG_STORAGE_BUCKET`、`FINRAG_STORAGE_ACCESS_KEY`、`FINRAG_STORAGE_SECRET_KEY`。
-   凭据缺失时启动报错，并提示可改用 `local`。
-3. 重启 API（无需改代码）；访问 `GET /api/v1/storage/status` 确认
-   `backend=minio, available=true`。
-4. 常用可选变量：`FINRAG_STORAGE_REGION`、`FINRAG_STORAGE_PREFIX`、
-   `FINRAG_STORAGE_USE_PATH_STYLE`、`FINRAG_STORAGE_VERIFY_TLS`、
-   `FINRAG_STORAGE_AUTO_CREATE_BUCKET`、`FINRAG_STORAGE_TIMEOUT`（默认 5 秒）、
-   `FINRAG_STORAGE_MAX_RETRIES`（默认 1）。
-- 端点中不得包含 `user:pass@`；凭据只放在 ACCESS_KEY/SECRET_KEY。
-- 桶应保持私有；MinIO 不可用时文件端点返回 502，问答/列表不受影响。
+FINRAG_EMBEDDING_ENABLE=true
+FINRAG_EMBEDDING_MODEL=bge-m3
+FINRAG_EMBEDDING_DIM=1024
 
-### 切换本地存储
+# --- 快速开始不启用 MinIO，改用本地文件存储 ---
+FINRAG_STORAGE_BACKEND=local
 
-- 在 `.env` 设置 `FINRAG_STORAGE_BACKEND=local` 后重启 API，无需安装 boto3、
-  无需配置端点与凭据。
-- 存储根为 `{FINRAG_DATA_DIR}/files`（默认 `data/files`），可用
-  `FINRAG_STORAGE_LOCAL_ROOT` 改为 D 盘任意目录。
-- 两种后端共用对象键规则：`finrag/<sha256 前两位>/<sha256>`，路径不含原始文件名；
-  同内容同后端重复上传返回同一 `file_id`（`deduplicated=true`）。
-- 上传：`POST /api/v1/files`（仅 sysadmin，multipart 字段 `file`）返回 `file_id`；
-  接入：`POST /api/v1/documents` 使用 `file_id`（与服务器路径 `source_uri` 二选一）。
-- 上传上限 `FINRAG_MAX_UPLOAD_BYTES`（默认 50 MiB）；服务端流式计数并计算 SHA-256。
+# --- 首次启动引导 admin 口令（仅首次生效，登录后强制改密）---
+FINRAG_ADMIN_PASSWORD=ChangeMe_Strong-2026!
+```
 
-### 临时目录与不写 C 盘
+> [!NOTE]
+> - 使用 OpenAI Embedding 时，设 `FINRAG_EMBEDDING_MODEL=text-embedding-3-small`、`FINRAG_EMBEDDING_DIM=1536`。
+> - 也可以 `FINRAG_EMBEDDING_ENABLE=false` 仅用 BM25 跑通；此时向量召回与分数拒答不参与判定。
+> - 切换 Embedding 模型或维度后必须重新接入 / 全量重建索引，混维会导致检索失败。
+> - 完整配置见 [`.env.example`](.env.example)。
 
-Python/Starlette 对超过 1MiB 的 multipart 分块会用 `SpooledTemporaryFile` 写入
-进程 TEMP。`deploy/start-api.ps1`、`deploy/start-local.ps1` 会在启动前把
-`TEMP`/`TMP`/`TMPDIR` 指向 `FINRAG_UPLOAD_TEMP_DIR`（未设置则
-`<repo>/data/tmp`）并创建该目录；`data/run-api.bat` 固定指向仓库 `data/tmp`
-（不读取该环境变量）。手动 `uvicorn` 启动时必须显式设置这三个变量到 D 盘或
-其他数据盘，不得落到系统盘。
-
-API 中间件会在 multipart 解析前按 `Content-Length` 直接 413 拒绝超限上传；
-若请求没有 `Content-Length`（如 chunked），中间件无法预判，只能由应用层流式
-计数兜底，此时框架可能已把分块 spool 到 TEMP。反向代理应设置
-`client_max_body_size`（建议不低于 `FINRAG_MAX_UPLOAD_BYTES` + 5 MiB），
-并尽量强制 `Content-Length`，降低该残余风险。
-
-### 备份
-
-- Local：按“先对象、后数据库”的顺序备份（先复制存储根，再备份 SQLite），
-  避免数据库记录指向尚未备份的对象。
-- MinIO：依赖服务端版本化/对象锁；桶保持私有，按最小权限授予
-  PutObject/GetObject/DeleteObject（前缀 `FINRAG_STORAGE_PREFIX/*`）。
-- 中间件（T1-4）：`deploy/backup/backup-middleware.sh`（WSL 内执行）将
-  PostgreSQL/Qdrant/Meilisearch/Valkey 落到 `data/backups/t1/staging` 并生成
-  manifest；`deploy/backup/encrypt-backups.ps1` 用 age 公钥加密全部产物、删除
-  明文并记账到 `data/t1/backup-log.csv`；恢复演练入口为
-  `deploy/backup/restore-drill.ps1`。加密链路、出机审批、密钥托管与恢复步骤
-  详见 `deploy/backup/README.md`。
-- 演练与冒烟（T1-6）：`deploy/t1-smoke.ps1`（17 项连通性冒烟）、
-  `deploy/t1-resource.ps1`（四容器内存资源门 ≤1.0GB + vhdx 落盘位置）、
-  `deploy/t1-power-drill.ps1 -Confirm`（受控 `wsl --shutdown` 断电自启演练，
-  需人工确认后执行）。
-
-## 异步文档接入（大文档）
-
-`POST /api/v1/documents` 保持同步语义（兼容旧调用与测试），但内部改为经
-`IngestRunner.run_sync` 入队：同步与异步请求共享同一单 worker 队列和同一在飞去重
-表，同源异步解析在飞时再发同步请求会复用同一任务并等待其结果，不会重复 load；
-同步请求可能排在已在飞的异步任务之后串行执行。同步端点最多等待
-`FINRAG_INGEST_SYNC_TIMEOUT`（默认 900 秒）：超时返回 400 `IngestError`，后台
-任务继续执行，可轮询文档状态。管理端与大批量接入请使用异步端点：
-
-- `POST /api/v1/documents/async`：入参与鉴权同同步端点；登记 PENDING 文档后立即
-  返回 `202 Accepted`（响应体为文档信息 + `deduplicated`），`Location` 指向
-  `/api/v1/documents/{id}/status`。
-- 状态机：`pending → parsing → indexing → indexed | failed`。轮询状态端点可看到
-  当前阶段；失败时响应包含 `error_type` 与 `error`。
-- 解析在 API 进程内的单个后台 daemon worker 中串行执行，避免并发抢占 CPU/内存。
-  因此 **API 必须单进程运行**（uvicorn 不要开多个 worker，也不要起多个实例）；
-  多进程会各自恢复 pending 文档，可能重复解析。同步端点同样跨进程无去重。
-- 去重：同 `(corpus_id, source_uri)` 在飞期间重复提交返回同一 document_id 且
-  `deduplicated=true`，不会重复解析；进入终态后重新提交沿用现有语义：
-  document_id 不变、提交成功后版本 +1、替换旧切片。
-- 重提的两阶段语义（`prepare` 单行 + attempt 快照）：
-  - 重提只把旧文档置为 `pending`，不改旧行的标题、版本、分级与日期；旧 meta
-    （含上一成功版本的解析产物 `text/blocks/page_count` 等）保留，本次基准
-    版本/状态/标题记入内部 attempt 快照。解析期间不把 Loader 结果写回旧行，
-    只有提交成功/失败时才落库，避免中断恢复后出现「旧切片 + 新标题」。
-  - **解析+切片阶段失败**：恢复原状态（通常 `indexed`），版本、标题、旧切片
-    与旧解析产物均不动，`error/error_type` 可查询，问答端仍能召回上一成功版本；
-    同步调用返回 400。失败重提的 Loader 不会收到旧 `text/blocks` 等产物。
-  - **提交阶段失败**（删旧切片→写新索引）：重提在删除旧切片前已快照旧版本；
-    任一步失败会先清理可能半写入的新切片，再用快照恢复旧版本，文档回到
-    `indexed` + 基准版本/标题并记录 `error`（需修正后重新提交）。仅当无法恢复
-    （首次接入/旧版本无切片/行已删除）或恢复本身失败时置 `failed` 并清理切片。
-    进程在提交中途崩溃仍走 interrupted→`failed` 清理，不自动恢复旧版本。
-  - 标题优先级：本次显式 > 旧显式 > Loader/自动标题。重提不传标题时沿用旧显式
-    标题；旧为自动标题则允许本次解析标题更新；本次显式标题仅在提交成功后生效。
-- 失败与重启：「失败为终态」仅指**首次接入**（无上一成功版本）：需人工修正后
-  重新提交，不会自动重试。重提解析失败会回滚到基准状态（`base_status`，通常
-  `indexed`），`error/error_type` 可查，同样需要重新提交（不自动重试）。服务
-  进程启动后**首个依赖容器的 API 请求**时执行一次恢复（进程内容器双检锁单例，
-  冷启动并发请求只构建/恢复一次；无 lifespan 钩子）。恢复矩阵按 attempt 状态
-  精确判定：
-  - `pending`：重新入队，成功提交才版本 +1；
-  - `parsing` 且存在 attempt 且 `attempt.status != committing`（重提，无论基准
-    状态是 `indexed` 还是 `failed`）：恢复 `base_status` 与 `base_title`，记录
-    “服务重启中断”，旧版本/切片/解析产物不变（不清理索引），
-    `attempt.status=failed`；
-  - `parsing` 且无 attempt（首次接入）：置 `failed`；
-  - `indexing` 或 `attempt.status=committing`：置 `failed`，并 best-effort
-    清理该文档可能已写入的切片与统计（failed 内容不可检索；旧切片可能已删）。
-- 删除守卫：非终态（`pending/parsing/indexing`）文档删除返回 409
-  `ConflictError`，需等待接入完成或失败后再删；`indexed` 但带 `error` 表示上次
-  重提失败、上一成功版本仍在，可正常检索与删除。
-- 管理端「文档接入」页提交后即显示“已提交，正在接入”，每 2 秒轮询状态并在终态
-  展示结果或失败原因；在飞期间提交按钮禁用，服务端去重兜底。轮询保护：连续 5 次
-  状态查询失败自动停止轮询并恢复提交按钮；可点“停止等待”只停页面轮询（后台任务
-  继续）；超过 10 分钟仅提示耗时较长，不强制停止；终态 `indexed` 且带 `error`
-  表示本次重提失败、上一成功版本仍在。
-
-`deploy/start-api.ps1` 与 `deploy/start-local.ps1` 按 `FINRAG_UPLOAD_TEMP_DIR`
-（未设置则仓库 `data/tmp`）设置 `TEMP`/`TMP`/`TMPDIR`；`data/run-api.bat` 固定
-指向仓库 `data/tmp`；手动启动 API 时必须显式设置这三个变量，避免上传分块落到
-C 盘。
-
-## 切片策略与回滚
-
-接入切片采用结构感知（标题/条款/TOC）+ token 预算 + 表格行组（每组重复标题/
-表头/单位），并为每个 chunk 写入确定性上下文前缀所需元数据（anchor）。配置项见
-`.env.example` 的 `FINRAG_CHUNK_*`：
-
-- `FINRAG_CHUNK_CONTEXT_PREFIX_ENABLE=false`：运行期开关，BM25、embedding 与
-  提示词来源行立即按“无前缀”处理，即使旧 chunk 的 anchor 记录了
-  `context_version=1`。**已持久化的旧向量不会自动退回原文**：旧向量是带前缀
-  文本的向量；若要求 embedding 也完全回退，必须重建向量（删除后重新接入，或
-  执行全量索引重建）。
-- `FINRAG_CHUNK_STRUCTURE_ENABLE=false`：只影响**新接入**的切片（不再生成新的
-  section_path/clause）；存量 chunk 仍保留旧结构元数据，前缀开关打开时仍可能
-  使用。若要求完全回滚，必须重切存量文档。
-- `FINRAG_CHUNK_KEEP_TABLE_WHOLE=false`：表格退回旧窗口行为（应急回滚），
-  不写表头/行区间定位字段。
-- 接入前审计（P0-6）：切片完成后、删除旧切片之前校验表格数值多重集；数值缺失
-  以 `ChunkAuditError` 失败并保留旧版本切片，表头缺失/章节覆盖不足只写入审计
-  warning。审计摘要随成功文档写入 DOC_UPLOAD 审计与解析质量报告
-  (`/api/v1/documents/quality` 的 `chunk_quality`)。
-- 生成端预算（P0-5）：`FINRAG_MAX_CONTEXT_CHARS` 限制提示词资料总字符数；
-  相邻同块窗口重叠只在提示词渲染时裁剪，引用仍对应原 chunk。
-- 已索引的旧文档不会自动重切；同来源重新接入沿用 `version+1` 并替换该文档的
-  全部切片。
-
-## 管理端登录与账号运维
-
-管理端启用登录门禁：未登录时不发起任何 API 请求；三员账号通过
-`POST /api/v1/auth/login` 获取 Bearer 会话，页面导航与 API 权限双重限制。
-
-### 首次启动与默认账号
-
-1. 首次启动前设置 `FINRAG_ADMIN_PASSWORD`（须满足口令复杂度策略），仅用于为种子账号
-   `admin` 写入初始密码；该账号首次登录会被强制改密。
-2. 生产上线前应禁用或重命名默认 `admin`，改用 CLI 创建实名三员账号。
-3. 创建账号（临时密码只打印一次，账号首次登录强制改密）：
+### 3. 启动 API（单进程）
 
 ```bash
-.venv/Scripts/python.exe -m finrag_saturn.cli create-user zhangsan --role sysadmin --dept 信息科技部
-.venv/Scripts/python.exe -m finrag_saturn.cli create-user lisi --role secadmin --dept 安全部
-.venv/Scripts/python.exe -m finrag_saturn.cli create-user wangwu --role auditor --dept 审计部
-.venv/Scripts/python.exe -m finrag_saturn.cli list-users
-.venv/Scripts/python.exe -m finrag_saturn.cli audit-verify   # 校验审计哈希链
+python -m uvicorn finrag_saturn.api.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-### 角色与权限
+健康检查：<http://127.0.0.1:8000/healthz>
 
-| 角色 | 中文 | 可见页面 | 主要权限 |
+> [!IMPORTANT]
+> API 必须**单进程**运行（不要开多个 uvicorn worker，也不要起多个实例）。默认 `local` 队列下，文档解析与索引由 API 进程内的单 worker 串行执行；多进程会重复恢复 `pending` 文档、重复解析。
+
+### 4. 启动前端
+
+```bash
+# 终端 2：问答端 → http://127.0.0.1:8501
+python -m streamlit run src/finrag_saturn/ui/qa_app.py --server.port 8501
+
+# 终端 3：管理端 → http://127.0.0.1:8502
+python -m streamlit run src/finrag_saturn/ui/admin_app.py --server.port 8502
+```
+
+前端默认访问 `http://127.0.0.1:8000` 的 API；如 API 端口不同，设置 `FINRAG_API_BASE_URL`。
+
+### 5. 首次登录
+
+1. 打开管理端，用 `admin` + `FINRAG_ADMIN_PASSWORD` 登录，按提示设置新口令。
+2. 在「文档接入」上传第一份财报或研报。
+3. 创建问答端账号（问答端只接受 `analyst` / `guest` 角色）：
+
+```bash
+python -m finrag_saturn.cli create-user alice --role analyst --dept 研究部
+```
+
+一次性临时密码只打印一次，账号首次登录强制改密。随后即可在问答端用 `alice` 登录提问。
+
+## 默认用户与权限
+
+### 全新部署的引导账号
+
+| 用户名 | 角色 | 初始口令 | 说明 |
 | --- | --- | --- | --- |
-| `sysadmin` | 系统管理员 | 文档接入 / 语料管理 / 索引状态 / 评测看板 | 语料上传删除、索引重建、质量报告 |
-| `secadmin` | 安全管理员 | 用户与安全 | 创建/改角色/禁用/启用/重置口令/解锁（不含系统管理员账号） |
-| `auditor` | 安全审计员 | 审计检索 | 仅审计查看，不能管理系统或用户 |
+| `admin` | `sysadmin`（系统管理员） | `FINRAG_ADMIN_PASSWORD` 的值 | `FINRAG_ENV=dev` 空库自动创建；仅首次启动写入，登录后强制改密。`prod` 不自动创建账号，请用 CLI。 |
 
-安全管理员在「用户与安全」页创建账号或重置口令后，一次性临时密码只显示一次；
-三权分立下不能操作自己的角色、禁用或重置自己，且系统保护最后一名安全管理员。
-为防止安全管理员借创建账号或重置口令取得业务权限，`sysadmin` 账号只能由运维
-通过本地 CLI 创建/设密，API 拒绝创建、提升或重置系统管理员。
+### 本地演示环境的三员账号
 
-### 会话与口令策略
+以下为项目演示环境（`data/finrag.db` / 演示 PostgreSQL）中的预置账号，便于对照截图与体验三权分立：
 
-- 会话绝对有效期 8 小时、空闲 30 分钟超时，每用户最多 3 个并发会话（登录裁剪最旧）。
-- 连续 5 次登录失败锁定 30 分钟；成功登录清零；触发锁定时即时吊销该账号全部会话。
-- 口令至少 12 位，包含大写/小写/数字/特殊字符中至少 3 类，不得包含用户名；
-  90 天定期更换，最近 5 次口令不可复用。
-- 首次登录、口令重置或过期后只签发改密专用短时令牌，改密成功吊销全部会话并要求重新登录。
-- 审计事件按行写入 SHA-256 哈希链并维护链头锚点：并发写入使用 `BEGIN IMMEDIATE`
-  串行化，`audit-verify` 可同时发现中途篡改与尾部截断；审计留存低于 180 天将拒绝启动。
+| 用户名 | 角色 | 演示口令 | 可访问页面 |
+| --- | --- | --- | --- |
+| `admin` | `sysadmin` 系统管理员 | `FinRAG@Demo-2026-Sys` | 文档接入 / 语料管理 / 索引状态 / 评测看板 / 链路监控 / 双因素认证 |
+| `secadmin` | `secadmin` 安全管理员 | `FinRAG@Demo-2026-Sec` | 用户与安全 |
+| `auditor` | `auditor` 安全审计员 | `FinRAG@Demo-2026-Aud` | 审计检索 |
 
-### 退出
+这些账号只存在于项目演示环境（`data/` 不入仓库），克隆仓库后不会自带；全新部署请按上一节创建账号。
 
-侧栏「退出登录」调用 `POST /api/v1/auth/logout` 吊销服务端会话（网络失败时仍清空本地
-会话与健康缓存），随后回到登录页。会话过期、禁用、重置口令同样会立即失效。
+> [!WARNING]
+> 以上口令仅用于**本地演示**。README 公开后应视为已泄露：任何可被他人访问的部署都必须先轮换或禁用这些账号。生产环境请用 CLI 创建实名三员账号，并禁用或重命名默认 `admin`。
 
-部署到测评环境前，请按 `docs/等保三级部署与安全配置.md` 完成 TLS、数据目录 ACL、
-审计保留 ≥180 天与默认账号处置。
+### 角色与登录边界
 
-## 链路监控（全链路追踪 / 指标 / 结构化日志）
+| 端 | 接受的角色 | 说明 |
+| --- | --- | --- |
+| 问答端 `8501` | `analyst`（分析师）、`guest`（访客） | 只做问答与查看被授权的语料，不能进入管理端。 |
+| 管理端 `8502` | `sysadmin`、`secadmin`、`auditor` | 三员分立：系统管理、安全管理和审计互不越权。 |
 
-开关为 `FINRAG_MONITORING_ENABLE`（默认开启）。关闭后中间件直接透传、span 为空操作，
-除 `/api/v1/monitor/status` 外的监控端点返回 404。
+- `sysadmin` 账号只能由运维通过本地 CLI 创建 / 设密，管理端 API 拒绝创建、提升或重置系统管理员，防止安全管理员借账号操作取得业务权限。
+- `secadmin` 不能操作自己的角色、禁用或重置自己，系统会保护最后一名安全管理员。
+- 登录连续失败 5 次锁定 30 分钟；会话绝对有效期 8 小时、空闲 30 分钟；口令至少 12 位、四类字符取三类、90 天更换、最近 5 次不可复用。
+
+常用账号运维命令：
+
+```bash
+python -m finrag_saturn.cli create-user <username> --role <sysadmin|secadmin|auditor|analyst|guest> [--dept 部门]
+python -m finrag_saturn.cli set-password <username>
+python -m finrag_saturn.cli disable-user <username>
+python -m finrag_saturn.cli list-users
+python -m finrag_saturn.cli audit-verify      # 校验审计哈希链（含尾部截断）
+```
+
+## 使用指南
+
+### 管理端：接入第一份语料
+
+1. 用 `sysadmin` 登录管理端，进入「文档接入」。
+2. 上传文件或填写 API 服务器上的本地路径；指定语料库 ID、标题与数据分级。
+3. 提交后立即返回，解析与索引在后台执行；页面每 2 秒轮询状态，失败会显示错误类型与原因。
+4. 进入「语料管理」查看文档状态、解析质量报告与删除文档；进入「索引状态」查看切片统计、重建索引。
+
+接入规则：
+
+- 支持 PDF / DOCX / HTML / XLSX / CSV / TXT / MD，OFD 会明确报错；默认单文件上限 50 MiB（`FINRAG_MAX_UPLOAD_BYTES`）。
+- 同一 `(corpus_id, source_uri)` 重新接入会沿用文档 ID、版本 +1，并替换旧切片。
+- 解析与切片失败会保留上一成功版本，问答端仍可召回旧内容；提交阶段失败会回滚到基准版本。
+- 非终态（`pending / parsing / indexing`）文档不能删除，需等待接入结束。
+
+### 问答端：提问与溯源
+
+1. 用 `analyst` / `guest` 登录问答端，新建会话。
+2. 输入问题，例如「比较近三年营业收入与毛利率的变化」。
+3. 回答中的 `[n]` 对应下方引用卡片；展开「原文片段」核对页码、章节与原文。
+4. 语料无依据时显示「未生成回答」：给出拒答原因（未检索到可用依据 / 分数低于阈值 / 生成端判定无依据）与下一步建议。
+5. 会话支持追问、切换与删除；历史消息按配置条数注入生成上下文。
+
+### 三员操作边界
+
+- **系统管理员**：文档接入、语料管理、索引重建、质量报告、链路监控、TOTP 绑定。
+- **安全管理员**：创建 / 禁用 / 启用账号、改角色、重置口令、解锁；不能创建或重置 `sysadmin`。
+- **安全审计员**：只读审计检索，不能管理系统或用户。
+
+### 链路监控
+
+管理端「链路监控」页可查看最近链路与阶段瀑布。HTTP 响应头 `X-Trace-Id` 返回请求级链路 ID；入站 `X-Trace-Id` / `X-Request-Id` 可跨网关透传。聚合指标见 `GET /metrics`（Prometheus 文本格式，无鉴权、仅聚合值，不含问题 / 答案正文）。
+
+## 配置说明
+
+完整变量见 [`.env.example`](.env.example)。常用配置分组：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `FINRAG_ENV` | `dev` | `dev` 允许联调回退；`prod` 强制 Bearer / 登录 Cookie 鉴权，关闭 `/docs` 与 `/openapi.json`。 |
+| `FINRAG_DATA_DIR` / `FINRAG_DB_PATH` | `data` / `data/finrag.db` | 数据目录与 SQLite 路径（`data/` 已 gitignore）。 |
+| `FINRAG_BASE_URL` / `FINRAG_API_KEY` / `FINRAG_CHAT_MODEL` | OpenAI / 空 / `gpt-4o-mini` | OpenAI 兼容 LLM 端点。 |
+| `FINRAG_EMBEDDING_ENABLE` / `_MODEL` / `_DIM` | `true` / `bge-m3` / `1024` | 向量召回；关闭后仅 BM25。 |
+| `FINRAG_RERANK_ENABLE` / `_MODEL` / `_BASE_URL` | `false` / 空 / 空 | 可选重排；留空端点复用 `FINRAG_BASE_URL`。 |
+| `FINRAG_TOP_K` / `FINRAG_CANDIDATE_K` / `FINRAG_RRF_K` | `5` / `30` / `60` | 最终条数、召回候选数与 RRF 参数。 |
+| `FINRAG_REFUSAL_MIN_SCORE` | `0.0` | 原始检索分拒答阈值；生产应按评测标定，`<=0` 表示不做分数拒答。 |
+| `FINRAG_MAX_CONTEXT_CHARS` | `8000` | 提示词资料总字符预算。 |
+| `FINRAG_STORAGE_BACKEND` | `minio` | `minio`（需 `.[minio]`）或 `local`；`local` 无需 boto3 与端点。 |
+| `FINRAG_STORE_BACKEND` | `sqlite` | `sqlite` 或 `postgres`（需 `.[pg]` 与 Alembic）。 |
+| `FINRAG_INDEX_BACKEND` | `local` | `local` 或 `distributed`（Qdrant + Meilisearch，需 `.[search]`）。 |
+| `FINRAG_QUEUE_BACKEND` | `local` | `local` 为进程内单 worker；`arq` 使用 Valkey 持久队列（需 `.[queue]`）。 |
+| `FINRAG_ADMIN_PASSWORD` | 空 | 仅首次为 `admin` 设密；生产建议改用 CLI。 |
+| `FINRAG_AUDIT_RETENTION_DAYS` | `180` | 审计保留天数，等保三级要求 ≥180，禁止调低。 |
+| `FINRAG_TOTP_ENABLE` | `false` | TOTP 双因素；仅 `sysadmin` / `secadmin` 可绑定。 |
+| `FINRAG_MONITORING_ENABLE` | `true` | 全链路追踪开关。 |
+| `FINRAG_API_BASE_URL` | `http://127.0.0.1:8000` | 前端访问的 API 地址。 |
+
+> [!TIP]
+> 环境变量加载顺序：真实环境变量 > `FINRAG_ENV_FILE` 指定文件 > 当前工作目录 `.env` > 默认值。手工启动时建议在仓库根目录执行，确保读到 `.env`。
+
+## 部署与运维
+
+### 生产部署要点
+
+- 反向代理终止 TLS（Caddy / Nginx），只暴露问答端与 `/api`；管理端仅内网开放。
+- API 保持单进程；大文档接入走异步端点 `POST /api/v1/documents/async`，管理端轮询状态。
+- 中间件可用 Podman / Quadlet 部署 PostgreSQL、Qdrant、Meilisearch、Valkey 与重排推理服务；文件存储使用私有 MinIO 桶或本地磁盘。
+- 监控栈 Prometheus + Grafana + Loki + Promtail 见 [`deploy/monitoring/README.md`](deploy/monitoring/README.md)。
+- 备份遵循「先对象、后数据库」：先备份文件存储，再备份数据库；加密与恢复演练脚本见 [`deploy/backup/README.md`](deploy/backup/README.md)。
+- 等保三级要求的 TLS、数据目录 ACL、审计留存、默认账号处置见 [`docs/等保三级部署与安全配置.md`](docs/等保三级部署与安全配置.md)。
+
+### 运维速查
+
+```bash
+python -m pytest                    # 单元 + 端到端 + 分层约束
+python -m ruff check .              # 静态检查
+python -m finrag_saturn.cli audit-verify   # 审计链完整性
+```
+
+监控端点：
 
 | 端点 | 说明 |
 | --- | --- |
-| `GET /api/v1/monitor/status` | 开关、环境、采样率与保留链路数 |
-| `GET /api/v1/monitor/traces?limit=50` | 最近链路列表（管理端“链路监控”页可视化） |
-| `GET /api/v1/monitor/traces/{trace_id}` | 链路详情（阶段瀑布：开始偏移/耗时/状态/属性） |
-| `GET /api/v1/monitor/metrics` | 指标 JSON（计数/仪表盘/延迟 P50/P95/P99） |
-| `GET /metrics` | Prometheus 文本格式（无鉴权只读采集入口，已豁免限流） |
+| `GET /api/v1/monitor/status` | 开关、环境、采样率、保留链路数 |
+| `GET /api/v1/monitor/traces?limit=50` | 最近链路列表 |
+| `GET /api/v1/monitor/traces/{trace_id}` | 链路详情（阶段瀑布） |
+| `GET /api/v1/monitor/metrics` | 指标 JSON（计数 / 仪表盘 / P50 / P95 / P99） |
+| `GET /metrics` | Prometheus 文本格式（只读、豁免限流） |
 
-采集范围：HTTP 请求 → 鉴权 → BM25/向量/RRF → 重排 → LLM → 引用/拒答 → 会话 → 审计，
-以及文档接入（加载/切片/索引）与索引重建。请求级链路 ID 通过 `X-Trace-Id` 响应头返回，
-入站 `X-Trace-Id`/`X-Request-Id` 可跨网关透传；`X-FinRAG-Trace: 1` 可强制采样单次请求。
+## 路线图
 
-开发 / 生产差异（`FINRAG_ENV`）：
+- 一期已交付 F-01 ~ F-11：文档接入、索引、混合检索、受控生成、会话、语料治理、安全与审计。
+- F-12 评测体系为二期：当前 `POST /api/v1/eval/runs` 返回 `501`，管理端「评测看板」为占位页。
+- SSO 接入待需求确认（当前 `FINRAG_AUTH_MODE=local`）；TOTP 双因素已实现、默认关闭。
 
-| 维度 | dev | prod |
-| --- | --- | --- |
-| 采样率（`SAMPLE_RATE=-1` 自动） | 1.0 | 0.2 |
-| 日志格式（`LOG_FORMAT=auto`） | 文本单行 | JSON 单行（可加 `LOG_FILE` 落文件） |
-| 监控端点权限 | 本机开放 | 仅 sysadmin / admin / auditor（Bearer 会话） |
+## 项目结构
 
-`GET /metrics` 两个环境均无鉴权：只输出计数/耗时分位/状态码等聚合值，绝不包含
-问题/答案正文、用户标识或密钥；Prometheus 从 WSL 回环采集，接入步骤见
-`deploy/monitoring/README.md`（Prometheus + Grafana + Loki + Promtail）。
-
-全环境均不记录问题/答案正文，只记录结构与耗时；数据保留在进程内环形缓冲
-（`MONITORING_MAX_TRACES`），重启即清空，生产长期留存请接 `/metrics` 与日志文件。
-
-## 测试与检查
-
-```bash
-.venv/Scripts/python.exe -m pytest
-.venv/Scripts/python.exe -m ruff check .
+```text
+finrag-saturn/
+├─ src/finrag_saturn/
+│  ├─ ui/              # Streamlit 问答端 / 管理端、品牌主题、会话门禁
+│  ├─ api/             # FastAPI 路由、鉴权、限流、安全与监控中间件
+│  ├─ services/        # 问答、接入、语料、会话、用户、评测服务
+│  ├─ core/            # 与框架无关的领域核心：切片、检索、生成、拒答、安全、审计
+│  ├─ adapters/        # OpenAI 兼容模型、解析器、SQLite/PG、Qdrant/Meilisearch、MinIO
+│  └─ observability/   # 链路追踪、指标、结构化日志
+├─ tests/              # 单元 / 端到端 / 分层约束测试
+├─ deploy/             # 启动脚本、Podman、Caddy、监控、备份与恢复演练
+├─ docs/               # 需求、架构、等保、设计规格与验收记录
+└─ assets/             # 品牌资产与应用截图
 ```
 
-## 分层规则（FRS-RA-003 3.2）
+## 开发与测试
 
-`ui/` `api/` → `services/` → `core/` → `types/config/exceptions`；`adapters/` 实现 `core/` 的 Protocol。
-`core/` 禁止依赖 fastapi/streamlit/pydantic 及 `api/`、`ui/`、`adapters/`（tests/test_layering.py 断言）。
+```bash
+python -m pytest
+python -m ruff check .
+```
+
+分层规则由 `tests/test_layering.py` 断言：`ui/`、`api/` → `services/` → `core/` → `types/config/exceptions`；`core/` 不得导入 FastAPI / Streamlit / Pydantic，也不得依赖 `api/`、`ui/`、`adapters/`。
 
 ## 文档
 
 | 编号 | 文档 |
 | --- | --- |
-| FRS-RA-001 | docs/需求调研书-企业级金融RAG.md |
-| FRS-RA-002 | docs/业务需求图-企业级金融RAG.md（.drawio 为图形主源） |
-| FRS-RA-003 | docs/开发架构设计及功能设计书-企业级金融RAG.md |
+| FRS-RA-001 | [需求调研书](docs/需求调研书-企业级金融RAG.md) |
+| FRS-RA-002 | [业务需求图](docs/业务需求图-企业级金融RAG.md)（`.drawio` 为图形主源） |
+| FRS-RA-003 | [开发架构设计及功能设计书](docs/开发架构设计及功能设计书-企业级金融RAG.md) |
+| — | [等保三级部署与安全配置](docs/等保三级部署与安全配置.md) |
+| — | [深空金环设计规格书](docs/设计规格书-深空金环.md) |
+| — | [CI 说明](docs/ci.md) |
+| — | [中间件部署（Podman）](deploy/podman/README.md) · [监控栈](deploy/monitoring/README.md) · [备份与恢复](deploy/backup/README.md) · [Caddy 边缘](deploy/caddy/README.md) |
+
+## 安全说明
+
+- 仓库不包含 `.env`、数据库或生产凭据；`data/` 与 `.env` 已 gitignore。
+- README 中的三员演示口令仅用于本地体验，公开即视为泄露；任何对外部署必须先轮换。
+- 生产上线前请完成：禁用默认 `admin`、创建实名三员账号、启用 TLS、收紧数据目录 ACL、确认审计留存 ≥180 天、按评测标定 `FINRAG_REFUSAL_MIN_SCORE`。
+- 全环境默认不记录问题 / 答案正文；监控只保留结构与耗时。链路数据在进程内环形缓冲，重启即清空，长期留存请接 `/metrics` 与日志文件。
+
+## License
+
+**Proprietary** — 本仓库用于演示与评估，未经授权不得商用或再分发。如需授权请联系维护者。
