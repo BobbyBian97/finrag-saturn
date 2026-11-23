@@ -8,6 +8,13 @@ updates:
       time: "06:00"
       timezone: "Asia/Shanghai"
     open-pull-requests-limit: 5
+    ignore:
+      # 服务端 Qdrant v1.13.2 的兼容上界，理由见 pyproject.toml。
+      - dependency-name: "qdrant-client"
+        versions: [">=1.15.0"]
+      # arq 0.29+ 可能改变 RedisSettings/keep_result 语义，先锁 0.28。
+      - dependency-name: "arq"
+        versions: [">=0.29.0"]
     groups:
       pip-minor-patch:
         patterns: ["*"]
