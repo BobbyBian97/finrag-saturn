@@ -1,0 +1,59 @@
+name: Bug 报告
+description: 报告可复现的功能缺陷
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先确认这不是安全问题；安全漏洞请按 `SECURITY.md` 私下报告，不要发公开 issue。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 实际行为与预期行为分别是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交
+      placeholder: v0.2.0 或 commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: 部署方式
+      options:
+        - 本地 SQLite + local 索引
+        - PostgreSQL / Qdrant / Meilisearch
+        - Podman / 容器化
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图
+      description: 请先脱敏，勿粘贴口令、令牌、真实问题或答案正文。
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认
+      options:
+        - label: 我已搜索现有 issue，未发现重复
+          required: true
+        - label: 我已移除日志与截图中的敏感信息
+          required: true

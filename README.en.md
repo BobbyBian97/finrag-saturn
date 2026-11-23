@@ -15,7 +15,8 @@
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white">
   <img alt="Streamlit" src="https://img.shields.io/badge/UI-Streamlit-FF4B4B?logo=streamlit&logoColor=white">
-  <img alt="License" src="https://img.shields.io/badge/License-Proprietary-B08D57">
+  <a href="https://github.com/BobbyBian97/finrag-saturn/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/BobbyBian97/finrag-saturn/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg">
 </p>
 
 <p align="center">
@@ -112,9 +113,8 @@ The minimal setup needs only SQLite and local file storage — no containers req
 
 ### 1. Clone and install
 
-<!-- Before publishing: replace <your-github-org> with the actual GitHub org or user. -->
 ```bash
-git clone https://github.com/<your-github-org>/finrag-saturn.git
+git clone https://github.com/BobbyBian97/finrag-saturn.git
 cd finrag-saturn
 
 python -m venv .venv
@@ -383,4 +383,4 @@ Most design and acceptance documents under `docs/` are written in Simplified Chi
 
 ## License
 
-**Proprietary** — this repository is provided for demonstration and evaluation. Commercial use and redistribution require authorization. Contact the maintainer for licensing.
+**Apache License 2.0** — free to use, modify, and distribute, provided copyright and license notices are retained. See [LICENSE](LICENSE).

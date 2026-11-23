@@ -1,8 +1,8 @@
 # CI 说明（Woodpecker + 本地复跑）
 
-本文档覆盖三件事：本地如何复跑 CI 同款命令、Woodpecker 流水线如何接入
-自托管 git（git.ai-bong.cn）、以及"门控测试"（默认 skip 的集成/性能测试）
-的选择器与启用方式。
+本文档覆盖四件事：本地如何复跑 CI 同款命令、GitHub Actions 镜像流水线、
+Woodpecker 流水线如何接入自托管 git（git.ai-bong.cn），以及"门控测试"
+（默认 skip 的集成/性能测试）的选择器与启用方式。
 
 ## 流水线内容（.woodpecker.yml）
 
@@ -63,6 +63,14 @@ e2e 编排器的隔离硬护栏（拒绝生产地址、独立端口/SQLite、强
 静默把隔离实例翻成 prod 档。护栏本身（拒绝 8010/非 loopback、子进程钉死
 单机栈并击落 `FINRAG_ENV_FILE`、auth 限流放宽仅限 e2e 子进程且生产默认
 60 不变）由 `tests/test_e2e_guardrails.py` 单测锚定，随 CI 默认套件一起跑。
+
+## GitHub Actions（github.com）
+
+公开镜像仓库使用 `.github/workflows/ci.yml`，默认套件与 Woodpecker 保持一致：
+Python 3.10 / 3.13 矩阵，安装 `.[api,ui,pg,search,queue,minio,dev]` 后执行
+`python -m pytest -q`。只在 push 到 `main` 与 PR 时触发，带 concurrency
+取消旧运行；同样不启用 ruff 门禁（原因见上）。README 顶部的 CI badge
+指向该工作流。
 
 ## Woodpecker 接入（自托管 git.ai-bong.cn）
 

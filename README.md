@@ -15,7 +15,8 @@
   <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/API-FastAPI-009688?logo=fastapi&logoColor=white">
   <img alt="Streamlit" src="https://img.shields.io/badge/UI-Streamlit-FF4B4B?logo=streamlit&logoColor=white">
-  <img alt="License" src="https://img.shields.io/badge/License-Proprietary-B08D57">
+  <a href="https://github.com/BobbyBian97/finrag-saturn/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/BobbyBian97/finrag-saturn/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="License" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg">
 </p>
 
 <p align="center">
@@ -112,9 +113,8 @@
 
 ### 1. 克隆与安装
 
-<!-- 发布前：把 <your-github-org> 替换为实际 GitHub 组织或用户名 -->
 ```bash
-git clone https://github.com/<your-github-org>/finrag-saturn.git
+git clone https://github.com/BobbyBian97/finrag-saturn.git
 cd finrag-saturn
 
 python -m venv .venv
@@ -381,4 +381,4 @@ python -m ruff check .
 
 ## License
 
-**Proprietary** — 本仓库用于演示与评估，未经授权不得商用或再分发。如需授权请联系维护者。
+**Apache License 2.0** — 可自由使用、修改与分发，需保留版权与许可声明。详见 [LICENSE](LICENSE)。
