@@ -486,7 +486,7 @@ def _render_login_page(settings: Settings) -> None:
     with center:
         with st.container(key="fs-gate"):
             st.markdown(
-                '<div class="fs-gate">'
+                '<div class="fs-gate fs-gate--console">'
                 f'{brand.mark_img(css_class="fs-gate__mark", alt="FinRAG Saturn 品牌符号")}'
                 '<div class="fs-gate__eyebrow">ADMIN CONSOLE · ACCESS CONTROL</div>'
                 '<h1 class="fs-gate__title">FinRAG '
@@ -626,7 +626,7 @@ def _render_change_password_page(settings: Settings) -> None:
     with center:
         with st.container(key="fs-gate"):
             st.markdown(
-                '<div class="fs-gate">'
+                '<div class="fs-gate fs-gate--console">'
                 f'{brand.mark_img(css_class="fs-gate__mark", alt="FinRAG Saturn 品牌符号")}'
                 '<div class="fs-gate__eyebrow">SECURITY · PASSWORD ROTATION</div>'
                 '<h1 class="fs-gate__title">请设置<span class="fs-gate__accent">新密码</span></h1>'
@@ -853,7 +853,7 @@ def _render_health(settings: Settings, token: str) -> None:
 
 def _render_sidebar(settings: Settings, role: str, token: str) -> None:
     with st.sidebar:
-        brand.render_compact_brand(subtitle="管理端 · 支撑轨道")
+        brand.render_compact_brand(subtitle="管理端 · 支撑轨道", variant="console")
         identity = _identity()
         username = str(identity.get("username") or "—")
         role_text, _ = admin_ui.role_label(role)
@@ -902,10 +902,10 @@ def _render_sidebar(settings: Settings, role: str, token: str) -> None:
                 if page_key == current:
                     active_styles.append(
                         f".st-key-fs-nav-{page_key} button {{"
-                        " border-color: rgba(227, 179, 83, 0.28);"
-                        " background: var(--fs-gold-soft);"
-                        " color: var(--fs-gold-bright);"
-                        " box-shadow: inset 2px 0 0 var(--fs-gold);"
+                        " border-color: var(--fs-admin-accent-line);"
+                        " background: var(--fs-admin-accent-soft);"
+                        " color: var(--fs-ice);"
+                        " box-shadow: inset 2px 0 0 var(--fs-ice);"
                         " }"
                     )
         if active_styles:
@@ -3042,7 +3042,7 @@ def main() -> None:
     allowed = _ROLE_PAGES.get(role, frozenset())
     if not allowed:
         with st.sidebar:
-            brand.render_compact_brand(subtitle="管理端 · 支撑轨道")
+            brand.render_compact_brand(subtitle="管理端 · 支撑轨道", variant="console")
             if st.button(
                 "退出登录",
                 icon=":material/logout:",
@@ -3057,6 +3057,7 @@ def main() -> None:
             title_accent="Saturn",
             tagline="当前账号无管理端角色",
             chips=("访问受限",),
+            variant="console",
         )
         admin_ui.render_warn_card(
             "当前账号无管理端权限",
@@ -3092,6 +3093,7 @@ def main() -> None:
         title_accent="Saturn",
         tagline=str(header["tagline"]),
         chips=header["chips"],
+        variant="console",
     )
     _render_flash()
 

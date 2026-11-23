@@ -1,11 +1,12 @@
-"""浏览器侧状态：低价值访问令牌的 Cookie 记忆（T0-4 后仅剩问答端访问门）。
+"""浏览器侧状态：同文档脚本执行与低价值 Cookie 工具。
 
 Streamlit 的 ``st.session_state`` 绑定在 websocket 会话上，浏览器刷新会创建
 新会话并清空状态。这里用 ``st.context.cookies`` 读取「初始请求」携带的
-Cookie，并通过同文档脚本（``st.html``，旧版回退 iframe）写入/清除 Cookie。
+Cookie，并通过同文档脚本（``st.html``，旧版回退 iframe）写入/清除 Cookie
+或在页面内执行脚本（问答端用它把主区滚动到最新消息）。
 
 安全边界（T0-4）：脚本写入的 Cookie 无法设为 HttpOnly，因此只允许保存
-低价值数据——目前仅剩问答端最外层访问令牌门（``finrag_access_token``）。
+低价值数据。问答端已改为系统账号登录门禁，不再使用访问令牌 Cookie；
 **管理端登录 token 与问答端登录 token 一律只存 ``st.session_state``，
 不落任何 JS 可读 Cookie**；浏览器刷新后须重新登录（已知取舍）。历史遗留
 的 ``finrag_admin_token`` Cookie 由管理端在登录/退出时下发清除脚本移除。

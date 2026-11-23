@@ -80,17 +80,24 @@ def render_brand_header(
     title_accent: str = "Saturn",
     tagline: str = "分层知识 · 多级检索 · 可溯源问答",
     chips: Sequence[str] = ("引用溯源", "拒答机制", "私有化合规"),
+    variant: str = "dialogue",
 ) -> None:
     """渲染深空金环品牌页头（Hero）。
 
     问答端与管理端共用；标题中的强调词使用亮金色。
+    ``variant="console"`` 只切换 class 钩子（``fs-hero--console`` /
+    ``fs-chip--console``），由管理端样式接管冰蓝控制台配色；
+    默认输出与问答端逐字一致。
     """
+    console = variant == "console"
+    section_class = "fs-hero fs-hero--console" if console else "fs-hero"
+    chip_class = "fs-chip fs-chip--console" if console else "fs-chip"
     chip_html = "".join(
-        f'<span class="fs-chip">{html.escape(str(chip))}</span>' for chip in chips
+        f'<span class="{chip_class}">{html.escape(str(chip))}</span>' for chip in chips
     )
     st.markdown(
         f"""
-        <section class="fs-hero" aria-label="FinRAG Saturn">
+        <section class="{section_class}" aria-label="FinRAG Saturn">
           {mark_img(css_class="fs-hero__mark", alt="FinRAG Saturn 品牌符号")}
           <div class="fs-hero__copy">
             <div class="fs-hero__eyebrow">{html.escape(eyebrow)}</div>
@@ -111,8 +118,18 @@ def render_compact_brand(
     title_prefix: str = "FinRAG",
     title_accent: str = "Saturn",
     subtitle: str = "金融知识问答",
+    variant: str = "dialogue",
 ) -> None:
-    """渲染侧边栏紧凑品牌行（符号 + 字标 + 可选副标题）。"""
+    """渲染侧边栏紧凑品牌行（符号 + 字标 + 可选副标题）。
+
+    ``variant="console"`` 使用 ``fs-side-brand--console`` 钩子，
+    由管理端样式切换为冰蓝控制台身份；默认输出与问答端逐字一致。
+    """
+    brand_class = (
+        "fs-side-brand fs-side-brand--console"
+        if variant == "console"
+        else "fs-side-brand"
+    )
     subtitle_html = (
         f'<div class="fs-side-brand__sub">{html.escape(subtitle)}</div>'
         if subtitle
@@ -129,7 +146,7 @@ def render_compact_brand(
             css_class="fs-side-brand__mark", alt="FinRAG Saturn 品牌符号"
         )
     st.markdown(
-        '<div class="fs-side-brand">'
+        f'<div class="{brand_class}">'
         f"{mark_html}"
         "<div>"
         f'<div class="fs-side-brand__name">{html.escape(title_prefix)} '
