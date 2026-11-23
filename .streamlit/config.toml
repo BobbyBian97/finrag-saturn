@@ -1,7 +1,19 @@
+# 双主题：深空金环（暗）/ 晨光金环（亮）。
+# [theme] 为两端共享项；同时定义 [theme.light] 与 [theme.dark] 后，
+# Streamlit 主菜单出现 System / Light / Dark 切换，选择存于浏览器本地。
+# 自定义 CSS 通过 light-dark() 自动跟随当前主题（见 theme.py）。
 [theme]
 base = "dark"
+font = "sans serif"
+
+[theme.dark]
 primaryColor = "#E3B353"
 backgroundColor = "#0B1220"
-secondaryBackgroundColor = "#131D30"
+secondaryBackgroundColor = "#111A2B"
 textColor = "#E8EDF7"
-font = "sans serif"
+
+[theme.light]
+primaryColor = "#8A611F"
+backgroundColor = "#F7F4EC"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1B2434"
