@@ -6,7 +6,7 @@ import shutil
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import BinaryIO
 
 from finrag_saturn.core.exceptions import NotFoundError, ProviderError
@@ -31,8 +31,16 @@ class LocalStorage:
             raise ProviderError(f"本地存储根目录不可写：{self.root}")
 
     def _resolve(self, key: str) -> Path:
-        """拒绝绝对路径、反斜杠与 .. 段，并校验解析结果仍在 root 内。"""
-        if not key or Path(key).is_absolute() or Path(key).drive or "\\" in key:
+        """拒绝绝对路径、盘符、反斜杠与 .. 段，并校验解析结果仍在 root 内。"""
+        # POSIX 下 Path("C:/...").drive 为空，用 PureWindowsPath 兜底，
+        # 保证存储键在 Linux/Windows 上都不会被解释为盘符路径。
+        if (
+            not key
+            or Path(key).is_absolute()
+            or Path(key).drive
+            or PureWindowsPath(key).drive
+            or "\\" in key
+        ):
             raise ProviderError(f"非法存储键：{key!r}")
         if any(part in {"", ".", ".."} for part in key.split("/")):
             raise ProviderError(f"非法存储键：{key!r}")

@@ -68,6 +68,7 @@ def test_put_failure_cleans_partial_file(storage: LocalStorage) -> None:
         "",
         "/etc/passwd",
         "C:/windows/system32",
+        "C:relative.txt",
         "a\\b.txt",
         "a/../b.txt",
         "../escape.txt",
