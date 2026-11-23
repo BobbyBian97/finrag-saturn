@@ -2,28 +2,30 @@
 # For every backup artifact in the staging dir (manifest files stay in
 # plaintext per policy), produces <file>.age with the public recipient key,
 # verifies the ciphertext exists, then DELETES the plaintext and appends an
-# auditable line to data\t1\backup-log.csv (time, file, sha256, operator).
-# After this script the staging dir holds .age packages + manifests only:
-# safe to hand off once the off-machine approval record exists (see
-# deploy\backup\README.md).
+# auditable line to <local>\backups\backup-log.csv (time, file, sha256,
+# operator). After this script the staging dir holds .age packages +
+# manifests only: safe to hand off once the off-machine approval record
+# exists (see deploy\backup\README.md).
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\backup\encrypt-backups.ps1
 # Params:
-#   -Staging  staging dir (default <repo>\data\backups\t1\staging)
-#   -DataRoot repo data dir (default <repo>\data)
+#   -Staging  staging dir (default <local>\backups\t1\staging)
+#   -LocalRoot finrag-saturn-local root (default: FINRAG_LOCAL_DIR, then the
+#              sibling folder, then the repo root)
 param(
     [string]$Staging = "",
-    [string]$DataRoot = ""
+    [string]$LocalRoot = ""
 )
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-if (-not $DataRoot) { $DataRoot = Join-Path $root "data" }
-if (-not $Staging) { $Staging = Join-Path $DataRoot "backups\t1\staging" }
+. (Join-Path $root "deploy\_paths.ps1")
+if (-not $LocalRoot) { $LocalRoot = Get-FinragLocalRoot -RepoRoot $root }
+if (-not $Staging) { $Staging = Join-Path $LocalRoot "backups\t1\staging" }
 
-$ageExe   = Join-Path $DataRoot "bin\age.exe"
-$pubFile  = Join-Path $DataRoot "t1\age\age.pub"
-$keyFile  = Join-Path $DataRoot "t1\age\age.key"
-$logCsv   = Join-Path $DataRoot "t1\backup-log.csv"
+$ageExe   = Join-Path $LocalRoot "tools\age\age.exe"
+$pubFile  = Join-Path $LocalRoot "secrets\backup\age\age.pub"
+$keyFile  = Join-Path $LocalRoot "secrets\backup\age\age.key"
+$logCsv   = Join-Path $LocalRoot "backups\backup-log.csv"
 
 foreach ($p in @($ageExe, $pubFile)) {
     if (-not (Test-Path $p)) { Write-Error "missing: $p (run the age setup in deploy\backup\README.md first)"; exit 1 }

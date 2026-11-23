@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
-"""生成《生产部署拓扑》drawio 源文件并导出 PNG（T0-7）。
+"""生成《生产部署拓扑》drawio 源文件并导出 PNG。
 
 drawio 为图形主源（app.diagrams.net / 桌面版可直接编辑），PNG 为导出产物：
 优先调用本机 drawio 桌面 CLI（scale 1.5）；未安装时用 matplotlib 以同一套
 布局数据渲染同名 PNG 作为导出兜底（布局一次定义、双后端重放）。
 
-内容对应《生产可用整体实施方案》第 3 章目标拓扑与 3.1 网络矩阵：
-- 公网（阶段 1 仍 SSH -R 隧道；T1+ Caddy 同源反代，迁云后直连）；
-- 宿主 Windows：Streamlit 问答端 8501 / 管理端 8502（仅局域网）/
-  FastAPI 8010 + arq worker / SQLite+BM25（T0 现状）/ Ollama（模型 D 盘）；
-- WSL Podman（D 盘）：PG17 / Qdrant / Meili / Valkey / MinIO（既有）/
-  Xinference（T2b 可选）/ 监控（T3）；
-- 网络矩阵标注：宿主→容器 127.0.0.1 发布端口、容器→宿主走 WSL 网关、
-  管理端仅局域网 host 级入口。
-颜色语义：实线金 = T0 现状；虚线冰蓝 = T1/T2 目标；暗虚线 = T3 规划。
+内容对应 2026-11-23 全容器化改造后的生产拓扑：
+- 公网：https://finrag.ai-bong.cn（腾讯云 nginx TLS 终结）→ 反向 SSH 隧道
+  → finrag-tunnel → finrag-caddy:8088 → finrag-qa / finrag-api；
+- 局域网：Windows portproxy :8089 → finrag-caddy:8089 → finrag-admin；
+- Windows 宿主：只保留原生 Ollama（127.0.0.1:11434）、portproxy/防火墙、
+  最高权限登录任务（WSL 保活 + 刷新 portproxy + 启动 17 个 unit）；
+- WSL2 Ubuntu-22.04 rootful Podman 4.6.2 + systemd Quadlet：17 个容器、
+  2 个网络（finrag-net / finrag-monitor）；
+- 运行时配置/密钥/数据/日志/语料集中在仓库同级 finrag-saturn-local（不入 git）。
+颜色语义：实线金 = 用户/公网流量与隧道；虚线冰蓝 = 容器间调用（finrag-net
+DNS）；暗虚线 = 宿主 ↔ 容器桥接与管理。
 
 坐标约定：matplotlib 设计坐标（左下原点），S=10 缩放到 drawio 页面像素（Y 翻转）。
 
@@ -101,192 +103,228 @@ MUTED_DASH = dict(color=C["muted"], dashed=True)
 
 
 def build_layout() -> list[dict]:
-    """第 3 章拓扑 + 3.1 网络矩阵（设计坐标，左下原点）。"""
+    """全容器化生产拓扑（设计坐标，左下原点）。"""
     prims: list[dict] = []
 
     prims.append(brand(21, 153))
-    prims.append(label(44, 154.5, "FinRAG-Saturn · 生产部署拓扑", size=21,
+    prims.append(label(44, 154.5, "FinRAG-Saturn · 全容器化生产部署拓扑", size=21,
                        color=C["text"], weight=True, ha="left", anchor="left"))
     prims.append(label(
         44, 148.8,
-        "方案第 3 章目标拓扑与 3.1 网络矩阵 ｜ 实线金 = T0 现状 · 虚线冰蓝 = T1/T2 目标 · 暗虚线 = T3 规划",
+        "腾讯云 nginx TLS 终结 → 反向 SSH 隧道 → finrag-caddy ｜ WSL rootful Podman + systemd Quadlet 编排 17 个容器 ｜ Windows 仅保留原生 Ollama 与网络启动项",
         size=10.5, color=C["muted"], ha="left", anchor="left"))
     prims.append(label(
-        232, 154.5, "生产可用实施方案 v1.0 · 2026-11-18",
+        232, 154.5, "v0.2.0 · 2026-11-23",
         size=8.5, color=C["muted"], ha="right", anchor="right"))
 
     # ---- 入口层（公网 / 局域网）----
     prims.append(box(
-        44, 130, 56, 14, title="公网访客",
-        sub=("finrag.ai-bong.cn（腾讯云 nginx 反代）",),
+        14, 132, 76, 14, title="公网访客",
+        sub=("https://finrag.ai-bong.cn · 腾讯云 nginx（TLS 终结）",
+             "proxy_pass → 服务器 127.0.0.1:8501 → 反向 SSH"),
         fill=C["surface"], stroke=C["gold_deep"], sw=1.5,
-        title_color=C["gold_bright"]))
+        title_color=C["gold_bright"], sub_size=7.2))
     prims.append(box(
-        146, 130, 64, 14, title="局域网用户",
-        sub=("192.168.x / VPN · 与公网共用访问令牌门",),
+        150, 132, 76, 14, title="局域网用户",
+        sub=("http://<LAN-IP>:8089 · 仅家庭 LAN",
+             "浏览器 → Windows portproxy → WSL:8089"),
         fill=C["surface"], stroke=C["gold_deep"], sw=1.5,
-        title_color=C["gold_bright"]))
+        title_color=C["gold_bright"], sub_size=7.2))
 
-    # ---- 宿主 Windows 大箱 ----
-    prims.append(box(14, 68, 212, 58, title="", sub=(),
+    # ---- 宿主 Windows 大箱（只保留运行底座）----
+    prims.append(box(14, 86, 212, 42, title="", sub=(),
                      fill=C["surface"], stroke=C["line"], sw=1.5))
-    prims.append(box(15.2, 124.1, 209.6, 0.9, title="", sub=(),
+    prims.append(box(15.2, 127.1, 209.6, 0.9, title="", sub=(),
                      fill=C["gold"], stroke="none", sw=0))
-    prims.append(label(16, 120.5, "宿主 Windows 10（演示机）· 应用与推理 · D 盘",
-                       size=11.5, color=C["gold_bright"], weight=True,
-                       ha="left", anchor="left"))
+    prims.append(label(
+        16, 122.3,
+        "Windows 10 宿主 · 仅保留运行底座（无 Python / Streamlit / Caddy / ssh）",
+        size=11.5, color=C["gold_bright"], weight=True,
+        ha="left", anchor="left"))
 
     prims.append(box(
-        18, 100, 28, 14, title="Caddy",
-        sub=("T1/T2 反代", "绑 80/443 · ACME", "安全头到浏览器"),
-        fill=C["surface2"], stroke=C["ice"], sw=1.2, dashed=True,
-        title_color=C["ice"], sub_size=7.5))
+        18, 102, 44, 14, title="finrag-saturn-local",
+        sub=("config/ secrets/ data/ logs/", "corpus/ backups/ reports/ · 不入 git"),
+        fill=C["surface2"], stroke=C["chip_line"], sw=1.2,
+        title_color=C["text"], title_size=9.5, sub_size=7.2))
     prims.append(box(
-        52, 100, 40, 14, title="问答端 Streamlit",
-        sub=("Windows :8501 · 0.0.0.0", "T0 现状 · SSE 流式"),
-        fill=C["surface2"], stroke=C["gold_deep"], sw=1.8,
-        title_color=C["gold_bright"]))
+        66, 102, 46, 14, title="登录自启任务",
+        sub=("FinRAG-Saturn-Local · 最高权限", "WSL 保活 · 启动 17 个 unit"),
+        fill=C["surface2"], stroke=C["gold_deep"], sw=1.4,
+        title_color=C["gold_bright"], title_size=9.5, sub_size=7.2))
     prims.append(box(
-        98, 100, 40, 14, title="管理端 Streamlit",
-        sub=("Windows :8502", "仅局域网 · host 级入口"),
-        fill=C["surface2"], stroke=C["gold_deep"], sw=1.8,
-        title_color=C["gold_bright"]))
+        116, 102, 50, 14, title="portproxy / 防火墙",
+        sub=(":8089 → WSL:8089", "WSL-IP:11434 → 127.0.0.1:11434"),
+        fill=C["surface2"], stroke=C["gold_deep"], sw=1.4,
+        title_color=C["gold_bright"], title_size=9.5, sub_size=7.2))
     prims.append(box(
-        144, 100, 42, 14, title="FastAPI :8010",
-        sub=("uvicorn + arq worker", "T0 现状 · to_thread 接入"),
-        fill=C["surface2"], stroke=C["gold_deep"], sw=1.8,
-        title_color=C["gold_bright"]))
-    prims.append(box(
-        190, 100, 32, 14, title="Ollama（宿主）",
-        sub=("127.0.0.1:11434", "模型落 D 盘"),
-        fill=C["surface2"], stroke=C["gold_deep"], sw=1.8,
-        title_color=C["gold_bright"]))
+        170, 102, 52, 14, title="Ollama（Windows 原生）",
+        sub=("127.0.0.1:11434 · 模型 D 盘", "生产模型 qwen2.5-8k"),
+        fill=C["surface2"], stroke=C["gold_deep"], sw=1.6,
+        title_color=C["gold_bright"], title_size=9.5, sub_size=7.2))
 
-    prims.append(box(
-        52, 74, 40, 20, title="访问令牌门",
-        sub=("FINRAG_ACCESS_TOKEN", "qa_app 校验", "（T0-3 后叠加登录授权）"),
-        fill=C["surface"], stroke=C["gold_deep"], sw=1, dashed=True,
-        title_color=C["text"], sub_size=7.5))
-    prims.append(box(
-        96, 74, 42, 20, title="SQLite + 自研 BM25",
-        sub=("T0 现状唯一实现", "data/finrag.db", "断电降级双实现保留"),
-        fill=C["surface2"], stroke=C["gold_deep"], sw=1.2,
-        title_color=C["gold_bright"], sub_size=7.5))
-    prims.append(box(
-        144, 74, 42, 20, title="（T1 秘密与备份通道）",
-        sub=("secrets 模板 · age 加密备份", "审批 + 恢复演练（T1-4/5）"),
-        fill=C["surface"], stroke=C["chip_line"], sw=1, dashed=True,
-        title_color=C["muted"], sub_size=7.5))
-    prims.append(box(
-        190, 74, 32, 20, title="容器 → 宿主",
-        sub=("WSL 网关地址", "非 127.0.0.1", "（3.1 矩阵）"),
-        fill=C["surface"], stroke=C["muted"], sw=1, dashed=True,
-        title_color=C["muted"], sub_size=7.5))
+    prims.append(label(
+        18, 89,
+        "宿主只保留三件：Ollama · portproxy/防火墙 · 最高权限登录任务；"
+        "Python / Streamlit / Caddy / ssh 已全部迁入容器",
+        size=8, color=C["muted"], ha="left", anchor="left"))
 
     # ---- WSL Podman 大箱（D 盘）----
-    prims.append(box(14, 12, 212, 48, title="", sub=(),
+    prims.append(box(14, 8, 212, 74, title="", sub=(),
                      fill=C["surface"], stroke=C["line"], sw=1.5))
-    prims.append(box(15.2, 59.1, 209.6, 0.9, title="", sub=(),
+    prims.append(box(15.2, 81.1, 209.6, 0.9, title="", sub=(),
                      fill=C["gold"], stroke="none", sw=0))
     prims.append(label(
-        16, 55.5, "WSL2 Podman（Ubuntu-22.04 · D 盘 ext4.vhdx）· 中间件底座（T1 上栈）",
+        16, 77.0,
+        "WSL2 Ubuntu-22.04 · rootful Podman 4.6.2 + systemd Quadlet（D 盘 ext4.vhdx）"
+        " · 17 容器 / 2 网络（finrag-net · finrag-monitor）",
         size=11.5, color=C["gold_bright"], weight=True, ha="left", anchor="left"))
 
+    # 上行：边缘与宿主桥接
     prims.append(box(
-        18, 30, 40, 20, title="PostgreSQL 17",
-        sub=("唯一事实源", "用户/授权/审计/文档/chunks", "连接池 + Alembic"),
-        fill=C["surface2"], stroke=C["ice"], sw=1.2, dashed=True,
-        title_color=C["ice"], sub_size=7.5))
+        18, 62, 52, 12, title="finrag-tunnel",
+        sub=("反向 SSH · 指数退避重连", "出站 -R → 腾讯云 127.0.0.1:8501"),
+        fill=C["surface2"], stroke=C["gold_deep"], sw=1.4,
+        title_color=C["gold_bright"], title_size=9.5, sub_size=7))
     prims.append(box(
-        62, 30, 40, 20, title="Qdrant",
-        sub=("向量 · payload 过滤", "corpus/level/anchor 契约", "1024 维（T0-1）"),
-        fill=C["surface2"], stroke=C["ice"], sw=1.2, dashed=True,
-        title_color=C["ice"], sub_size=7.5))
+        74, 62, 90, 12, title="finrag-caddy",
+        sub=(":8088 公网隧道回程 · :8089 局域网入口",
+             "/api → finrag-api:8010 ｜ 其余 → qa / admin"),
+        fill=C["surface2"], stroke=C["gold_deep"], sw=1.4,
+        title_color=C["gold_bright"], title_size=9.5, sub_size=7))
     prims.append(box(
-        106, 30, 40, 20, title="MeiliSearch",
-        sub=("全文 · charabia 中文", "index_text + chunk_id", "自研 BM25 退回开关"),
-        fill=C["surface2"], stroke=C["ice"], sw=1.2, dashed=True,
-        title_color=C["ice"], sub_size=7.5))
-    prims.append(box(
-        150, 30, 40, 20, title="Valkey 8",
-        sub=("任务触发与重试", "状态以 PG documents 为真源", "arq max_jobs=1"),
-        fill=C["surface2"], stroke=C["ice"], sw=1.2, dashed=True,
-        title_color=C["ice"], sub_size=7.5))
-    prims.append(box(
-        194, 30, 28, 20, title="MinIO",
-        sub=("既有 · :9000", "文件桶 finrag", "Podman Quadlet 自启"),
-        fill=C["surface2"], stroke=C["gold_deep"], sw=1.5,
-        title_color=C["gold_bright"], sub_size=7.5))
+        170, 62, 52, 12, title="finrag-ollama-bridge",
+        sub=("host 网络 · socat :11434", "→ Windows 网关 → 原生 Ollama"),
+        fill=C["surface2"], stroke=C["muted"], sw=1.2,
+        title_color=C["body"], title_size=9.5, sub_size=7))
 
+    # 应用层
     prims.append(box(
-        18, 14, 40, 14, title="Xinference",
-        sub=("T2b 可选 · rerank/推理", "FINRAG_RERANK_BASE_URL"),
-        fill=C["surface"], stroke=C["ice"], sw=1, dashed=True,
-        title_color=C["ice"], sub_size=7.5))
+        18, 44, 52, 12, title="finrag-api",
+        sub=("FastAPI :8010 · 入口 alembic 升级", "发布 127.0.0.1:8010（仅运维）"),
+        fill=C["surface2"], stroke=C["gold_deep"], sw=1.4,
+        title_color=C["gold_bright"], title_size=9.5, sub_size=7))
     prims.append(box(
-        62, 14, 84, 14, title="Prometheus + Grafana + Loki",
-        sub=("T3 观测栈 · feature/observability 合入", "JSON 日志 / 指标 / 大盘"),
-        fill=C["surface"], stroke=C["muted"], sw=1, dashed=True,
-        title_color=C["muted"], sub_size=7.5))
+        74, 44, 44, 12, title="finrag-worker",
+        sub=("arq 异步接入 · 单并发", "状态回写 PG · 支持恢复"),
+        fill=C["surface2"], stroke=C["gold_deep"], sw=1.4,
+        title_color=C["gold_bright"], title_size=9.5, sub_size=7))
     prims.append(box(
-        150, 14, 72, 14, title="容器约定",
-        sub=("固定镜像 tag · healthcheck 全配 · 卷挂 D 盘 · Quadlet 随 WSL systemd 自启"),
-        fill=C["surface"], stroke=C["chip_line"], sw=1,
-        title_color=C["text"], sub_size=7.5))
+        122, 44, 44, 12, title="finrag-qa",
+        sub=("Streamlit :8501", "容器内 · 不发布端口"),
+        fill=C["surface2"], stroke=C["gold_deep"], sw=1.4,
+        title_color=C["gold_bright"], title_size=9.5, sub_size=7))
+    prims.append(box(
+        170, 44, 52, 12, title="finrag-admin",
+        sub=("Streamlit :8502", "仅经 caddy :8089 暴露"),
+        fill=C["surface2"], stroke=C["gold_deep"], sw=1.4,
+        title_color=C["gold_bright"], title_size=9.5, sub_size=7))
 
-    # ---- 边（3.1 网络矩阵）----
-    prims.append(edge((72, 130), (72, 114), **GOLD_SOLID, lw=2.6,
-                      label="SSH -R 127.0.0.1:8501（T0 现状）",
-                      label_at=(74, 122), label_color=C["gold_bright"]))
-    prims.append(edge((52, 130), (32, 114), **ICE_DASH,
-                      label="T1+：Caddy 同源反代 → 迁云后直连",
-                      label_at=(34, 125), label_color=C["ice"]))
-    prims.append(edge((46, 107), (52, 107), **ICE_DASH))
+    # 中间件层（finrag-net）
+    mw = (
+        (18, "PostgreSQL 17", "finrag-pg:5432", "事实源 · 审计/用户"),
+        (52.6, "Qdrant", "finrag-qdrant:6333", "向量 · payload 过滤"),
+        (87.2, "Meilisearch", "finrag-meili:7700", "全文 · 中文分词"),
+        (121.8, "Valkey 8", "finrag-valkey:6379", "arq 队列 · 持久重试"),
+        (156.4, "Xinference", "finrag-xinference:9997", "可选重排 · rerank"),
+        (191, "MinIO", "finrag-minio:9000", "对象存储 · 桶 finrag"),
+    )
+    for x, title, dns, note in mw:
+        prims.append(box(
+            x, 26, 31, 14, title=title, sub=(dns, note),
+            fill=C["surface"], stroke=C["ice"], sw=1.2,
+            title_color=C["ice"], title_size=9, sub_size=7))
+
+    # 监控层（finrag-monitor 为主）
+    prims.append(box(
+        18, 11, 44, 12, title="Prometheus",
+        sub=("抓取 finrag-api:8010 /metrics", "finrag-net + finrag-monitor"),
+        fill=C["surface"], stroke=C["muted"], sw=1.1,
+        title_color=C["muted"], title_size=9, sub_size=7))
+    prims.append(box(
+        65, 11, 36, 12, title="Grafana",
+        sub=(":3000 回环", "看板 · 告警"),
+        fill=C["surface"], stroke=C["muted"], sw=1.1,
+        title_color=C["muted"], title_size=9, sub_size=7))
+    prims.append(box(
+        104, 11, 34, 12, title="Loki",
+        sub=(":3100 回环", "日志聚合"),
+        fill=C["surface"], stroke=C["muted"], sw=1.1,
+        title_color=C["muted"], title_size=9, sub_size=7))
+    prims.append(box(
+        141, 11, 42, 12, title="Promtail",
+        sub=("只读 local/logs", "4 个日志 job"),
+        fill=C["surface"], stroke=C["muted"], sw=1.1,
+        title_color=C["muted"], title_size=9, sub_size=7))
+    prims.append(box(
+        186, 11, 36, 12, title="finrag-monitor（网络）",
+        sub=("监控专用 · prometheus 双归属", "与 finrag-net 隔离"),
+        fill=C["surface"], stroke=C["chip_line"], sw=1, dashed=True,
+        title_color=C["muted"], title_size=8.5, sub_size=7))
+
+    # ---- 边 ----
+    # 公网：从左侧留白绕开宿主箱，强调隧道由容器主动外连、公网无入站端口
     prims.append(edge(
-        (32, 100), (150, 96.5), **ICE_DASH,
-        points=((32, 96.5),),
-        label="Caddy → API host 级路由（安全头同源直达浏览器）",
-        label_at=(52, 95), label_size=7.5, label_color=C["ice"]))
-    prims.append(edge((160, 130), (128, 114), **GOLD_SOLID, lw=2.2,
-                      label="仅局域网/VPN · 不入公网（阶段 1）",
-                      label_at=(132, 125), label_color=C["gold_bright"]))
-    prims.append(edge((92, 107), (144, 107), **GOLD_SOLID, lw=2.2,
-                      label="127.0.0.1:8010（宿主回环）",
-                      label_at=(94, 109.3), label_size=7.5,
-                      label_color=C["body"]))
-    prims.append(edge((186, 107), (190, 107), **GOLD_SOLID, lw=2.2))
-    prims.append(label(185.5, 109.3, "127.0.0.1:11434", size=7.5,
-                       color=C["body"], ha="right", anchor="right"))
-    prims.append(edge((144, 100), (138, 94), **GOLD_SOLID, lw=2.2,
-                      label="T0 现状：SQLite + BM25",
-                      label_at=(140, 98.5), label_size=7.5,
-                      label_color=C["body"], label_ha="right"))
-    prims.append(edge((52, 100), (52, 94), **GOLD_SOLID, lw=1.6))
-
-    # 宿主 → 容器（127.0.0.1 发布端口）
-    prims.append(edge((165, 100), (165, 60), **ICE_DASH, lw=3.0,
-                      label="宿主 → 容器：127.0.0.1:发布端口（localhostForwarding · MinIO 先例）",
-                      label_at=(167, 79), label_size=8, label_color=C["ice"]))
-    # 容器 → 宿主（WSL 网关，反向）
-    prims.append(edge((200, 60), (200, 74), **MUTED_DASH, lw=1.8,
-                      label="反连宿主走网关",
-                      label_at=(202, 66), label_size=7.5, label_color=C["muted"]))
+        (14, 139), (18, 66), **GOLD_SOLID, lw=2.4,
+        points=((6, 139), (6, 66)),
+        label="出站 SSH -R → 腾讯云；公网无入站端口",
+        label_at=(18, 84), label_size=7.5, label_color=C["gold_bright"]))
+    # 局域网：浏览器 → Windows portproxy → caddy :8089
+    prims.append(edge(
+        (188, 132), (141, 116), **GOLD_SOLID, lw=2.2,
+        label="http://<LAN-IP>:8089", label_at=(152, 123),
+        label_size=7.5, label_color=C["gold_bright"]))
+    prims.append(edge(
+        (141, 102), (119, 74), **GOLD_SOLID, lw=2.2,
+        label="portproxy → WSL:8089", label_at=(121, 84.5),
+        label_size=7.5, label_color=C["gold_bright"]))
+    # 隧道 → caddy
+    prims.append(edge((70, 68), (74, 68), **GOLD_SOLID, lw=2.4))
+    # caddy 分发到 api / qa / admin（一条汇流总线）
+    prims.append(edge(
+        (100, 62), (44, 56), **ICE_DASH, lw=2.0,
+        points=((100, 58.5), (44, 58.5)),
+        label="api:8010", label_at=(52, 60.2), label_size=7,
+        label_color=C["ice"]))
+    prims.append(edge(
+        (115, 62), (144, 56), **ICE_DASH, lw=2.0,
+        points=((115, 58.5), (144, 58.5)),
+        label="qa", label_at=(126, 60.2), label_size=7,
+        label_color=C["ice"]))
+    prims.append(edge(
+        (130, 62), (196, 56), **ICE_DASH, lw=2.0,
+        points=((130, 58.5), (196, 58.5)),
+        label="admin（:8089）", label_at=(166, 60.2), label_size=7,
+        label_color=C["ice"]))
+    # 应用 → 中间件：容器 DNS 直连
+    prims.append(edge(
+        (44, 44), (103, 40), **ICE_DASH, lw=2.0,
+        points=((44, 41.5), (103, 41.5)),
+        label="容器 DNS 直连：PG · Qdrant · Meili · Valkey · MinIO",
+        label_at=(46, 42.8), label_size=7, label_color=C["ice"]))
+    # 容器 → 宿主 Ollama：host.containers.internal 经桥接与 portproxy 回环
+    prims.append(edge(
+        (196, 74), (196, 102), **GOLD_SOLID, lw=2.2,
+        label="host.containers.internal → 网关 :11434（portproxy 回 127.0.0.1）",
+        label_at=(198, 90), label_size=7.5, label_color=C["gold_bright"],
+        label_ha="right"))
 
     # ---- 图例与页脚 ----
-    prims.append(label(16, 6.5, "图例：", size=9, color=C["text"], weight=True,
+    prims.append(label(16, 5.8, "图例：", size=9, color=C["text"], weight=True,
                        ha="left", anchor="left"))
-    prims.append(edge((22, 6.5), (30, 6.5), **GOLD_SOLID, lw=2.4))
-    prims.append(label(31, 6.5, "T0 现状已运行", size=8.5, color=C["body"],
+    prims.append(edge((22, 5.8), (30, 5.8), **GOLD_SOLID, lw=2.4))
+    prims.append(label(31, 5.8, "用户 / 公网流量与隧道", size=8.5, color=C["body"],
                        ha="left", anchor="left"))
-    prims.append(edge((48, 6.5), (56, 6.5), **ICE_DASH, lw=2.4))
-    prims.append(label(57, 6.5, "T1/T2 目标（Caddy/PG/Qdrant/Meili/Valkey/Xinference）",
-                       size=8.5, color=C["body"], ha="left", anchor="left"))
-    prims.append(edge((104, 6.5), (112, 6.5), **MUTED_DASH, lw=2.4))
-    prims.append(label(113, 6.5, "T3 规划（观测栈）", size=8.5, color=C["body"],
-                       ha="left", anchor="left"))
+    prims.append(edge((58, 5.8), (66, 5.8), **ICE_DASH, lw=2.4))
+    prims.append(label(67, 5.8, "容器间调用（finrag-net DNS）", size=8.5,
+                       color=C["body"], ha="left", anchor="left"))
+    prims.append(edge((100, 5.8), (108, 5.8), **MUTED_DASH, lw=2.4))
+    prims.append(label(109, 5.8, "宿主 ↔ 容器桥接与管理", size=8.5,
+                       color=C["body"], ha="left", anchor="left"))
     prims.append(label(
-        232, 2.5,
-        "无人值守可用性为演示级（WSL 自启依赖 Windows 登录）；宿主→容器/容器→宿主路径为 3.1 冒烟第一项",
+        232, 2.4,
+        "运行时文件与密钥集中在仓库同级 finrag-saturn-local（不入 git）"
+        " · 开机自启依赖 Windows 用户登录的最高权限登录任务",
         size=8, color=C["muted"], ha="right", anchor="right"))
     return prims
 

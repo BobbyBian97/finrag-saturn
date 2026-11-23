@@ -1,16 +1,15 @@
-# FinRAG-Saturn T1-6 controlled power drill: wsl --shutdown -> keepalive
-# re-boot -> poll until the four Quadlet services are healthy again. minio/
-# maxkb have restart=always but no Quadlet unit; podman-restart.service is
-# expected to bring them back on the cold boot (verified 2026-11-18), and
-# this script still issues a `podman start` fallback if they do not appear.
-# Then healthcheck.ps1 + port checks -> timeline report at
-# data\t1\power-drill-<ts>.md.
+# FinRAG-Saturn controlled power drill (containerized stack):
+# wsl --shutdown -> keepalive re-boot -> poll until the 17 Quadlet units are
+# active and the API/public/admin edges answer again inside WSL. Then:
+# healthcheck.ps1 (Windows layer: Ollama, portproxy, edges) -> portproxy
+# refresh if the WSL IP changed (re-runs setup-network.ps1 when elevated).
+# Writes a timeline report to <finrag-saturn-local>\data\experiments\t1\
+# power-drill-<ts>.md.
 #
-# Windows-side services (Streamlit 8501/8502, API 8010, Caddy, tunnel) are
-# NOT affected; MinIO uploads are unavailable for the ~1-2 min window while
-# the WSL VM is down. Refuses to run without -Confirm, and refuses to
-# shutdown a stack that is not currently all-healthy (drill only, never a
-# repair tool). Idempotent: every run writes its own timestamped report.
+# Windows-native Ollama is NOT affected (only WSL restarts); maxkb and other
+# unrelated containers are not touched by this drill.
+# Refuses to run without -Confirm, and refuses to shutdown a stack that is
+# not currently healthy (drill only, never a repair tool).
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\t1-power-drill.ps1 -Confirm
 param([switch]$Confirm)
@@ -19,19 +18,24 @@ $env:WSL_UTF8 = "1"
 $DISTRO = "Ubuntu-22.04"
 $TS = Get-Date -Format "yyyyMMdd-HHmmss"
 $root = Split-Path -Parent $PSScriptRoot
-$report = Join-Path $root "data\t1\power-drill-$TS.md"
+. (Join-Path $PSScriptRoot "_paths.ps1")
+$local = Get-FinragLocalRoot -RepoRoot $root
+$report = Join-Path $local "data\experiments\t1\power-drill-$TS.md"
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $report) | Out-Null
 $healthcheck = Join-Path $PSScriptRoot "healthcheck.ps1"
-if (-not (Test-Path $healthcheck)) {
-    Write-Host "healthcheck.ps1 not found at $healthcheck"
-    exit 1
-}
-$core = @("finrag-pg", "finrag-qdrant", "finrag-meili", "finrag-valkey")
+$wslRepo = ConvertTo-WslPath $root
+
+$units = @("finrag-pg", "finrag-qdrant", "finrag-meili", "finrag-valkey",
+           "finrag-xinference", "finrag-minio", "finrag-ollama-bridge",
+           "finrag-api", "finrag-worker", "finrag-qa", "finrag-admin",
+           "finrag-caddy", "finrag-tunnel", "finrag-prometheus",
+           "finrag-grafana", "finrag-loki", "finrag-promtail")
 
 if (-not $Confirm) {
     Write-Host "This script runs `wsl --shutdown`. Re-run with -Confirm to proceed."
     exit 1
 }
+if (-not (Test-Path $healthcheck)) { Write-Host "healthcheck.ps1 not found"; exit 1 }
 
 $timeline = @()
 $t0 = Get-Date
@@ -41,30 +45,35 @@ function Stamp([string]$milestone) {
     Write-Host ("[+{0,6:N1}s] {1}" -f $dt, $milestone)
 }
 
-function Get-Ps() { @(& wsl.exe -d $DISTRO podman ps --format "{{.Names}} {{.Status}}" 2>$null) }
-function Core-Healthy($ps) {
-    foreach ($c in $core) {
-        if (-not (@($ps | Where-Object { $_ -like "$c Up*healthy*" }))) { return $false }
-    }
-    return $true
+function Wsl-ActiveUnits {
+    $out = @(& wsl.exe -d $DISTRO -u root -- systemctl is-active @($units | ForEach-Object { "$_.service" }) 2>$null)
+    return @($out | Where-Object { "$_" -eq "active" }).Count
+}
+function Wsl-HttpOk([string]$Url) {
+    & wsl.exe -d $DISTRO -u root -- curl -fsS --max-time 3 $Url 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+function Wsl-StackHealthy {
+    return ((Wsl-ActiveUnits) -ge 16) -and
+        (Wsl-HttpOk "http://127.0.0.1:8010/healthz") -and
+        (Wsl-HttpOk "http://127.0.0.1:8088/_stcore/health") -and
+        (Wsl-HttpOk "http://127.0.0.1:8089/")
 }
 
 # ---- 0) refuse to drill a broken stack -------------------------------------
-if (-not (Core-Healthy (Get-Ps))) {
-    Write-Host "pre-check FAILED: core containers not all Up (healthy); not drilling."
+& wsl.exe -d $DISTRO -u root -- bash -lc "cd '$wslRepo' && bash deploy/healthcheck.sh" 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "pre-check FAILED: deploy/healthcheck.sh did not pass; not drilling."
     exit 1
 }
-Write-Host "pre-check OK: all four core containers healthy before shutdown."
+Write-Host "pre-check OK: WSL stack healthcheck passed."
 
-# ---- 1) the controlled power cut --------------------------------------------
-Stamp "wsl --shutdown issued (all WSL containers stop; MinIO upload window opens)"
+# ---- 1) controlled power cut ------------------------------------------------
+Stamp "wsl --shutdown issued (all WSL containers stop; API/QA/admin/tunnel down)"
 & wsl.exe --shutdown | Out-Null
 $tDown = Get-Date
 Stamp "WSL VM fully stopped; outage window starts here"
 Start-Sleep -Seconds 2
-# keepalive client (same as deploy\start-local.ps1): holds the distro open.
-# A holder that survived the shutdown (stale wsl.exe) would otherwise leave
-# two keepalives after the drill, so reuse it instead of spawning a second.
 $wslHolder = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like "*sleep infinity*" }
 if (-not $wslHolder) {
@@ -77,106 +86,81 @@ if (-not $wslHolder) {
 }
 
 # ---- 2) poll until everything is back ----------------------------------------
-$vmAt = $null; $unitsAt = $null; $healthyAt = $null; $minioAt = $null; $maxkbAt = $null
-$startedMinio = $false; $startedMaxkb = $false
-$deadline = (Get-Date).AddMinutes(8)
+$vmAt = $null; $unitsAt = $null; $healthyAt = $null
+$deadline = (Get-Date).AddMinutes(15)
 while ((Get-Date) -lt $deadline) {
-    if (-not $unitsAt) {
-        $u = @(& wsl.exe -d $DISTRO systemctl is-active finrag-pg.service finrag-qdrant.service finrag-meili.service finrag-valkey.service 2>$null)
-        if (-not $vmAt -and (@($u).Count -gt 0)) { $vmAt = Get-Date; Stamp "WSL VM responding to first command" }
-        if (@($u).Count -ge 4 -and (@($u | Where-Object { "$_" -eq "active" }).Count -eq 4)) {
-            $unitsAt = Get-Date; Stamp "four Quadlet units active"
-        }
+    if (-not $vmAt) {
+        & wsl.exe -d $DISTRO -u root -- true 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { $vmAt = Get-Date; Stamp "WSL VM responding to first command" }
+    }
+    if ($vmAt -and -not $unitsAt) {
+        $n = Wsl-ActiveUnits
+        if ($n -ge 17) { $unitsAt = Get-Date; Stamp "17 Quadlet units active" }
     }
     if ($unitsAt -and -not $healthyAt) {
-        if (Core-Healthy (Get-Ps)) { $healthyAt = Get-Date; Stamp "four core containers healthy (systemd auto-start)" }
+        if (Wsl-StackHealthy) { $healthyAt = Get-Date; Stamp "API/QA/admin edges healthy (systemd auto-start)" }
     }
-    if ($healthyAt -and -not $minioAt) {
-        $ps = Get-Ps
-        if (@($ps | Where-Object { $_ -like "finrag-minio Up*" })) { $minioAt = Get-Date; Stamp "finrag-minio Up" }
-        elseif (-not $startedMinio) {
-            & wsl.exe -d $DISTRO podman start finrag-minio 2>$null | Out-Null
-            $startedMinio = $true; Stamp "finrag-minio did not auto-start: podman start issued"
-        }
-    }
-    if ($healthyAt -and -not $maxkbAt) {
-        $ps = Get-Ps
-        if (@($ps | Where-Object { $_ -like "maxkb Up*" })) { $maxkbAt = Get-Date; Stamp "maxkb Up" }
-        elseif (-not $startedMaxkb) {
-            & wsl.exe -d $DISTRO podman start maxkb 2>$null | Out-Null
-            $startedMaxkb = $true; Stamp "maxkb did not auto-start: podman start issued"
-        }
-    }
-    if ($unitsAt -and $healthyAt -and $minioAt -and $maxkbAt) { break }
+    if ($healthyAt) { break }
     Start-Sleep -Seconds 5
 }
 
-# ---- 3) full-stack verification ---------------------------------------------
+# ---- 3) Windows-side verification -------------------------------------------
 $conn = @()
-foreach ($port in @(5432, 6379)) {
-    $t = Test-NetConnection -ComputerName 127.0.0.1 -Port $port -WarningAction SilentlyContinue
-    $conn += ,@("TCP $port reachable", [bool]$t.TcpTestSucceeded)
-}
-foreach ($pair in @(
-        @("HTTP 6333 /readyz", "http://127.0.0.1:6333/readyz"),
-        @("HTTP 7700 /health", "http://127.0.0.1:7700/health"),
-        @("HTTP 9000 /minio/health/live", "http://127.0.0.1:9000/minio/health/live"),
-        @("HTTP 8080 maxkb page", "http://127.0.0.1:8080/"))) {
-    try {
-        $r = Invoke-WebRequest -Uri $pair[1] -UseBasicParsing -TimeoutSec 10
-        # NOTE: parenthesize the label - the comma operator binds tighter
-        # than "+", so `A + "x", $bool` silently concatenates the bool into
-        # the string and leaves the tuple with no second element.
-        $conn += ,@(($pair[0] + " = 200"), ($r.StatusCode -eq 200))
-    } catch { $conn += ,@(($pair[0] + " = 200"), $false) }
+$proxyFixed = $false
+$wslIps = (& wsl.exe -d $DISTRO -u root -- hostname -I 2>$null) -split '\s+'
+$wslIp = @($wslIps | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' }) | Select-Object -First 1
+$proxy = @(& netsh.exe interface portproxy show v4tov4 2>$null)
+$p8089 = @($proxy | Where-Object { $_ -match '^0\.0\.0\.0\s+8089\s+' }) | Select-Object -First 1
+$proxyStale = [bool](-not ($p8089 -and $wslIp -and ($p8089 -match [regex]::Escape($wslIp))))
+if ($proxyStale) {
+    Stamp "portproxy 8089 is stale after reboot (current WSL IP $wslIp)"
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass `
+            -File (Join-Path $PSScriptRoot "network\setup-network.ps1") | Out-Null
+        if ($LASTEXITCODE -eq 0) { $proxyFixed = $true; Stamp "setup-network.ps1 re-ran OK (portproxy refreshed)" }
+        else { Stamp "setup-network.ps1 FAILED" }
+    } else {
+        Stamp "portproxy refresh needs admin: run deploy\network\setup-network.ps1 elevated"
+    }
+} else {
+    Stamp "portproxy 8089 already points at $wslIp"
 }
 
-Stamp "running healthcheck.ps1 (6 checks)"
+Stamp "running healthcheck.ps1"
 $hcOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $healthcheck 2>&1
 $hcExit = $LASTEXITCODE
 $hcPass = ($hcExit -eq 0)
-if ($hcPass) { Stamp "healthcheck 6/6 PASS" } else { Stamp "healthcheck FAILED" }
-
-$allConn = $true
-foreach ($c in $conn) { if (-not $c[1]) { $allConn = $false } }
-if ($allConn) { Stamp "connectivity checks PASS (4 ports + minio + maxkb)" }
+if ($hcPass) { Stamp "healthcheck PASS" } else { Stamp "healthcheck FAILED" }
 
 $tEnd = Get-Date
-$recoverySec = ($tEnd - $t0).TotalSeconds
 $coreSec = if ($healthyAt) { ($healthyAt - $t0).TotalSeconds } else { -1 }
-# outage = services actually down (VM stopped -> four core containers
-# healthy again); wall-clock recovery additionally counts the pre-check and
-# the shutdown itself.
 $outageSec = if ($healthyAt) { ($healthyAt - $tDown).TotalSeconds } else { -1 }
-$drillOk = ($hcPass -and $allConn -and $healthyAt -and $minioAt -and $maxkbAt)
+$drillOk = ($healthyAt -and $hcPass)
 
 # ---- 4) report ----------------------------------------------------------------
-$goal = if ($outageSec -le 180) { "meets" } else { "EXCEEDS" }
+$goal = if ($outageSec -le 600) { "meets" } else { "EXCEEDS" }
 $tl = ($timeline | ForEach-Object { "- $_" })
 @(
-"# FinRAG-Saturn T1-6 power drill report",
+"# FinRAG-Saturn power drill report (containerized stack)",
 "",
 "- run: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  result: $(if ($drillOk) { 'PASS' } else { 'FAIL' })",
-"- scenario: wsl --shutdown (full VM cold stop) -> keepalive reboot -> systemd auto-start",
-"- outage window (VM stopped -> four core containers healthy): $([math]::Round($outageSec,1)) s ($goal the <= 180 s goal)",
-"- full wall clock incl. pre-check/shutdown/healthcheck: $([math]::Round($recoverySec,1)) s",
+"- scenario: wsl --shutdown (full VM cold stop) -> keepalive reboot -> systemd/Quadlet auto-start",
+"- outage window (VM stopped -> 17 units + API/edges healthy): $([math]::Round($outageSec,1)) s ($goal the <= 600 s goal)",
+"- total wall clock incl. pre-check/shutdown/healthcheck: $([math]::Round(($tEnd - $t0).TotalSeconds,1)) s",
 "",
 "## Timeline",
 "",
 $tl,
 "",
-"## Post-drill checks",
+"## Post-drill notes",
 "",
-($conn | ForEach-Object { "- $($_[0]): $(if ($_[1]) { 'PASS' } else { 'FAIL' })" }),
-"- healthcheck.ps1: $(if ($hcPass) { '6/6 PASS' } else { 'FAIL (see console)' })",
+"- Windows-native Ollama never stopped (not part of the WSL VM).",
+"- portproxy after boot: $(if ($proxyStale) { if ($proxyFixed) { 'refreshed by setup-network.ps1' } else { 'STALE - run setup-network.ps1 elevated' } } else { 'already current' }).",
+"- healthcheck.ps1: $(if ($hcPass) { 'PASS' } else { 'FAIL (see console)' }).",
 "",
-"## Notes",
-"",
-"- Windows-side services (Streamlit/Caddy/tunnel) never went down; only the",
-"  WSL middleware + MinIO upload path had a ~$([math]::Round($recoverySec/60,1)) min window.",
-"- minio auto-start: $(if ($startedMinio) { 'NO - podman-restart.service did not bring it back; script fallback issued podman start' } else { 'yes (podman-restart.service honored restart=always)' }); maxkb auto-start: $(if ($startedMaxkb) { 'NO - script fallback issued podman start' } else { 'yes (podman-restart.service)' }).",
-"",
-"$(if ($drillOk) { '**Overall: PASS - stack self-recovered within goal**' } else { '**Overall: FAIL - see timeline**' })"
+"$(if ($drillOk) { '**Overall: PASS - stack self-recovered**' } else { '**Overall: FAIL - see timeline**' })"
 ) | Set-Content -Path $report -Encoding utf8
 
 Write-Host ""

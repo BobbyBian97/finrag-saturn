@@ -16,8 +16,9 @@
   ON CONFLICT 覆盖：10 张表约束面不一，全删全放语义唯一、可无限重放；
 - ``--apply`` 拒绝目标库名为 finrag（生产切换由 orchestrator 另行执行），
   演练库用 finrag_t2a；
-- 产物：``data/t2/etl-report-<ts>.json``（行数、链校验和前后值、耗时、
-  源/目标 DSN 脱敏）；``--dry-run`` 只读源并打印计划。
+- 产物：``finrag-saturn-local/data/experiments/t2/etl-report-<ts>.json``
+  （行数、链校验和前后值、耗时、源/目标 DSN 脱敏）；``--dry-run``
+  只读源并打印计划。
 
 用法（工作树根目录）：
     python scripts/t2_etl_sqlite_to_pg.py --dry-run
@@ -40,8 +41,11 @@ from urllib.parse import urlparse
 
 _REPO = Path(__file__).resolve().parents[1]
 _SRC = _REPO / "src"
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
+for _p in (_SRC, _REPO / "scripts"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import _local_paths  # noqa: E402
 
 from finrag_saturn.adapters.stores.pg_store import redact_dsn  # noqa: E402
 from finrag_saturn.core.security.audit_chain import (  # noqa: E402
@@ -459,7 +463,9 @@ def _plan_summary(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="T2a ETL：SQLite → PG 元数据迁移")
     parser.add_argument(
-        "--source", default="data/finrag.db", help="源 SQLite（默认生产库路径）"
+        "--source",
+        default=str(_local_paths.data_dir() / "db" / "finrag.db"),
+        help="源 SQLite（默认 finrag-saturn-local/data/db/finrag.db）",
     )
     parser.add_argument(
         "--dsn", default="", help="目标 PG DSN（默认取环境变量 FINRAG_PG_DSN）"
@@ -468,7 +474,11 @@ def main(argv: list[str] | None = None) -> int:
         "--apply", action="store_true",
         help="实际写入目标库（默认 dry-run 只读源）；拒绝目标库名为 finrag",
     )
-    parser.add_argument("--report-dir", default="data/t2", help="报告与快照目录")
+    parser.add_argument(
+        "--report-dir",
+        default=str(_local_paths.data_dir() / "experiments" / "t2"),
+        help="报告与快照目录（默认 local/data/experiments/t2）",
+    )
     parser.add_argument(
         "--keep-snapshot", action="store_true", help="迁移后保留只读快照文件"
     )

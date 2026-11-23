@@ -7,7 +7,8 @@
 
 用法：
     PYTHONPATH=src python scripts/t0_build_probes.py \
-        --db data/t0/finrag-demo.db --out data/t0/probes.json
+        --db ../finrag-saturn-local/data/experiments/t0/finrag-demo.db \
+        --out ../finrag-saturn-local/data/experiments/t0/probes.json
 
 已存在的 --out 拒绝覆盖（冻结语义）；确需重建加 --force-frozen。
 """

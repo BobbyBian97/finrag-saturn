@@ -107,9 +107,13 @@ Every question can be replayed stage by stage: HTTP entry, authentication, BM25/
 
 - Python **3.10+**
 - An OpenAI-compatible LLM endpoint (local Ollama, Xinference, an internal gateway, or a cloud API)
-- Optional: Podman / Docker for production middleware such as PostgreSQL, Qdrant, Meilisearch, Valkey, and MinIO
+- Production: WSL2 Ubuntu-22.04 + rootful Podman 4.6.2 (Quadlet); Windows keeps a native Ollama
 
-The minimal setup needs only SQLite and local file storage — no containers required.
+The minimal local setup needs only SQLite and local file storage — no containers.
+The production stack runs **17 Podman containers** (middleware, application,
+edge, tunnel, monitoring); see
+[`deploy/podman/INVENTORY.md`](deploy/podman/INVENTORY.md) for the full
+inventory and [`deploy/podman/README.md`](deploy/podman/README.md) for setup.
 
 ### 1. Clone and install
 
@@ -130,6 +134,12 @@ Add the matching extra when you need PostgreSQL, distributed indexing, the arq q
 ```bash
 cp .env.example .env
 ```
+
+Local evaluation may use the repository-root `.env`; the **production
+container stack** reads `finrag-saturn-local/config/.env` (override with
+`FINRAG_LOCAL_DIR`). Secrets, data, logs, and corpus all live in that sibling
+`finrag-saturn-local` directory (never committed); `install-app.sh` renders it
+into the container's `/etc/finrag/app.env` with container DNS endpoints.
 
 A minimal working configuration (local Ollama + local file storage) is shown below; keep the other defaults:
 
@@ -157,6 +167,9 @@ FINRAG_ADMIN_PASSWORD=ChangeMe_Strong-2026!
 > - For OpenAI embeddings, set `FINRAG_EMBEDDING_MODEL=text-embedding-3-small` and `FINRAG_EMBEDDING_DIM=1536`.
 > - You can also set `FINRAG_EMBEDDING_ENABLE=false` to run BM25-only; vector recall and score-based refusal are then disabled.
 > - Changing the embedding model or dimension requires re-ingesting documents or rebuilding the index; mixed dimensions break retrieval.
+> - The demo stack uses the 8K-context `qwen2.5-8k`:
+>   `ollama create qwen2.5-8k -f deploy/ollama/Modelfile-qwen8k`, then set
+>   `FINRAG_CHAT_MODEL=qwen2.5-8k` in `local/config/.env`.
 > - See [`.env.example`](.env.example) for the full reference.
 
 ### 3. Start the API (single process)
@@ -279,7 +292,7 @@ See [`.env.example`](.env.example) for the complete reference. Frequently used g
 | Variable | Default | Description |
 | --- | --- | --- |
 | `FINRAG_ENV` | `dev` | `dev` allows development fallbacks; `prod` requires Bearer / login-cookie auth and disables `/docs` and `/openapi.json`. |
-| `FINRAG_DATA_DIR` / `FINRAG_DB_PATH` | `data` / `data/finrag.db` | Data directory and SQLite path (`data/` is gitignored). |
+| `FINRAG_DATA_DIR` / `FINRAG_DB_PATH` | `data` / `data/finrag.db` | Local-development data directory and SQLite path (`data/` is gitignored); the container installer rewrites it to `/app/data`, with host runtime files under `finrag-saturn-local/data`. |
 | `FINRAG_BASE_URL` / `FINRAG_API_KEY` / `FINRAG_CHAT_MODEL` | OpenAI / empty / `gpt-4o-mini` | OpenAI-compatible LLM endpoint. |
 | `FINRAG_EMBEDDING_ENABLE` / `_MODEL` / `_DIM` | `true` / `bge-m3` / `1024` | Vector recall; disabling leaves BM25 only. |
 | `FINRAG_RERANK_ENABLE` / `_MODEL` / `_BASE_URL` | `false` / empty / empty | Optional rerank; an empty endpoint reuses `FINRAG_BASE_URL`. |
@@ -301,14 +314,45 @@ See [`.env.example`](.env.example) for the complete reference. Frequently used g
 
 ## Deployment & operations
 
-### Production checklist
+### Production deployment (container stack)
 
-- Terminate TLS at a reverse proxy (Caddy / Nginx); expose only the Q&A console and `/api`. Keep the admin console on the internal network.
-- Keep the API single-process. Ingest large documents via `POST /api/v1/documents/async` and poll the document status from the admin console.
-- Deploy PostgreSQL, Qdrant, Meilisearch, Valkey, and rerank inference with Podman / Quadlet if needed; use a private MinIO bucket or local disk for files.
-- Monitoring stack (Prometheus + Grafana + Loki + Promtail): see [`deploy/monitoring/README.md`](deploy/monitoring/README.md).
-- Back up objects before the database. Encryption, off-machine approval, keys, and restore drills are documented in [`deploy/backup/README.md`](deploy/backup/README.md).
-- TLS, data-directory ACLs, audit retention, and default-account handling for Level 3 classified protection (MLPS 2.0) are covered in [`docs/等保三级部署与安全配置.md`](docs/等保三级部署与安全配置.md).
+The production runtime is managed entirely by rootful Podman + systemd
+Quadlet inside WSL2 Ubuntu-22.04 (**17 containers**: 5 middleware, 2
+storage/bridge, 4 application, 2 edge, 4 monitoring). Windows keeps only the
+**native Ollama** (`127.0.0.1:11434`), portproxy/firewall rules, and one
+elevated logon task. Full image/volume/network/secret/port tables:
+[`deploy/podman/INVENTORY.md`](deploy/podman/INVENTORY.md).
+
+| Entry | Address | Path |
+| --- | --- | --- |
+| Public Q&A | `https://finrag.ai-bong.cn` | Tencent nginx (TLS) → reverse SSH tunnel → `finrag-tunnel` → `finrag-caddy:8088` → `finrag-qa:8501` |
+| LAN admin | `http://<LAN-IP>:8089` | Windows portproxy → WSL `finrag-caddy:8089` → `finrag-admin:8502` |
+| API (local) | `http://127.0.0.1:8010` | `finrag-api` loopback publish (ops/health/backup) |
+| Monitoring | `http://127.0.0.1:3000` | Grafana; Prometheus 9090 and Loki 3100 are loopback-only |
+
+```bash
+# WSL root, repository root (idempotent):
+bash deploy/podman/install-all.sh
+
+# Windows, elevated, once (logon autostart; WSL distros are per-user, so no SYSTEM task):
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy\install-autostart.ps1
+
+# Daily health checks:
+bash deploy/healthcheck.sh
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy\healthcheck.ps1
+```
+
+- Keep the API single-process (one uvicorn instance per container). Ingest
+  large documents via `POST /api/v1/documents/async` and poll document status.
+- Runtime config, secrets, data, logs, and corpus live in the sibling
+  `finrag-saturn-local` (never committed); the installer rewrites endpoints to
+  container DNS and carries secret values through unchanged (never rotates).
+- Monitoring: [`deploy/monitoring/README.md`](deploy/monitoring/README.md);
+  backup objects before the database:
+  [`deploy/backup/README.md`](deploy/backup/README.md); edge/tunnel:
+  [`deploy/caddy/README.md`](deploy/caddy/README.md).
+- TLS, data-directory ACLs, audit retention, and default-account handling for
+  Level 3 classified protection (MLPS 2.0): [`docs/等保三级部署与安全配置.md`](docs/等保三级部署与安全配置.md).
 
 ### Operations quick reference
 
@@ -316,6 +360,11 @@ See [`.env.example`](.env.example) for the complete reference. Frequently used g
 python -m pytest                    # unit + end-to-end + layering tests
 python -m ruff check .              # static checks
 python -m finrag_saturn.cli audit-verify   # audit-chain integrity
+
+# Container stack (WSL root):
+podman ps --filter name=finrag- --format '{{.Names}} {{.Status}}'
+systemctl status finrag-* --no-pager
+podman logs -f finrag-api
 ```
 
 Monitoring endpoints:
@@ -346,9 +395,11 @@ finrag-saturn/
 │  ├─ adapters/        # OpenAI-compatible models, parsers, SQLite/PG, Qdrant/Meilisearch, MinIO
 │  └─ observability/   # Tracing, metrics, structured logging
 ├─ tests/              # Unit / end-to-end / layering tests
-├─ deploy/             # Startup scripts, Podman, Caddy, monitoring, backup and restore drills
-├─ docs/               # Requirements, architecture, compliance, design specs, acceptance records
+├─ deploy/             # container/ (images) podman/ (Quadlet) caddy/ monitoring/ backup/ network/
+├─ docs/               # Requirements, architecture, compliance, design specs, deployment topology
 └─ assets/             # Brand assets and application screenshots
+
+finrag-saturn-local/   # sibling, never committed: config/ secrets/ data/ logs/ corpus/ backups/ tools/
 ```
 
 ## Development & testing
@@ -370,7 +421,7 @@ Layering is asserted by `tests/test_layering.py`: `ui/`, `api/` → `services/` 
 | — | [Level 3 classified protection deployment and security](docs/等保三级部署与安全配置.md) |
 | — | [Deep-space gold-ring design spec](docs/设计规格书-深空金环.md) |
 | — | [CI notes](docs/ci.md) |
-| — | [Middleware deployment (Podman)](deploy/podman/README.md) · [Monitoring stack](deploy/monitoring/README.md) · [Backup & restore](deploy/backup/README.md) · [Caddy edge](deploy/caddy/README.md) |
+| — | [Container deployment (Podman)](deploy/podman/README.md) · [Inventory](deploy/podman/INVENTORY.md) · [Monitoring stack](deploy/monitoring/README.md) · [Backup & restore](deploy/backup/README.md) · [Caddy edge](deploy/caddy/README.md) |
 
 Most design and acceptance documents under `docs/` are written in Simplified Chinese.
 

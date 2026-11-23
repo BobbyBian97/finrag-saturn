@@ -36,9 +36,21 @@ from urllib.parse import urlencode, urlparse
 import requests
 
 ROOT = Path(__file__).resolve().parents[2]          # finrag-saturn/
-DATA_DIR = ROOT / "data" / "e2e"
+
+
+def _local_root() -> Path:
+    """运行时目录：FINRAG_LOCAL_DIR → 同级 finrag-saturn-local → repo（CI 回退）。"""
+    override = os.environ.get("FINRAG_LOCAL_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    sibling = ROOT.parent / "finrag-saturn-local"
+    return sibling if sibling.is_dir() else ROOT
+
+
+LOCAL_ROOT = _local_root()
+DATA_DIR = LOCAL_ROOT / "data" / "e2e"
 FIXTURES = DATA_DIR / "fixtures"
-REPORTS = ROOT.parent / "reports"
+REPORTS = LOCAL_ROOT / "reports" / "e2e"
 DB_PATH = DATA_DIR / "finrag-e2e.db"
 LIVE_DB_PATH = DATA_DIR / "finrag-e2e-live.db"
 SERVER_LOG = DATA_DIR / "api.out.log"
@@ -46,7 +58,7 @@ SERVER_LOG = DATA_DIR / "api.out.log"
 # 必填。仅满足配置校验，e2e 不演练 TOTP 绑定流程，测试库不复用）。
 TEST_TOTP_ENC_KEY = base64.b64encode(b"A" * 32).decode()
 
-# 生产演示服务监听 8010（deploy/start-api.ps1）；e2e 任何通道绝不触碰。
+# 生产演示服务监听 8010（finrag-api 容器回环发布）；e2e 任何通道绝不触碰。
 PRODUCTION_PORTS = frozenset({8010})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -114,9 +126,8 @@ def normalize_e2e_env(value: str | None) -> str:
 LOGIN_PASSWORD = "Str0ng-Passw0rd!"
 
 SMALL_PDF = (
-    ROOT.parent
-    / "docs"
-    / "测试资料"
+    LOCAL_ROOT
+    / "corpus"
     / "04_监管政策"
     / "境外放款宏观审慎参数设置.pdf"
 )
@@ -361,6 +372,11 @@ class Suite:
     ``api``/``live`` 默认为已登录用户自动附加 Bearer；``bearer=False``
     显式降级为 X-FinRAG-User 头（伪造/回退场景专用）。问答端在 dev 通道
     保留请求头回退，bob/frozen 等未登录用户仍走 X-FinRAG-User。
+
+    双端账号隔离（3895eda）：三员（sysadmin/secadmin/auditor）Bearer 令牌
+    在问答端一律 403。因此 ``/api/v1/qa/`` 路径默认不附加管理端 Bearer，
+    功能用例在隔离 dev 实例按身份头回退执行；显式 ``bearer=True`` 可复现
+    跨端拒绝（单元测试 tests/test_auth_api.py 已锚定该策略）。
     """
 
     def __init__(self, live_base: str | None, iso_base: str):
@@ -412,16 +428,23 @@ class Suite:
 
     # -- HTTP wrappers ------------------------------------------------------
 
+    @staticmethod
+    def _qa_default_bearer(path: str, bearer: bool | None) -> bool | None:
+        """问答端默认不附管理 Bearer：三员令牌在问答端必 403（双端隔离）。"""
+        if bearer is None and path.startswith("/api/v1/qa/"):
+            return False
+        return bearer
+
     def api(self, method: str, path: str, *, user: str | None = None, bearer: bool | None = None, **kwargs: Any) -> Resp:
         headers: dict[str, str] = dict(kwargs.pop("headers", None) or {})
-        headers.update(self._auth_headers(user, bearer))
+        headers.update(self._auth_headers(user, self._qa_default_bearer(path, bearer)))
         return http(method, self.iso_base + path, headers=headers or None, **kwargs)
 
     def live(self, method: str, path: str, *, user: str | None = None, bearer: bool | None = None, **kwargs: Any) -> Resp:
         if not self.live_base:
             raise RuntimeError("live service disabled")
         headers: dict[str, str] = dict(kwargs.pop("headers", None) or {})
-        headers.update(self._auth_headers(user, bearer))
+        headers.update(self._auth_headers(user, self._qa_default_bearer(path, bearer)))
         return http(method, self.live_base + path, headers=headers or None, **kwargs)
 
     def ask(

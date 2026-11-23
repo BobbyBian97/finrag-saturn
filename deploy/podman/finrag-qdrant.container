@@ -4,7 +4,8 @@
 # "qdrant_api_key" via "type=env" (same verified pattern as finrag-meili on
 # podman 4.6.2). With the key set the REST API requires "api-key: <key>" on
 # every request - the application reads the same value from
-# FINRAG_QDRANT_API_KEY in .env (host copy under data/t1/finrag-secrets.env).
+# FINRAG_QDRANT_API_KEY in local/config/.env (secrets source:
+# finrag-saturn-local/secrets/middleware/finrag-secrets.env).
 # The port stays bound to 127.0.0.1 (LAN exposure blocked by loopback-only
 # publishing); the API key is the second layer, not a replacement.
 # The qdrant image ships /usr/bin/bash but NO curl/wget/busybox, so the
@@ -18,6 +19,7 @@ Description=FinRAG-Saturn: Qdrant vector search (finrag-qdrant)
 [Container]
 Image=docker.io/qdrant/qdrant:v1.13.2
 ContainerName=finrag-qdrant
+Network=finrag-net
 PublishPort=127.0.0.1:6333:6333
 PublishPort=127.0.0.1:6334:6334
 Volume=finrag-qdrant-data:/qdrant/storage

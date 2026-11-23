@@ -78,6 +78,7 @@ Description=FinRAG-Saturn: Xinference rerank inference (finrag-xinference)
 [Container]
 Image=docker.io/xprobe/xinference:v4.2.0-cpu
 ContainerName=finrag-xinference
+Network=finrag-net
 PublishPort=127.0.0.1:9997:9997
 Volume=finrag-xinference-data:/data/xinference
 # WP-4 F1: ro bind mount of the staggered-entry wrapper from the repo.

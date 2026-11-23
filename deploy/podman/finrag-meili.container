@@ -8,6 +8,7 @@ Description=FinRAG-Saturn: Meilisearch full-text search (finrag-meili)
 [Container]
 Image=docker.io/getmeili/meilisearch:v1.15.0
 ContainerName=finrag-meili
+Network=finrag-net
 PublishPort=127.0.0.1:7700:7700
 Volume=finrag-meili-data:/meili_data
 Environment=MEILI_ENV=production

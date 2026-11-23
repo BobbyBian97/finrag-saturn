@@ -3,10 +3,11 @@
 # containers (finrag-pg/-qdrant/-meili/-valkey), sum their memory and
 # compare against the T1 gate (core <= 1.0 GB; the <= 1.6 GB budget that
 # also counts monitoring is a T3 concern and is NOT measured here).
-# minio/maxkb are printed as non-gate reference only. Also reports the
-# WSL ext4.vhdx path + size (must live off the Windows system drive). Writes
-# a Markdown report to data\t1\resource-<ts>.md and prints it; exit 0 only
-# when the gate holds and the vhdx is not on the system drive.
+# all other containers are printed as non-gate reference only. Also reports
+# the WSL ext4.vhdx path + size (must live off the Windows system drive).
+# Writes a Markdown report to <finrag-saturn-local>\data\experiments\t1\
+# resource-<ts>.md and prints it; exit 0 only when the gate holds and the
+# vhdx is not on the system drive.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\t1-resource.ps1
 param([string]$WslVhdx = $env:FINRAG_WSL_VHDX)
@@ -15,7 +16,9 @@ $env:WSL_UTF8 = "1"
 $DISTRO = "Ubuntu-22.04"
 $TS = Get-Date -Format "yyyyMMdd-HHmmss"
 $root = Split-Path -Parent $PSScriptRoot
-$report = Join-Path $root "data\t1\resource-$TS.md"
+. (Join-Path $PSScriptRoot "_paths.ps1")
+$local = Get-FinragLocalRoot -RepoRoot $root
+$report = Join-Path $local "data\experiments\t1\resource-$TS.md"
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $report) | Out-Null
 
 # ---- collect podman stats ---------------------------------------------------

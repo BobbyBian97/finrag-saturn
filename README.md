@@ -107,9 +107,12 @@
 
 - Python **3.10+**
 - 一个 OpenAI 兼容的 LLM 端点（本机 Ollama、Xinference、内网网关或云端 API 均可）
-- 可选：Podman / Docker，用于 PostgreSQL、Qdrant、Meilisearch、Valkey、MinIO 等生产中间件
+- 生产部署：WSL2 Ubuntu-22.04 + rootful Podman 4.6.2（Quadlet），Windows 侧保留原生 Ollama
 
-最低配只需 SQLite + 本地文件存储，无需任何容器即可跑通。
+本地体验最低配只需 SQLite + 本地文件存储，无需任何容器；生产栈为
+**17 个 Podman 容器**（中间件/应用/边缘/隧道/监控），完整清单与端口见
+[`deploy/podman/INVENTORY.md`](deploy/podman/INVENTORY.md)，
+安装运维见 [`deploy/podman/README.md`](deploy/podman/README.md)。
 
 ### 1. 克隆与安装
 
@@ -130,6 +133,11 @@ pip install -e ".[api,ui,dev]"
 ```bash
 cp .env.example .env
 ```
+
+本地体验可直接用仓库根 `.env`；**生产容器栈**以仓库同级的
+`finrag-saturn-local/config/.env` 为唯一配置源（`FINRAG_LOCAL_DIR` 可覆盖，
+密钥/数据/日志/语料也集中在 `finrag-saturn-local`，不入 git），由
+`deploy/podman/install-app.sh` 生成容器内 `/etc/finrag/app.env`。
 
 最小可运行配置（本机 Ollama + 本地文件存储）如下；其余项保持默认即可：
 
@@ -157,6 +165,9 @@ FINRAG_ADMIN_PASSWORD=ChangeMe_Strong-2026!
 > - 使用 OpenAI Embedding 时，设 `FINRAG_EMBEDDING_MODEL=text-embedding-3-small`、`FINRAG_EMBEDDING_DIM=1536`。
 > - 也可以 `FINRAG_EMBEDDING_ENABLE=false` 仅用 BM25 跑通；此时向量召回与分数拒答不参与判定。
 > - 切换 Embedding 模型或维度后必须重新接入 / 全量重建索引，混维会导致检索失败。
+> - 生产演示使用 8K 上下文的 `qwen2.5-8k`：
+>   `ollama create qwen2.5-8k -f deploy/ollama/Modelfile-qwen8k`，
+>   并在 `local/config/.env` 设 `FINRAG_CHAT_MODEL=qwen2.5-8k`。
 > - 完整配置见 [`.env.example`](.env.example)。
 
 ### 3. 启动 API（单进程）
@@ -279,7 +290,7 @@ python -m finrag_saturn.cli audit-verify      # 校验审计哈希链（含尾�
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `FINRAG_ENV` | `dev` | `dev` 允许联调回退；`prod` 强制 Bearer / 登录 Cookie 鉴权，关闭 `/docs` 与 `/openapi.json`。 |
-| `FINRAG_DATA_DIR` / `FINRAG_DB_PATH` | `data` / `data/finrag.db` | 数据目录与 SQLite 路径（`data/` 已 gitignore）。 |
+| `FINRAG_DATA_DIR` / `FINRAG_DB_PATH` | `data` / `data/finrag.db` | 本地开发的数据目录与 SQLite 路径（`data/` 已 gitignore）；生产容器内由安装脚本重写为 `/app/data`，宿主机运行时文件在 `finrag-saturn-local/data`。 |
 | `FINRAG_BASE_URL` / `FINRAG_API_KEY` / `FINRAG_CHAT_MODEL` | OpenAI / 空 / `gpt-4o-mini` | OpenAI 兼容 LLM 端点。 |
 | `FINRAG_EMBEDDING_ENABLE` / `_MODEL` / `_DIM` | `true` / `bge-m3` / `1024` | 向量召回；关闭后仅 BM25。 |
 | `FINRAG_RERANK_ENABLE` / `_MODEL` / `_BASE_URL` | `false` / 空 / 空 | 可选重排；留空端点复用 `FINRAG_BASE_URL`。 |
@@ -301,14 +312,42 @@ python -m finrag_saturn.cli audit-verify      # 校验审计哈希链（含尾�
 
 ## 部署与运维
 
-### 生产部署要点
+### 生产部署（容器栈）
 
-- 反向代理终止 TLS（Caddy / Nginx），只暴露问答端与 `/api`；管理端仅内网开放。
-- API 保持单进程；大文档接入走异步端点 `POST /api/v1/documents/async`，管理端轮询状态。
-- 中间件可用 Podman / Quadlet 部署 PostgreSQL、Qdrant、Meilisearch、Valkey 与重排推理服务；文件存储使用私有 MinIO 桶或本地磁盘。
-- 监控栈 Prometheus + Grafana + Loki + Promtail 见 [`deploy/monitoring/README.md`](deploy/monitoring/README.md)。
-- 备份遵循「先对象、后数据库」：先备份文件存储，再备份数据库；加密与恢复演练脚本见 [`deploy/backup/README.md`](deploy/backup/README.md)。
-- 等保三级要求的 TLS、数据目录 ACL、审计留存、默认账号处置见 [`docs/等保三级部署与安全配置.md`](docs/等保三级部署与安全配置.md)。
+生产运行面全部由 WSL2 Ubuntu-22.04 内的 rootful Podman + systemd Quadlet
+管理（**17 个容器**：中间件 5、存储/桥 2、应用 4、边缘 2、监控 4）。
+Windows 侧只保留**原生 Ollama**（`127.0.0.1:11434`）、portproxy/防火墙与
+一个最高权限登录任务；完整镜像/卷/网络/secret/端口表见
+[`deploy/podman/INVENTORY.md`](deploy/podman/INVENTORY.md)。
+
+| 入口 | 地址 | 链路 |
+| --- | --- | --- |
+| 公网问答端 | `https://finrag.ai-bong.cn` | 腾讯云 nginx（TLS）→ 反向 SSH 隧道 → `finrag-tunnel` → `finrag-caddy:8088` → `finrag-qa:8501` |
+| 局域网管理端 | `http://<局域网IP>:8089` | Windows portproxy → WSL `finrag-caddy:8089` → `finrag-admin:8502` |
+| API（本机） | `http://127.0.0.1:8010` | `finrag-api` 回环发布（运维/健康检查/备份） |
+| 监控 | `http://127.0.0.1:3000` | Grafana；Prometheus 9090、Loki 3100 仅回环 |
+
+```bash
+# WSL 内 root，仓库根目录（幂等）：
+bash deploy/podman/install-all.sh
+
+# Windows 管理员一次性（登记登录自启任务；WSL 发行版按用户注册，不用 SYSTEM 任务）：
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy\install-autostart.ps1
+
+# 日常健康检查：
+bash deploy/healthcheck.sh
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy\healthcheck.ps1
+```
+
+- API 保持单进程（容器即一个 uvicorn 实例）；大文档走异步端点
+  `POST /api/v1/documents/async`，管理端轮询状态。
+- 运行时配置/密钥/数据/日志/语料集中在同级 `finrag-saturn-local`（不入 git）；
+  容器内端点由安装脚本改写为容器 DNS，密钥原值带入、从不轮换。
+- 监控栈见 [`deploy/monitoring/README.md`](deploy/monitoring/README.md)；
+  备份遵循「先对象、后数据库」：[`deploy/backup/README.md`](deploy/backup/README.md)；
+  边缘与隧道见 [`deploy/caddy/README.md`](deploy/caddy/README.md)。
+- 等保三级要求的 TLS、数据目录 ACL、审计留存、默认账号处置见
+  [`docs/等保三级部署与安全配置.md`](docs/等保三级部署与安全配置.md)。
 
 ### 运维速查
 
@@ -316,6 +355,11 @@ python -m finrag_saturn.cli audit-verify      # 校验审计哈希链（含尾�
 python -m pytest                    # 单元 + 端到端 + 分层约束
 python -m ruff check .              # 静态检查
 python -m finrag_saturn.cli audit-verify   # 审计链完整性
+
+# 容器栈（WSL root）：
+podman ps --filter name=finrag- --format '{{.Names}} {{.Status}}'
+systemctl status finrag-* --no-pager
+podman logs -f finrag-api
 ```
 
 监控端点：
@@ -346,9 +390,11 @@ finrag-saturn/
 │  ├─ adapters/        # OpenAI 兼容模型、解析器、SQLite/PG、Qdrant/Meilisearch、MinIO
 │  └─ observability/   # 链路追踪、指标、结构化日志
 ├─ tests/              # 单元 / 端到端 / 分层约束测试
-├─ deploy/             # 启动脚本、Podman、Caddy、监控、备份与恢复演练
-├─ docs/               # 需求、架构、等保、设计规格与验收记录
+├─ deploy/             # container/(镜像) podman/(Quadlet) caddy/ monitoring/ backup/ network/
+├─ docs/               # 需求、架构、等保、设计规格、部署拓扑
 └─ assets/             # 品牌资产与应用截图
+
+finrag-saturn-local/   # 同级目录，不入 git：config/ secrets/ data/ logs/ corpus/ backups/ tools/
 ```
 
 ## 开发与测试
@@ -370,7 +416,7 @@ python -m ruff check .
 | — | [等保三级部署与安全配置](docs/等保三级部署与安全配置.md) |
 | — | [深空金环设计规格书](docs/设计规格书-深空金环.md) |
 | — | [CI 说明](docs/ci.md) |
-| — | [中间件部署（Podman）](deploy/podman/README.md) · [监控栈](deploy/monitoring/README.md) · [备份与恢复](deploy/backup/README.md) · [Caddy 边缘](deploy/caddy/README.md) |
+| — | [容器化部署（Podman）](deploy/podman/README.md) · [容器清单](deploy/podman/INVENTORY.md) · [监控栈](deploy/monitoring/README.md) · [备份与恢复](deploy/backup/README.md) · [Caddy 边缘](deploy/caddy/README.md) |
 
 ## 安全说明
 

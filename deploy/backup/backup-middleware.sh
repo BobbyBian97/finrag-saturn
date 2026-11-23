@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # FinRAG-Saturn T1-4 middleware backup: PG / Qdrant / Meili / Valkey + .env.
 # Runs INSIDE WSL Ubuntu-22.04 (default user root). Stages plaintext
-# artifacts + a manifest into the repo data dir on D: (never C:).
+# artifacts + a manifest into finrag-saturn-local/backups on D: (never C:).
 # Encryption, plaintext wipe and the off-machine approval log are done
 # afterwards on the Windows side by deploy/backup/encrypt-backups.ps1.
 #
 # Usage (from the repo root; WSL inherits the Windows cwd as /mnt/<drive>/...):
 #   wsl.exe -d Ubuntu-22.04 bash deploy/backup/backup-middleware.sh
 # Overridable env vars:
-#   FINRAG_BACKUP_STAGING  staging dir   (default <repo>/data/backups/t1/staging)
-#   FINRAG_SECRETS_FILE    secrets env   (default /root/finrag-secrets.env)
-#   FINRAG_ENV_SRC         repo .env     (default <repo>/.env)
+#   FINRAG_BACKUP_STAGING  staging dir   (default <local>/backups/t1/staging)
+#   FINRAG_SECRETS_FILE    secrets env   (default <local>/secrets/middleware/finrag-secrets.env,
+#                                         falling back to /root/finrag-secrets.env)
+#   FINRAG_ENV_SRC         config env    (default <local>/config/.env)
 #   FINRAG_QDRANT_URL      (default http://127.0.0.1:6333)
 #   FINRAG_MEILI_URL       (default http://127.0.0.1:7700)
 #
@@ -32,9 +33,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-SECRETS_FILE="${FINRAG_SECRETS_FILE:-/root/finrag-secrets.env}"
-ENV_SRC="${FINRAG_ENV_SRC:-$REPO_ROOT/.env}"
-STAGING="${FINRAG_BACKUP_STAGING:-$REPO_ROOT/data/backups/t1/staging}"
+LOCAL_DIR="${FINRAG_LOCAL_DIR:-$REPO_ROOT/../finrag-saturn-local}"
+if [ -n "${FINRAG_SECRETS_FILE:-}" ]; then
+  SECRETS_FILE="$FINRAG_SECRETS_FILE"
+elif [ -r "$LOCAL_DIR/secrets/middleware/finrag-secrets.env" ]; then
+  SECRETS_FILE="$LOCAL_DIR/secrets/middleware/finrag-secrets.env"
+else
+  SECRETS_FILE=/root/finrag-secrets.env
+fi
+ENV_SRC="${FINRAG_ENV_SRC:-$LOCAL_DIR/config/.env}"
+STAGING="${FINRAG_BACKUP_STAGING:-$LOCAL_DIR/backups/t1/staging}"
 QDRANT_URL="${FINRAG_QDRANT_URL:-http://127.0.0.1:6333}"
 MEILI_URL="${FINRAG_MEILI_URL:-http://127.0.0.1:7700}"
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -63,10 +71,10 @@ step "staging dir: $STAGING"
 # encrypt-backups.ps1 together with the rest (never left in plaintext
 # staging long-term, never printed).
 [ -r "$ENV_SRC" ] \
-  || die "repo .env not readable: $ENV_SRC (TOTP enc key must ride the backup chain)"
+  || die "config .env not readable: $ENV_SRC (TOTP enc key must ride the backup chain)"
 cp "$ENV_SRC" "$STAGING/env-$TS.env"
 PRODUCED+=("$STAGING/env-$TS.env")
-step "repo .env staged: env-$TS.env ($(stat -c '%s' "$ENV_SRC") bytes)"
+step "config .env staged: env-$TS.env ($(stat -c '%s' "$ENV_SRC") bytes)"
 
 # --- PostgreSQL: custom-format dump of the finrag database ----------------
 # Local unix-socket auth inside the container is trust, no password needed.

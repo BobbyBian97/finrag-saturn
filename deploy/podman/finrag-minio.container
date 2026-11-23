@@ -1,0 +1,29 @@
+# FinRAG-Saturn 对象存储 MinIO（rootful Quadlet 单元）
+# 接管旧的无单元容器 finrag-minio：数据卷沿用既有 minio-data（绝不删除）。
+# 凭证来自 podman secret（type=env,target=），值与 local/config/.env 的
+# FINRAG_STORAGE_ACCESS_KEY / FINRAG_STORAGE_SECRET_KEY 一致。
+# 不发布宿主端口：应用统一走 finrag-minio:9000。
+[Unit]
+Description=FinRAG-Saturn storage: MinIO (finrag-minio)
+
+[Container]
+Image=docker.io/bitnamilegacy/minio:latest
+ContainerName=finrag-minio
+Network=finrag-net
+Volume=minio-data:/bitnami/minio/data
+Secret=minio_root_user,type=env,target=MINIO_ROOT_USER
+Secret=minio_root_password,type=env,target=MINIO_ROOT_PASSWORD
+Environment=MINIO_DEFAULT_BUCKETS=finrag
+Environment=MINIO_BROWSER=off
+HealthCmd=curl -sf http://127.0.0.1:9000/minio/health/live
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=30s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

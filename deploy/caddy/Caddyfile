@@ -1,9 +1,10 @@
-# FinRAG Saturn edge proxy (T1).
+# FinRAG Saturn edge proxy (containerized T1).
 #
 # Plain HTTP only: public TLS terminates on the Tencent server nginx
 # (https://finrag.ai-bong.cn -> server 127.0.0.1:8501 -> reverse SSH tunnel
-# -> local :8088), so auto_https stays off and the Caddy admin API endpoint
-# is disabled to keep the surface minimal.
+# container -> finrag-caddy:8088), so auto_https stays off and the Caddy
+# admin API endpoint is disabled to keep the surface minimal.
+# Upstreams use finrag-net DNS names (finrag-api / finrag-qa / finrag-admin).
 #
 # Streamlit needs websocket upgrades; Caddy's reverse_proxy passes Upgrade
 # headers through by default, so no extra transport config is required.
@@ -28,16 +29,20 @@
 		-Via
 	}
 	handle /api/* {
-		reverse_proxy 127.0.0.1:8010
+		reverse_proxy finrag-api:8010 {
+			header_up X-Forwarded-Proto https
+		}
 	}
 	handle {
-		reverse_proxy 127.0.0.1:8501
+		reverse_proxy finrag-qa:8501 {
+			header_up X-Forwarded-Proto https
+		}
 	}
 }
 
 # LAN-only admin edge: host/port-level separation from the public entry.
-# Binds all interfaces; exposure is the home LAN (Windows firewall + NAT,
-# same model as the 8501/8502 Streamlit listeners).
+# Binds all interfaces inside the WSL netns; Windows portproxy 8089 ->
+# <WSL-IP>:8089 plus a LAN-subnet firewall rule limit exposure to the home LAN.
 :8089 {
 	header {
 		X-Content-Type-Options "nosniff"
@@ -48,9 +53,9 @@
 		-Via
 	}
 	handle /api/* {
-		reverse_proxy 127.0.0.1:8010
+		reverse_proxy finrag-api:8010
 	}
 	handle {
-		reverse_proxy 127.0.0.1:8502
+		reverse_proxy finrag-admin:8502
 	}
 }

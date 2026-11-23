@@ -49,11 +49,21 @@ pytestmark = pytest.mark.skipif(
     reason="T2c arq 端到端需要 FINRAG_TEST_{VALKEY_URL,VALKEY_PASSWORD,PG_DSN}（默认跳过）",
 )
 
-_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_REPO = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _SUFFIX = f"{os.getpid()}_{random.randint(0, 0xFFFF):04x}"
 _QUEUE = f"finrag:ingest:test:{_SUFFIX}"
+
+
+def _local_data_dir() -> Path:
+    override = os.environ.get("FINRAG_LOCAL_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve() / "data"
+    sibling = _REPO.parent / "finrag-saturn-local"
+    return (sibling if sibling.is_dir() else _REPO) / "data"
+
+
 # 测试素材落 D 盘工作区（禁写 C 盘），会话后清理。
-_WORK_DIR = Path(_REPO) / "data" / "tmp" / f"t2c-arq-{_SUFFIX}"
+_WORK_DIR = _local_data_dir() / "tmp" / f"t2c-arq-{_SUFFIX}"
 _ALL_TABLES = (
     "documents", "files", "chunks", "index_state", "sessions", "messages",
     "users", "password_history", "auth_sessions", "grants",

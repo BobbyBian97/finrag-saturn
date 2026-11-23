@@ -43,7 +43,9 @@ README 顶部的 CI badge 指向该工作流。
 
 ## 本地复跑
 
-在仓库根目录（建议在 git worktree 中执行，避免与在产演示共用 `.env`）：
+在仓库根目录（直接执行即可：e2e 自管隔离实例与独立 SQLite，绝不触碰在产
+容器栈；产物写入同级 `finrag-saturn-local/{data,reports,logs}`，无 local
+目录时回退仓库，供 CI 使用）：
 
 ```bash
 # 与 CI 完全一致的单元测试套件（SQLite 本地栈，无需任何中间件）
@@ -82,7 +84,7 @@ skip，不算失败**。CI 与本地默认只跑 SQLite/本地栈部分。选择
 | `FINRAG_TEST_MEILI_URL` + `FINRAG_TEST_MEILI_KEY` | `test_t2b_engines.py` | Meilisearch 端点与 master key（key 只经环境变量传递，绝不写入仓库） |
 | `FINRAG_TEST_VALKEY_URL` + `FINRAG_TEST_VALKEY_PASSWORD` | `test_t2c_arq.py` | Valkey/Redis 端点与口令，配合 `FINRAG_TEST_PG_DSN` 一起生效 |
 | `FINRAG_PERF_TESTS=1` | `test_chunk_headings.py`、`test_chunk_tokens.py` | 性能门 opt-in（切片性能阈值断言，平时跳过） |
-| `FINRAG_CORPUS_DIR` | `test_chunking_corpus.py` | 真实金融语料目录（与仓库同级、不入 git 的 `docs/测试资料/`）。未设置时该文件跳过语料相关用例 |
+| `FINRAG_CORPUS_DIR` | `test_chunking_corpus.py` | 真实金融语料目录（与仓库同级、不入 git 的 `finrag-saturn-local/corpus/`）。未设置时该文件跳过语料相关用例 |
 | （无环境变量） | `test_storage_minio.py` | moto 集成两例由 `pytest.importorskip("moto")` 门控（`dev` extra 自带 moto）；boto3 相关两例 `importorskip("boto3")`，装了 `minio` extra 才跑 |
 
 本地全量（含门控）示例——仅演练环境使用，DSN 一律指向 `finrag_t2a*`：

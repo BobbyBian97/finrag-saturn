@@ -10,11 +10,11 @@ admin、不 prune 会话/审计、不建 QA 容器；只读检索。
 
 用法:
     FINRAG_ENV_FILE=.env PYTHONPATH=src python scripts/t3_eval_distributed.py \\
-        --probes data/t0/probes.json --mode all \\
-        --out data/t3/eval-distributed-20261119.json
+        --probes ../finrag-saturn-local/data/experiments/t0/probes.json --mode all \\
+        --out ../finrag-saturn-local/data/experiments/t3/eval-distributed-20261119.json
 
     # 可选：附带 T0 基线对比（lift 段）
-    ... --baseline data/t0/eval-full.json
+    ... --baseline ../finrag-saturn-local/data/experiments/t0/eval-full.json
 """
 from __future__ import annotations
 

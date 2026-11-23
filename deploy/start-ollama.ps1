@@ -1,10 +1,13 @@
-# Ollama local LLM runner for FinRAG Saturn.
+# Ollama local LLM runner for FinRAG Saturn (Windows-native; the only
+# non-container runtime component).
 # Start detached:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\start-ollama.ps1
-# Logs: data\ollama.out.log, data\ollama.err.log
+# Logs: <finrag-saturn-local>\logs\ollama.out.log / ollama.err.log
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
-$logDir = Join-Path $root "data"
+. (Join-Path $PSScriptRoot "_paths.ps1")
+$local = Get-FinragLocalRoot -RepoRoot $root
+$logDir = Join-Path $local "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
 # Locate ollama.exe without assuming a machine-specific install path:
@@ -28,19 +31,28 @@ if (-not $ollama -or -not (Test-Path $ollama)) {
     exit 1
 }
 
-$listener = Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction SilentlyContinue
-if ($listener) {
+# Probe the API, not a raw TCP listener: the Windows portproxy for the WSL
+# gateway (<vEthernet>:11434 -> 127.0.0.1:11434) also listens on this port
+# even when Ollama is down, so Get-NetTCPConnection would false-positive.
+$ollamaUp = $false
+try {
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/version" `
+        -TimeoutSec 2 -ErrorAction Stop
+    $ollamaUp = $true
+} catch {}
+if ($ollamaUp) {
     Write-Host "Ollama already listening on 11434"
     return
 }
 
-# Model dir precedence: OLLAMA_MODELS env > repo .env > <repo>\data\ollama-models.
+# Model dir precedence: OLLAMA_MODELS env > local config .env >
+# <finrag-saturn-local>\data\ollama-models (junction to D:\ollama\models).
 # Keep weights off the system drive by default; existing deployments can pin a
-# shared location (e.g. OLLAMA_MODELS=D:/ollama/models) via env or repo .env.
+# shared location (e.g. OLLAMA_MODELS=D:/ollama/models) via env or config .env.
 $modelsDir = $env:OLLAMA_MODELS
 if (-not $modelsDir) {
-    $envFile = Join-Path $root ".env"
-    if (Test-Path $envFile) {
+    $envFile = Get-FinragEnvFile -RepoRoot $root -LocalRoot $local
+    if ($envFile) {
         $line = Select-String -Path $envFile -Pattern '^\s*OLLAMA_MODELS\s*=\s*(.+?)\s*$' -ErrorAction SilentlyContinue |
             Select-Object -First 1
         if ($line) {
@@ -48,7 +60,7 @@ if (-not $modelsDir) {
         }
     }
 }
-if (-not $modelsDir) { $modelsDir = Join-Path $root "data\ollama-models" }
+if (-not $modelsDir) { $modelsDir = Join-Path $local "data\ollama-models" }
 New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
 $env:OLLAMA_MODELS = $modelsDir
 $env:OLLAMA_KEEP_ALIVE = "-1"

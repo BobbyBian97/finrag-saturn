@@ -5,30 +5,31 @@
 # (WSL): scratch db finrag_drill gets canary data, is dumped/dropped/
 # restored/verified row-by-row; the production backup artifact is restored
 # as well; the scratch db is always cleaned up. Qdrant/Meili empty-state
-# (pre-T2) is recorded as a note. Writes data\t1\restore-drill-<ts>.md and
-# exits 0 only on PASS.
+# (pre-T2) is recorded as a note. Writes <local>\data\experiments\t1\
+# restore-drill-<ts>.md and exits 0 only on PASS.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\backup\restore-drill.ps1
 # Params:
-#   -Staging  staging dir (default <repo>\data\backups\t1\staging)
-#   -DataRoot repo data dir (default <repo>\data)
+#   -Staging   staging dir (default <local>\backups\t1\staging)
+#   -LocalRoot finrag-saturn-local root (default: FINRAG_LOCAL_DIR / sibling)
 param(
     [string]$Staging = "",
-    [string]$DataRoot = ""
+    [string]$LocalRoot = ""
 )
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-if (-not $DataRoot) { $DataRoot = Join-Path $root "data" }
-if (-not $Staging) { $Staging = Join-Path $DataRoot "backups\t1\staging" }
+. (Join-Path $root "deploy\_paths.ps1")
+if (-not $LocalRoot) { $LocalRoot = Get-FinragLocalRoot -RepoRoot $root }
+if (-not $Staging) { $Staging = Join-Path $LocalRoot "backups\t1\staging" }
 
-$ageExe   = Join-Path $DataRoot "bin\age.exe"
-$keyFile  = Join-Path $DataRoot "t1\age\age.key"
+$ageExe   = Join-Path $LocalRoot "tools\age\age.exe"
+$keyFile  = Join-Path $LocalRoot "secrets\backup\age\age.key"
 # Resolve the WSL helper next to THIS script: works from the live repo and
 # from any worktree checkout (the old hardcoded .wt\integration path broke
 # DR as soon as that worktree was removed).
 $helper   = Join-Path $PSScriptRoot "restore-drill-pg.sh"
-$drillDir = Join-Path $DataRoot "tmp\restore-drill"
-$reports   = Join-Path $DataRoot "t1"
+$drillDir = Join-Path $LocalRoot "data\tmp\restore-drill"
+$reports  = Join-Path $LocalRoot "data\experiments\t1"
 $TS = Get-Date -Format "yyyyMMdd-HHmmss"
 
 foreach ($p in @($ageExe, $keyFile, $helper)) {

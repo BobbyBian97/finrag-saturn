@@ -1,0 +1,28 @@
+# FinRAG-Saturn 边缘代理（rootful Quadlet 单元）
+# 公网 :8088（仅回环发布，由 finrag-tunnel 反向转发）+ LAN 管理 :8089
+# （0.0.0.0 发布，Windows portproxy/firewall 限定 LAN）。TLS 在腾讯云终止。
+[Unit]
+Description=FinRAG-Saturn edge: Caddy (finrag-caddy)
+After=finrag-api.service finrag-qa.service finrag-admin.service
+Wants=finrag-api.service finrag-qa.service finrag-admin.service
+
+[Container]
+Image=docker.io/library/caddy:2.10-alpine
+ContainerName=finrag-caddy
+Network=finrag-net
+Volume=/etc/finrag/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+PublishPort=127.0.0.1:8088:8088
+PublishPort=0.0.0.0:8089:8089
+# 8089 管理端就绪即视为边缘可用（8088 由 QA 健康决定，不在此重复判定）。
+HealthCmd=wget -q -O /dev/null http://127.0.0.1:8089/
+HealthInterval=15s
+HealthTimeout=10s
+HealthRetries=5
+HealthStartPeriod=30s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

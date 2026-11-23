@@ -30,7 +30,7 @@
 服务端拒绝，先以 SHOW 复核后才开始）；Qdrant 仅 get_collection/count/
 scroll；Meili 仅 httpx GET（settings / documents 翻页），不用 SDK
 （0.43 的 get_tasks 与 pydantic 2.14 不兼容）。全程不打印任何
-口令/密钥/DSN；报告只写 data/t3/。
+口令/密钥/DSN；报告只写 local/data/experiments/t3/。
 
 部分完成兼容：全量重接入（version+1）进行中时仅部分文档 indexed——
 非 indexed 文档不入逐文档一致性判定；pending/indexing 文档的引擎在飞
@@ -57,9 +57,11 @@ from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC = _REPO_ROOT / "src"
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
+for _p in (_SRC, _REPO_ROOT / "scripts"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
+import _local_paths  # noqa: E402
 from finrag_saturn.adapters.stores.pg_store import redact_dsn  # noqa: E402
 from finrag_saturn.adapters.stores.qdrant_index import _point_id  # noqa: E402
 from finrag_saturn.config import load_app_settings  # noqa: E402
@@ -1156,7 +1158,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--out",
         default="",
-        help="报告 JSON 输出路径（缺省 data/t3/audit-<UTC时间戳>.json）",
+        help="报告 JSON 输出路径（缺省 local/data/experiments/t3/audit-<UTC时间戳>.json）",
     )
     parser.add_argument(
         "--max-samples",
@@ -1194,7 +1196,7 @@ def main(argv: list[str] | None = None) -> int:
     tag = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     out_path = (
         Path(args.out) if args.out
-        else _REPO_ROOT / "data" / "t3" / f"audit-{tag}.json"
+        else _local_paths.data_dir() / "experiments" / "t3" / f"audit-{tag}.json"
     )
     logger.info(
         "三层一致性审计开始（只读）：Qdrant=%s Meili=%s",

@@ -3,11 +3,11 @@
 
 用法（Windows GitBash，worktree 为 cwd）：
     PYTHONPATH=src python scripts/t0_ingest_corpus.py \
-        --db data/t0/finrag-demo.db --data-dir "../docs/测试资料" \
+        --db ../finrag-saturn-local/data/experiments/t0/finrag-demo.db \
         --with-embedding --limit 3 --resume
 
 安全约束：
-- ``--db`` 必填，缺省拒绝执行；指向主仓库生产库 data/finrag.db 同样拒绝。
+- ``--db`` 必填，缺省拒绝执行；指向生产库（local/data/db/finrag.db）同样拒绝。
 - sha256 去重：内容哈希与库内已成功（INDEXED）文档重复则跳过（断点续跑幂等）。
 - 混维防护：开启 embedding 时先探测模型维度，与库内既有向量维度不一致即拒绝。
 - 失败文档显式 FAILED 汇总；默认 fail-fast，``--resume`` 失败后继续。
@@ -47,6 +47,7 @@ from finrag_saturn.core.exceptions import IngestError
 from finrag_saturn.services.ingest_service import IngestService
 from finrag_saturn.types import ChunkPolicy, DataLevel, ParseStatus
 
+import _local_paths
 import t0_probe_lib as lib
 
 logger = logging.getLogger("t0_ingest")
@@ -54,6 +55,8 @@ logger = logging.getLogger("t0_ingest")
 _PROD_DB_HINTS = (
     "finrag-saturn/data/finrag.db",
     "finrag-saturn\\data\\finrag.db",
+    "finrag-saturn-local/data/db/finrag.db",
+    "finrag-saturn-local\\data\\db\\finrag.db",
 )
 
 
@@ -66,8 +69,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--data-dir",
-        default=str(_REPO_ROOT.parent / "docs" / "测试资料"),
-        help="语料根目录（默认 repo 同级的 docs/测试资料；含 5/6 大类一级子目录）",
+        default=str(_local_paths.corpus_dir()),
+        help="语料根目录（默认同级 finrag-saturn-local/corpus；含 5/6 大类一级子目录）",
     )
     parser.add_argument(
         "--corpus-map",
@@ -139,7 +142,8 @@ def guard_production_db(db_arg: str, *, allow: bool = False) -> Path:
     ):
         raise SystemExit(
             f"拒绝在疑似生产库上执行：{db_path}\n"
-            "T0 接入只允许指向工作区临时库（如 data/t0/*.db）。"
+            "T0 接入只允许指向工作区临时库"
+            "（如 finrag-saturn-local/data/experiments/t0/*.db）。"
         )
     if db_path.exists():
         # 已存在也不允许是主仓库库的同路径；上面已覆盖，这里保留占位。

@@ -4,14 +4,11 @@
 # /etc/finrag/monitoring/prometheus.yml（容器内只读挂载为
 # /etc/prometheus/prometheus.yml）。
 #
-# 目标是跑在 Windows 宿主机上的 FinRAG API（只读 GET /metrics）。
-# WSL 容器 → Windows 宿主机的可达地址默认取 WSL 默认网关（NAT 网段里
-# Windows 侧的 IP，`ip route show default` 的第 3 列）。若被 Windows
-# 防火墙拦截，按约束**不改宿主机防火墙**：改用实际可达地址重跑安装脚本，
-# 例如（PowerShell 里查 Windows 本机地址后）：
-#   API_TARGET=192.168.x.x:8010 bash deploy/monitoring/install-monitoring.sh
-# 或临时以本机回环验证：API_TARGET=host.containers.internal:8010（netavark
-# 提供的宿主别名，指向 WSL 自身——仅当 API 改跑在 WSL 内时才可达）。
+# 目标地址默认 finrag-api:8010：API 已容器化并接入 finrag-net，
+# finrag-prometheus 同时加入 finrag-net（见单元文件），直接走容器 DNS。
+# 安装期探活走 127.0.0.1:8010（API 容器发布的回环端口）。
+# 如需临时改用其它地址（例如 API 回退到 Windows 原生）：
+#   API_TARGET=host.containers.internal:8010 bash deploy/monitoring/install-monitoring.sh
 global:
   scrape_interval: 15s
   scrape_timeout: 10s

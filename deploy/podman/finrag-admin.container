@@ -1,0 +1,28 @@
+# FinRAG-Saturn 应用栈 - 管理端 Streamlit（rootful Quadlet 单元）
+# 不发布宿主端口；LAN 经 finrag-caddy:8089（Windows portproxy 8089 -> WSL）。
+[Unit]
+Description=FinRAG-Saturn app: Admin Streamlit (finrag-admin)
+After=finrag-api.service
+Wants=finrag-api.service
+
+[Container]
+Image=localhost/finrag-app:__FINRAG_VERSION__
+ContainerName=finrag-admin
+Network=finrag-net
+PodmanArgs=--env-file=/etc/finrag/app.env
+Environment=FINRAG_SERVICE_NAME=admin
+Environment=FINRAG_LOG_DIR=/var/log/finrag
+Volume=__FINRAG_LOCAL_DIR__/data:/app/data
+Volume=__FINRAG_LOCAL_DIR__/logs:/var/log/finrag
+HealthCmd=curl -sf http://127.0.0.1:8502/_stcore/health
+HealthInterval=15s
+HealthTimeout=10s
+HealthRetries=5
+HealthStartPeriod=60s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -3,7 +3,7 @@
 用法：
     python scripts/chunking_acceptance_probe.py [--corpus DIR] [--pdf]
 
-默认从 FINRAG_CORPUS_DIR 或仓库同级的 docs/测试资料 读取真实语料；
+默认从 FINRAG_CORPUS_DIR 或同级 finrag-saturn-local/corpus 读取真实语料；
 --pdf 额外跑三一重工年报（较慢，约 1 分钟）。脚本只读，不修改语料或数据库。
 """
 from __future__ import annotations
@@ -18,6 +18,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+
+import _local_paths  # noqa: E402
 
 from finrag_saturn.adapters.parsers.csv import CsvLoader  # noqa: E402
 from finrag_saturn.adapters.parsers.docx import DocxLoader  # noqa: E402
@@ -436,7 +438,7 @@ def main() -> None:
         "--corpus",
         default=os.environ.get(
             "FINRAG_CORPUS_DIR",
-            str(ROOT.parent / "docs" / "测试资料"),
+            str(_local_paths.corpus_dir()),
         ),
     )
     parser.add_argument("--pdf", action="store_true", help="额外跑 PDF 年报（较慢）")

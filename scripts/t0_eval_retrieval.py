@@ -12,8 +12,9 @@ embedding 口径：
 
 用法：
     PYTHONPATH=src python scripts/t0_eval_retrieval.py \
-        --db data/t0/finrag-demo.db --probes data/t0/probes.json \
-        --mode both --out data/t0/eval-demo.json
+        --db ../finrag-saturn-local/data/experiments/t0/finrag-demo.db \
+        --probes ../finrag-saturn-local/data/experiments/t0/probes.json \
+        --mode both --out ../finrag-saturn-local/data/experiments/t0/eval-demo.json
 """
 from __future__ import annotations
 

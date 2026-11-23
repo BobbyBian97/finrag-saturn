@@ -1,0 +1,24 @@
+# FinRAG-Saturn Ollama 桥（rootful Quadlet 单元，host 网络）
+# WSL 容器无法直连 Windows 127.0.0.1:11434；本容器解析 WSL 默认网关
+# （Windows 宿主 vEthernet 地址），socat 监听 11434 转发过去。
+# Windows 侧由 SYSTEM 网络任务建立 portproxy（gateway:11434 -> 127.0.0.1:11434）
+# 与仅限 WSL 子网的防火墙规则。
+[Unit]
+Description=FinRAG-Saturn bridge: Windows Ollama (finrag-ollama-bridge)
+
+[Container]
+Image=docker.io/alpine/socat:latest
+ContainerName=finrag-ollama-bridge
+Network=host
+Volume=__FINRAG_REPO_DIR__/deploy/container/ollama-bridge-entry.sh:/usr/local/bin/finrag-ollama-bridge-entry.sh:ro
+# alpine/socat 镜像自带 ENTRYPOINT ["socat"]；Quadlet 4.6 无 Entrypoint 键，
+# 用 PodmanArgs 覆盖，否则 Exec 会被当作 socat 的参数。
+PodmanArgs=--entrypoint=/bin/sh
+Exec=/usr/local/bin/finrag-ollama-bridge-entry.sh
+
+[Service]
+Restart=always
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

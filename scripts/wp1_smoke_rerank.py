@@ -23,9 +23,11 @@ import time
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-for _p in (_REPO_ROOT / "src",):
+for _p in (_REPO_ROOT / "src", _REPO_ROOT / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
+
+import _local_paths  # noqa: E402
 
 from finrag_saturn.adapters.openai_compat.rerank import OpenAICompatRerankProvider
 from finrag_saturn.adapters.stores.distributed_index import (
@@ -65,7 +67,7 @@ def main() -> int:
     print(f"[settings] rerank_model={settings.rerank_model}")
     print(f"[settings] candidate_k={settings.candidate_k} top_k={settings.top_k}")
 
-    probes_path = _REPO_ROOT / "data" / "t0" / "probes.json"
+    probes_path = _local_paths.data_dir() / "experiments" / "t0" / "probes.json"
     digest = hashlib.sha256(probes_path.read_bytes()).hexdigest()
     print(f"[probes] sha256={digest}")
     assert digest == FROZEN_PROBES_SHA256, "探针指纹与冻结值不符，拒绝冒烟"

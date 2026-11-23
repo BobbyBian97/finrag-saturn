@@ -7,14 +7,19 @@ from __future__ import annotations
 
 import base64
 import html
+import os
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 
 import streamlit as st
 
-# brand.py -> components -> ui -> finrag_saturn -> src -> 仓库根目录
-_BRAND_DIR = Path(__file__).resolve().parents[4] / "assets" / "brand"
+# 品牌资产默认取仓库 assets/brand；容器内非 editable 安装时由
+# FINRAG_ASSETS_DIR 指向镜像里的 /app/assets/brand。
+_BRAND_DIR = Path(
+    os.environ.get("FINRAG_ASSETS_DIR")
+    or Path(__file__).resolve().parents[4] / "assets" / "brand"
+)
 _MARK_SVG = _BRAND_DIR / "saturn-mark.svg"
 _LOGO_ON_DARK_SVG = _BRAND_DIR / "saturn-logo-on-dark.svg"
 _APP_ICON_PNG = _BRAND_DIR / "saturn-app-icon-128.png"

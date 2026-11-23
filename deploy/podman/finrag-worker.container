@@ -1,0 +1,23 @@
+# FinRAG-Saturn 应用栈 - arq 接入 worker（rootful Quadlet 单元）
+# 同镜像同 env；在 API（含 alembic）之后启动；不发布端口。
+[Unit]
+Description=FinRAG-Saturn app: ingest worker (finrag-worker)
+After=finrag-api.service finrag-valkey.service finrag-pg.service
+Wants=finrag-api.service finrag-valkey.service finrag-pg.service
+
+[Container]
+Image=localhost/finrag-app:__FINRAG_VERSION__
+ContainerName=finrag-worker
+Network=finrag-net
+PodmanArgs=--env-file=/etc/finrag/app.env
+Environment=FINRAG_SERVICE_NAME=worker
+Environment=FINRAG_LOG_DIR=/var/log/finrag
+Volume=__FINRAG_LOCAL_DIR__/data:/app/data
+Volume=__FINRAG_LOCAL_DIR__/logs:/var/log/finrag
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

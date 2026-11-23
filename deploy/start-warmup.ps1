@@ -51,10 +51,11 @@
 # state regardless of eviction order. Runs in every path (skip, gate
 # closed, gate open, already resident): the CPU pin needs no VRAM.
 #
-# PS 5.1 compatible. Logs are append-only and ASCII-only (no GBK pitfalls):
-#   data\ollama-llm-warmup.out.log  - progress lines
-#   data\ollama-llm-warmup.err.log  - failures (non-fatal by contract)
-#   data\ollama-warmup.out.log      - WP-4 F2: the "embedding warmup ok"
+# PS 5.1 compatible. Logs live in <finrag-saturn-local>\logs, append-only and
+# ASCII-only (no GBK pitfalls):
+#   ollama-llm-warmup.out.log  - progress lines
+#   ollama-llm-warmup.err.log  - failures (non-fatal by contract)
+#   ollama-warmup.out.log      - WP-4 F2: the "embedding warmup ok"
 #                                     evidence line from step 1b (drill
 #                                     criteria section 2-5). Its old writer
 #                                     (start-ollama.ps1's inline warmer)
@@ -69,7 +70,9 @@ param([int]$MinFreeMiB = 4096)
 
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
-$logDir = Join-Path $root "data"
+. (Join-Path $PSScriptRoot "_paths.ps1")
+$local = Get-FinragLocalRoot -RepoRoot $root
+$logDir = Join-Path $local "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $outLog = Join-Path $logDir "ollama-llm-warmup.out.log"
 $errLog = Join-Path $logDir "ollama-llm-warmup.err.log"
@@ -151,7 +154,7 @@ Write-WarmLog $outLog "ollama 11434 ok"
 #     5400rpm HDD takes minutes; the deleted start-ollama.ps1 inline warmer
 #     aborted at 120s and killed the in-flight load twice in the drill).
 #     Success writes the judge-contract evidence line "embedding warmup ok
-#     seconds=..." to data\ollama-warmup.out.log (drill criteria section
+#     seconds=..." to <local>\logs\ollama-warmup.out.log (drill criteria section
 #     2-5; that file's ONLY writer now - start-ollama no longer touches it)
 #     plus a "bge-m3 cpu pin ok seconds=..." line to this script's out log.
 #     Failure only logs to the err log and CONTINUES to the qwen steps -

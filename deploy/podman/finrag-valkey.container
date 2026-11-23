@@ -21,6 +21,7 @@ Description=FinRAG-Saturn: Valkey 8 cache/queue (finrag-valkey)
 [Container]
 Image=docker.io/valkey/valkey:8.1.1
 ContainerName=finrag-valkey
+Network=finrag-net
 PublishPort=127.0.0.1:6379:6379
 Volume=finrag-valkey-data:/data
 Secret=valkey_password

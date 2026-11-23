@@ -43,7 +43,7 @@
     注：Git Bash（MSYS）会把以 / 开头的绝对路径参数改写为 Windows 路径，
     这里使用相对路径即可，无需 MSYS_NO_PATHCONV。
 
-输出：默认写仓库 data/t3/resource-calibre-<YYYYMMDD-HHMMSS>.json；
+输出：默认写同级 finrag-saturn-local/data/experiments/t3/resource-calibre-<YYYYMMDD-HHMMSS>.json；
 --out-dir 可覆盖。stdout 同时打印简明表格与门禁对照。
 
 CLI：--samples（默认 3，≥1）--interval（默认 30，≥0；<30 为非稳态冒烟用）
@@ -65,7 +65,13 @@ from pathlib import Path
 from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_DEFAULT_OUT_DIR = _REPO_ROOT / "data" / "t3"
+for _p in (_REPO_ROOT / "scripts",):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import _local_paths  # noqa: E402
+
+_DEFAULT_OUT_DIR = _local_paths.data_dir() / "experiments" / "t3"
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 _SYSTEMD_SLICE = _CGROUP_ROOT / "system.slice"
 _GIB = 1024**3
@@ -294,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--samples", type=int, default=3, help="采样轮数（默认 3，≥1）")
     parser.add_argument("--interval", type=int, default=30, help="轮间隔秒（默认 30，≥0；<30 非稳态）")
-    parser.add_argument("--out-dir", default=None, help="JSON 输出目录（默认 仓库 data/t3/）")
+    parser.add_argument("--out-dir", default=None, help="JSON 输出目录（默认 local/data/experiments/t3/）")
     parser.add_argument("--prefix", default="finrag-", help="容器名前缀（默认 finrag-）")
     args = parser.parse_args(argv)
     if args.samples < 1:

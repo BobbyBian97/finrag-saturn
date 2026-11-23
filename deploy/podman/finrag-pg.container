@@ -8,6 +8,7 @@ Description=FinRAG-Saturn: PostgreSQL 17 (finrag-pg)
 [Container]
 Image=docker.io/library/postgres:17.2
 ContainerName=finrag-pg
+Network=finrag-net
 PublishPort=127.0.0.1:5432:5432
 Volume=finrag-pg-data:/var/lib/postgresql/data
 Secret=pg_password

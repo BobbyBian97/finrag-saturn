@@ -1,17 +1,17 @@
 # FinRAG-Saturn T1-4 — 中间件加密备份与恢复
 
-WSL Quadlet 四中间件（PostgreSQL/Qdrant/Meilisearch/Valkey）与仓库 `.env`
-应用主密钥的备份 → age 加密 → 出机审批 → 恢复演练全链路。产物与密钥一律
-落在 D 盘（`data/backups/t1/`、`data/t1/`，已被 `.gitignore` 的 `data/`
-整目录忽略），全程不写 C 盘。
+WSL Quadlet 四中间件（PostgreSQL/Qdrant/Meilisearch/Valkey）与运行时
+`config/.env` 应用主密钥的备份 → age 加密 → 出机审批 → 恢复演练全链路。
+产物与密钥一律落在 D 盘的同级 `finrag-saturn-local`（`backups/t1/`、
+`secrets/backup/age/`、`tools/age/`，不入 git），全程不写 C 盘。
 
 ## 脚本组成
 
 | 文件 | 侧 | 作用 |
 | --- | --- | --- |
-| `backup-middleware.sh` | WSL(root) | 四中间件一致性备份到 staging + manifest（sha256/大小）；另将仓库 `.env` 备入 staging（WP-3 3a 联动，见"应用主密钥备份"） |
-| `encrypt-backups.ps1` | Windows | staging 内每个产物 `age -r <pub>` 加密为 `.age`，删除明文（保留 manifest），逐文件记账 `data/t1/backup-log.csv` |
-| `restore-drill.ps1` + `restore-drill-pg.sh` | Windows 编排 + WSL 执行 | 解密最新 `.age`（与 manifest 对账 sha256）→ PG canary 全流程演练 → 报告 `data/t1/restore-drill-<ts>.md` |
+| `backup-middleware.sh` | WSL(root) | 四中间件一致性备份到 staging + manifest（sha256/大小）；另将 `finrag-saturn-local/config/.env` 备入 staging（WP-3 3a 联动，见"应用主密钥备份"） |
+| `encrypt-backups.ps1` | Windows | staging 内每个产物 `age -r <pub>` 加密为 `.age`，删除明文（保留 manifest），逐文件记账 `local/backups/backup-log.csv` |
+| `restore-drill.ps1` + `restore-drill-pg.sh` | Windows 编排 + WSL 执行 | 解密最新 `.age`（与 manifest 对账 sha256）→ PG canary 全流程演练 → 报告 `local/data/experiments/t1/restore-drill-<ts>.md` |
 
 日常备份顺序：`backup-middleware.sh` → `encrypt-backups.ps1`（→ 需要时
 `restore-drill.ps1` 验证可恢复性）。
@@ -19,16 +19,16 @@ WSL Quadlet 四中间件（PostgreSQL/Qdrant/Meilisearch/Valkey）与仓库 `.en
 ## 备份产物布局
 
 ```
-data/backups/t1/staging/          # staging（.age + manifest）
-  env-<ts>.env.age                # 仓库 .env 全量（应用主密钥，见“应用主密钥备份”）
+<finrag-saturn-local>/backups/t1/staging/   # staging（.age + manifest）
+  env-<ts>.env.age                # 运行时 config/.env 全量（应用主密钥，见“应用主密钥备份”）
   pg-<ts>.dump.age                # pg_dump -Fc 自定义格式
   qdrant-<c>-<ts>.snapshot.age    # 逐集合快照（0 集合时为 qdrant-empty-<ts>.txt.age）
   meili-dump-<ts>.dump.age        # POST /dumps 导出（0 索引时为 meili-empty-<ts>.txt.age）
   valkey-<ts>.rdb.age             # BGSAVE 后的 dump.rdb
   manifest-<ts>.txt               # 明文保留：文件名/sha256/字节数（无敏感值）
-data/t1/backup-log.csv            # 时间,文件,sha256,操作人=backup-script（审计日志，明文）
-data/t1/age/age.key|age.pub       # age 私钥/公钥（见“密钥托管”）
-data/bin/age.exe|age-keygen.exe   # age v1.2.0（Windows amd64）
+<finrag-saturn-local>/backups/backup-log.csv  # 时间,文件,sha256,操作人（审计日志，明文）
+<finrag-saturn-local>/secrets/backup/age/age.key|age.pub  # age 私钥/公钥（见“密钥托管”）
+<finrag-saturn-local>/tools/age/age.exe|age-keygen.exe    # age v1.2.0（Windows amd64）
 ```
 
 空态说明：T2 之前 Qdrant 0 集合、Meili 0 索引属预期，备份产出 `*-empty-<ts>.txt`
@@ -38,14 +38,14 @@ data/bin/age.exe|age-keygen.exe   # age v1.2.0（Windows amd64）
 
 - 二进制：age v1.2.0（github.com/FiloSottile/age releases，Windows 侧经 Clash
   代理 `curl -x http://127.0.0.1:7890 -L -O` 下载，WSL 内无法直连 GitHub），
-  安装到 `data/bin/`。
-- 密钥对：`age-keygen -o data\t1\age\age.key`；公钥
+  安装到 `finrag-saturn-local/tools/age/`。
+- 密钥对：`age-keygen -o <local>\secrets\backup\age\age.key`；公钥
   `age-keygen -y age.key > age.pub`。**公钥**（age1… 开头）可以公开；
   **私钥 `age.key` 绝不外传、不进备份包、不写报告**。
 - 权限收紧（drvfs 默认过宽，`age-keygen` 会警告 world-readable）：
 
 ```powershell
-icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
+icacls <local>\secrets\backup\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
 ```
 
 `encrypt-backups.ps1` 每次运行都会对 `age.key` 重放这条收紧命令（幂等），
@@ -53,11 +53,11 @@ icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
 
 ## 应用主密钥备份（WP-3 3a/3b 联动）
 
-- 仓库根 `.env`（git-ignored）持有应用主密钥：`FINRAG_TOTP_ENC_KEY`
-  （TOTP 密钥库 AES-256-GCM 主密钥）、`FINRAG_QDRANT_API_KEY`、PG DSN
-  口令等。`backup-middleware.sh` 每次运行把它整份复制进 staging
-  （`env-<ts>.env`），随后由 `encrypt-backups.ps1` 与其余产物一起 age
-  加密、删除明文——与中间件备份同链路、同审批。
+- 运行时 `finrag-saturn-local/config/.env`（不入 git）持有应用主密钥：
+  `FINRAG_TOTP_ENC_KEY`（TOTP 密钥库 AES-256-GCM 主密钥）、
+  `FINRAG_QDRANT_API_KEY`、PG DSN 口令等。`backup-middleware.sh` 每次运行
+  把它整份复制进 staging（`env-<ts>.env`），随后由 `encrypt-backups.ps1`
+  与其余产物一起 age 加密、删除明文——与中间件备份同链路、同审批。
 - **缺钥即 TOTP 全体失效**：`FINRAG_TOTP_ENC_KEY` 丢失时，恢复出来的
   备份中所有 `enc:v1:` TOTP 密文**永久不可解密**——恢复后全部用户的
   TOTP 绑定失效，只能解绑重绑（管理员置空后用户重新走绑定引导）。
@@ -66,7 +66,8 @@ icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
 - 恢复演练后如换机/换 `.env`：**必须**用备份里同一把 `FINRAG_TOTP_ENC_KEY`
   启动应用（`.env` 从 `env-<ts>.env.age` 解出落位），否则 TOTP 密文全部
   解不开；Qdrant 同理需 `FINRAG_QDRANT_API_KEY` 与容器侧
-  `QDRANT_API_KEY`（`/root/finrag-secrets.env`）一致。
+  `QDRANT_API_KEY`（`local/secrets/middleware/finrag-secrets.env`，
+  经 podman secret `qdrant_api_key` 注入）一致。
 - WP-3 3b 起 Qdrant 强制鉴权：`backup-middleware.sh` 的 Qdrant 调用与
   恢复上传都必须带 `api-key` 头（脚本内经 `curl -K -` 从 stdin 喂入，
   不上命令行）。
@@ -81,8 +82,8 @@ icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
 3. 审批人批准后在审批记录（工单/邮件）登记：出机文件清单、manifest 时间戳、
    审批人与日期；`.age` + 对应 manifest 副本方可拷贝离机。
 4. 离机介质建议二次加密（介质级 BitLocker/VeraCrypt），age 层之外再加一层。
-5. 审计链路：`backup-log.csv` 与各 `manifest-<ts>.txt` 留存本机 `data/t1/`，
-   不随包出机。
+5. 审计链路：`backup-log.csv` 与各 `manifest-<ts>.txt` 留存本机
+   `finrag-saturn-local/backups/`，不随包出机。
 
 ## 密钥托管
 
@@ -91,7 +92,7 @@ icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
 - 托管建议（至少两份、异地/异质）：
   1. 密码管理器（KeePass/1Password 等）存私钥全文；
   2. 离线介质（U 盘/打印件）一份，与出机备份包分开存放；
-  3. 不建议只留在这台机器的 `data/t1/age/`（机器故障即同灭）。
+  3. 不建议只留在这台机器的 `local/secrets/backup/age/`（机器故障即同灭）。
 - 轮换：生成新 keypair → 新备份用新公钥加密 → 存量 `.age` 先解密重加密迁移
   → 迁移完成并抽验后再销毁旧私钥。
 - 私钥泄露处置：视为全部备份泄露，立即轮换并按审批流程重新出机。
@@ -100,7 +101,7 @@ icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
 
 - 每次正式备份全量加密（T1 数据量小，不做增量）。
 - staging 内保留最近 ≥3 个时间戳的 `.age` + 全部 manifest；
-  归档（月度/出机审批后）移至 `data/backups/t1/archive/`，至少保留 1 份月度
+  归档（月度/出机审批后）移至 `local/backups/t1/archive/`，至少保留 1 份月度
   归档离机。
 - `backup-log.csv` 与 manifest 只增不删（审计链）。
 - 空态阶段（T1）建议每周备份一次；T2 有业务数据后建议每日一次 +
@@ -117,7 +118,7 @@ icacls data\t1\age\age.key /inheritance:r /grant:r "${env:USERNAME}:F"
   `podman exec` 会静默丢弃 stdin）。
 - **Qdrant**：`curl -X PUT --data-binary @<snapshot> -H "api-key: $QDRANT_API_KEY" http://127.0.0.1:6333/collections/<c>/snapshots/upload`
   恢复整集合（3b 起 Qdrant 强制鉴权，`QDRANT_API_KEY` 取自
-  `/root/finrag-secrets.env`；命令行引用变量而非明文落键）。
+  `local/secrets/middleware/finrag-secrets.env`；命令行引用变量而非明文落键）。
 - **Meili**：`curl -X POST -H "Authorization: Bearer $MEILI_MASTER_KEY" -H 'Content-Type: application/json' -d '{"path":"/meili_data/<dumpdir>"}' http://127.0.0.1:7700/dumps`
   （dump 先解出 tar.gz 放回 `finrag-meili-data` 卷内再导入）。
 - **Valkey**：停 `finrag-valkey.service` → 将解密出的 `dump.rdb` 经

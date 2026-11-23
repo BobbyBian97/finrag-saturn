@@ -1,0 +1,15 @@
+# FinRAG-Saturn 反向 SSH 隧道镜像（alpine + openssh-client）
+#
+# 构建（仓库根目录）：
+#   podman build -f deploy/container/Containerfile.tunnel -t localhost/finrag-tunnel:0.2.0 .
+# 目标主机/端口/密钥名只存在于 finrag-saturn-local（本机），不进仓库与镜像。
+FROM docker.io/library/alpine:3.20
+
+RUN apk add --no-cache openssh-client bash tzdata \
+ && ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+ && echo "Asia/Shanghai" > /etc/timezone
+
+COPY deploy/container/tunnel-entry.sh /usr/local/bin/finrag-tunnel-entry.sh
+RUN chmod 0755 /usr/local/bin/finrag-tunnel-entry.sh
+
+ENTRYPOINT ["/usr/local/bin/finrag-tunnel-entry.sh"]

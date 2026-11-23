@@ -6,58 +6,61 @@
 #   bash deploy/monitoring/install-monitoring.sh
 #
 # Deploy-time knobs (defaults in parentheses):
-#   API_TARGET  (<WSL default gateway IP>:8010)
-#               Prometheus 抓取的 FinRAG API 地址。默认取 WSL 默认网关
-#               （NAT 网段里 Windows 宿主机的地址）；若 Windows 防火墙拦截，
-#               按约束不改宿主机防火墙——先用 curl 实测可达地址，再显式传入：
-#                 API_TARGET=192.168.x.x:8010 bash .../install-monitoring.sh
-#   LOG_DIR     (<repo>/data)
-#               Windows 侧 API/worker 日志目录（只读挂载给 Promtail）。
-#               覆盖时安装脚本会自动渲染 finrag-promtail 的 Volume= 左侧路径。
+#   API_TARGET  (finrag-api:8010)
+#               Prometheus 抓取的 FinRAG API 地址。API 已容器化并接入
+#               finrag-net，Prometheus 同时加入 finrag-net，直接走容器 DNS。
+#               安装期用 127.0.0.1:8010（API 容器发布的回环端口）探活；
+#               首次安装时 API 可能尚未启动，显示 WARNING 属正常。
+#   LOG_DIR     (<finrag-saturn-local>/logs)
+#               容器化 api/worker/qa/admin 由 entrypoint tee 到本目录
+#               （只读挂载给 Promtail）。覆盖时安装脚本会自动渲染
+#               finrag-promtail 的 Volume= 左侧路径。
 #
-# Secrets: grafana admin password is freshly generated (openssl rand) into
-# /root/finrag-monitoring-secrets.env (600) on first run and REUSED after;
-# a host-side copy lands in the repo's git-ignored data/t3/ directory.
-# No plaintext secret ever enters the repo or a unit file.
+# Secrets: grafana admin password lives in
+# ../finrag-saturn-local/secrets/monitoring/finrag-monitoring-secrets.env
+# (600). When absent it is seeded from /root/finrag-monitoring-secrets.env
+# or freshly generated (openssl rand) on a fresh machine; existing values
+# are REUSED. No plaintext secret ever enters the repo or a unit file.
 #
 # Production isolation: this installer only ADDS new finrag-{prometheus,
 # grafana, loki, promtail} units (new container names, loopback-only ports
-# 9090/3000/3100, named volumes on the D-drive vhdx). The existing finrag-*
-# T1 units and the Windows-side API/worker processes are never touched.
+# 9090/3000/3100, named volumes on the D-drive vhdx). The finrag-net
+# middleware/app units are never touched.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+LOCAL_DIR="${FINRAG_LOCAL_DIR:-$REPO_DIR/../finrag-saturn-local}"
 MON_DIR=/etc/finrag/monitoring
 UNIT_DIR=/etc/containers/systemd
-SECRETS_ENV=/root/finrag-monitoring-secrets.env
-# Host-side copy inside the repo (git-ignored via data/ in .gitignore).
-REPO_HOST_COPY_DIR="${REPO_HOST_COPY_DIR:-$SCRIPT_DIR/../../data/t3}"
+SECRETS_ENV="${FINRAG_MONITORING_SECRETS:-$LOCAL_DIR/secrets/monitoring/finrag-monitoring-secrets.env}"
+LEGACY_SECRETS_ENV=/root/finrag-monitoring-secrets.env
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root (WSL default user is root)" >&2; exit 1; }
 
-# --- 1. shared network ------------------------------------------------------
-if podman network inspect finrag-monitor >/dev/null 2>&1; then
-    echo "[network] finrag-monitor exists - skip"
-else
-    podman network create finrag-monitor >/dev/null
-    echo "[network] finrag-monitor created"
-fi
+# --- 1. shared networks ------------------------------------------------------
+for net in finrag-monitor finrag-net; do
+    if podman network inspect "$net" >/dev/null 2>&1; then
+        echo "[network] $net exists - skip"
+    else
+        podman network create "$net" >/dev/null
+        echo "[network] $net created"
+    fi
+done
 
 # --- 2. resolve scrape target ------------------------------------------------
-DEFAULT_GW="$(ip route show default | awk '{print $3; exit}')"
-: "${DEFAULT_GW:?cannot detect WSL default gateway}"
-API_TARGET="${API_TARGET:-${DEFAULT_GW}:8010}"
-LOG_DIR="${LOG_DIR:-$REPO_DIR/data}"
+API_TARGET="${API_TARGET:-finrag-api:8010}"
+LOG_DIR="${LOG_DIR:-$LOCAL_DIR/logs}"
 
-echo "[target] probing http://${API_TARGET}/metrics ..."
-if curl -fsS --max-time 5 "http://${API_TARGET}/metrics" >/dev/null 2>&1; then
-    echo "[target] OK: /metrics reachable at ${API_TARGET}"
+echo "[target] probing http://127.0.0.1:8010/metrics (API loopback publish) ..."
+if curl -fsS --max-time 5 "http://127.0.0.1:8010/metrics" >/dev/null 2>&1; then
+    echo "[target] OK: /metrics reachable; Prometheus will scrape ${API_TARGET}"
 else
-    echo "[target] WARNING: http://${API_TARGET}/metrics is NOT reachable right now." >&2
-    echo "[target]   If blocked by the Windows firewall, DO NOT change it (constraint)." >&2
-    echo "[target]   Find an actually reachable address and re-run with API_TARGET=<ip>:8010." >&2
-    echo "[target]   Continuing the install anyway; the target will show DOWN in Prometheus until fixed." >&2
+    echo "[target] note: API /metrics not reachable yet; Prometheus will scrape" >&2
+    echo "[target]   ${API_TARGET} and show DOWN until finrag-api is started." >&2
+    echo "[target]   First install order (install-all.sh) runs this before the" >&2
+    echo "[target]   app stack, so this is expected; re-run after install-app.sh" >&2
+    echo "[target]   to verify the target turns UP." >&2
 fi
 
 # --- 3. render configs -------------------------------------------------------
@@ -85,11 +88,17 @@ install -m 644 "$SCRIPT_DIR/grafana/dashboards/finrag-overview.json" \
 echo "[config] installed loki + grafana provisioning + dashboard"
 
 # --- 4. grafana admin password secret ---------------------------------------
+if [ ! -f "$SECRETS_ENV" ] && [ -f "$LEGACY_SECRETS_ENV" ]; then
+    install -d -m 700 "$(dirname "$SECRETS_ENV")"
+    install -m 600 "$LEGACY_SECRETS_ENV" "$SECRETS_ENV"
+    echo "[secrets] seeded $SECRETS_ENV from $LEGACY_SECRETS_ENV"
+fi
 if [ ! -f "$SECRETS_ENV" ]; then
+    install -d -m 700 "$(dirname "$SECRETS_ENV")"
     umask 077
     {
         echo "# FinRAG-Saturn T3 monitoring secrets (generated $(date -Is))"
-        echo "# NEVER commit this file. Repo copy under data/t3/ is git-ignored."
+        echo "# NEVER commit this file. Lives in finrag-saturn-local/secrets/monitoring/."
         echo "GF_SECURITY_ADMIN_PASSWORD=$(openssl rand -hex 16)"
     } > "$SECRETS_ENV"
     echo "[secrets] generated new $SECRETS_ENV"
@@ -97,13 +106,10 @@ else
     echo "[secrets] reusing existing $SECRETS_ENV"
 fi
 chmod 600 "$SECRETS_ENV"
-. "$SECRETS_ENV"
+# shellcheck disable=SC1090
+. <(sed 's/\r$//' "$SECRETS_ENV")
 [ -n "${GF_SECURITY_ADMIN_PASSWORD:-}" ] || {
     echo "[secrets] GF_SECURITY_ADMIN_PASSWORD missing in $SECRETS_ENV" >&2; exit 1; }
-
-mkdir -p "$REPO_HOST_COPY_DIR"
-install -m 600 "$SECRETS_ENV" "$REPO_HOST_COPY_DIR/finrag-monitoring-secrets.env"
-echo "[secrets] host copy -> $REPO_HOST_COPY_DIR/finrag-monitoring-secrets.env (drvfs: NTFS ACL applies)"
 
 # NOTE (podman 4.6.2 empirical): Secret=...,type=env keeps the secret name
 # AS-IS (no uppercasing), so the grafana unit uses target= to map the
@@ -131,10 +137,13 @@ for f in finrag-prometheus.container finrag-grafana.container \
 done
 
 # --- 6. activate -------------------------------------------------------------
+# restart (not start): a re-rendered unit (promtail log volume, Prometheus
+# finrag-net membership) must recreate the container; on an active unit a
+# plain start is a no-op and keeps the old network/config mounts.
 systemctl daemon-reload
 for svc in finrag-loki finrag-promtail finrag-prometheus finrag-grafana; do
-    systemctl start "$svc.service"
-    echo "[start] $svc.service"
+    systemctl restart "$svc.service"
+    echo "[restart] $svc.service"
 done
 
 # --- 7. verify ---------------------------------------------------------------

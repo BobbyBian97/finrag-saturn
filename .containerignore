@@ -1,0 +1,21 @@
+# 构建上下文裁剪：只保留运行镜像所需内容。
+.git
+.github
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+data
+docs
+reports
+tests
+scripts
+*.md
+!README.md
+.env
+.env.*
+finrag-saturn-local
+deploy
+!deploy/container
+!deploy/container/entrypoint.sh

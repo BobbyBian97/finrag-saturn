@@ -2,7 +2,7 @@
 
 仅配置本包 ``finrag`` logger，不影响 uvicorn 自身日志；重复调用幂等。
 ``monitoring_log_file`` 配置时按大小轮转（50MB x 5，应用内自包含）；
-stdout 通道（start-api.ps1 的重定向）轮转属运维职责，见 deploy/monitoring/README.md。
+stdout 通道（容器 entrypoint 的 tee 文件）轮转属运维职责，见 deploy/monitoring/README.md。
 """
 from __future__ import annotations
 

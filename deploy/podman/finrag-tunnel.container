@@ -1,0 +1,24 @@
+# FinRAG-Saturn 反向 SSH 隧道（rootful Quadlet 单元）
+# 目标主机/端口/用户名/远端端口全部来自 /etc/finrag/tunnel.env（0600，
+# 由 install-app.sh 从 finrag-saturn-local/config/tunnel.env 安装）；
+# 私钥与 known_hosts 位于 /etc/finrag/tunnel/（ext4 0600）。
+# 容器内 -R 的本地目标是 finrag-caddy:8088（finrag-net DNS）。
+[Unit]
+Description=FinRAG-Saturn edge: reverse SSH tunnel (finrag-tunnel)
+After=finrag-caddy.service
+Wants=finrag-caddy.service
+
+[Container]
+Image=localhost/finrag-tunnel:__FINRAG_VERSION__
+ContainerName=finrag-tunnel
+Network=finrag-net
+Environment=FINRAG_TUNNEL_ENV=/etc/finrag/tunnel.env
+Volume=/etc/finrag/tunnel.env:/etc/finrag/tunnel.env:ro
+Volume=/etc/finrag/tunnel:/etc/finrag/tunnel:ro
+
+[Service]
+Restart=always
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

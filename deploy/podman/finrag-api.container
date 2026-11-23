@@ -1,0 +1,31 @@
+# FinRAG-Saturn 应用栈 - FastAPI API（rootful Quadlet 单元）
+# 由 deploy/podman/install-app.sh 渲染 __FINRAG_VERSION__ / __FINRAG_LOCAL_DIR__。
+# 入口先 alembic upgrade head，再 uvicorn --factory；/healthz 就绪探针。
+# 仅回环发布 8010（公网走 tunnel -> finrag-caddy:8088 -> /api/*）。
+[Unit]
+Description=FinRAG-Saturn app: API (finrag-api)
+After=finrag-pg.service finrag-qdrant.service finrag-meili.service finrag-valkey.service finrag-minio.service finrag-ollama-bridge.service
+Wants=finrag-pg.service finrag-qdrant.service finrag-meili.service finrag-valkey.service finrag-minio.service finrag-ollama-bridge.service
+
+[Container]
+Image=localhost/finrag-app:__FINRAG_VERSION__
+ContainerName=finrag-api
+Network=finrag-net
+PodmanArgs=--env-file=/etc/finrag/app.env
+Environment=FINRAG_SERVICE_NAME=api
+Environment=FINRAG_LOG_DIR=/var/log/finrag
+PublishPort=127.0.0.1:8010:8010
+Volume=__FINRAG_LOCAL_DIR__/data:/app/data
+Volume=__FINRAG_LOCAL_DIR__/logs:/var/log/finrag
+HealthCmd=curl -sf http://127.0.0.1:8010/healthz
+HealthInterval=15s
+HealthTimeout=10s
+HealthRetries=5
+HealthStartPeriod=60s
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

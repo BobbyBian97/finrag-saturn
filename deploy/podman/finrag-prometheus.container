@@ -1,8 +1,8 @@
 # FinRAG-Saturn T3 - Prometheus (rootful Quadlet unit)
 # Installed to /etc/containers/systemd/ by deploy/monitoring/install-monitoring.sh.
 # Config /etc/finrag/monitoring/prometheus.yml is rendered by the installer
-# (scrape target = Windows-host API 8010, deploy-time overridable via API_TARGET).
-# New service/ports only; existing finrag-* T1 units are untouched.
+# (scrape target = finrag-api:8010 over finrag-net; Grafana/Loki stay on
+# finrag-monitor, so this unit joins both networks).
 [Unit]
 Description=FinRAG-Saturn T3: Prometheus (finrag-prometheus)
 
@@ -10,6 +10,7 @@ Description=FinRAG-Saturn T3: Prometheus (finrag-prometheus)
 Image=docker.io/prom/prometheus:v3.1.0
 ContainerName=finrag-prometheus
 Network=finrag-monitor
+Network=finrag-net
 PublishPort=127.0.0.1:9090:9090
 Volume=/etc/finrag/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
 Volume=finrag-prometheus-data:/prometheus

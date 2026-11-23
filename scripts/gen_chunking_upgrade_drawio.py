@@ -189,7 +189,7 @@ p.text_cell(40, 263, "FinRAG-Saturn · 切片改造方案（P0-1..P0-6）", fs(1
 p.text_cell(40, 257,
             "上传 → 解析 blocks → 结构识别 → 表格/结构/窗口三分支 → anchor → 上下文前缀 → embedding / BM25 / prompt",
             fs(10.5), C["muted"], align="left", w=2400, h=30, anchor="left")
-p.text_cell(430, 264, "Agent2 · 2026-11-16 v2 · 方案：reports/chunking-agent2-plan.md",
+p.text_cell(430, 264, "Agent2 · 2026-11-16 v2 · 方案：docs-local/reviews/chunking-agent2-plan.md",
             fs(8.5), C["muted"], align="right", w=1300, h=30, anchor="right")
 p.text_cell(430, 258,
             "金实线 = 主链路 ｜ 冰蓝细线 = 元数据/前缀 ｜ 冰蓝虚线 = 阶段 2 / 回滚 / 异步",
@@ -415,7 +415,7 @@ p.edge((p.X(307), p.Y(154)), (p.X(291.5), p.Y(42)), gate_style,
 
 p.text_cell(430, 12,
             "FRS-RA-003 F-02 · 源文件：core/ingest/{chunkers,headings,context,tokens,tables,windows,quality}.py · "
-            "core/generation/budget.py · 方案全文 reports/chunking-agent2-plan.md",
+            "core/generation/budget.py · 方案全文 docs-local/reviews/chunking-agent2-plan.md",
             fs(8), C["muted"], align="right", w=2600, h=26, anchor="right")
 p.text_cell(10, 12,
             "阶段 1（必做）：P0-1 表格行组 · P0-2 上下文前缀 · P0-3 结构识别 · P0-4 token 预算；"

@@ -9,8 +9,9 @@
 隔离硬护栏（R4/T3）：
 - 绝不触碰在产演示（127.0.0.1:8010）：任何通道端口与 --live-base 都先经
   ``support.assert_safe_base`` 校验，命中 8010/非 loopback 直接终止；
-- 不再提供 --start-live：deploy/start-api.ps1 硬编码主仓库根目录与 8010，
-  从测试编排里拉起它会指向生产配置，一律改为自管隔离实例；
+- 不再提供 --start-live：生产 API 是 finrag-api 容器（固定 8010 与
+  /etc/finrag/app.env），从测试编排里拉起它会指向生产配置，一律改为自管
+  隔离实例；
 - 档位显式化：整包应用档位只认 ``--e2e-env`` 传参（默认 dev）；shell 继承
   的 FINRAG_E2E_ENV 一律忽略并在启动横幅提示——残留变量不能静默把隔离
   实例翻成 prod 档（prod 通道实例仍固定显式 env="prod"，见下）；
