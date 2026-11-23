@@ -1,32 +1,35 @@
-# CI 说明（Woodpecker + 本地复跑）
+# CI 说明（GitHub Actions + 本地复跑）
 
-本文档覆盖四件事：本地如何复跑 CI 同款命令、GitHub Actions 镜像流水线、
-Woodpecker 流水线如何接入自托管 git（git.ai-bong.cn），以及"门控测试"
-（默认 skip 的集成/性能测试）的选择器与启用方式。
+本文档覆盖三件事：GitHub Actions 流水线内容、本地如何复跑 CI 同款命令，
+以及"门控测试"（默认 skip 的集成/性能测试）的选择器与启用方式。仓库的
+托管 CI 只使用 GitHub Actions，不再依赖自托管 git 或 Woodpecker。
 
-## 流水线内容（.woodpecker.yml）
+## 流水线内容（.github/workflows/ci.yml）
+
+核心步骤：
 
 ```yaml
-steps:
-  - name: install
-    image: python:3.13
-    commands:
-      - python -m pip install --no-cache-dir -U pip
-      - python -m pip install --no-cache-dir -e ".[api,ui,pg,search,queue,minio,dev]"
-  - name: unit-tests
-    image: python:3.13
-    commands:
-      - python -m pytest -q
+- uses: actions/checkout@v7
+- uses: actions/setup-python@v7
+  with:
+    python-version: ${{ matrix.python-version }}
+    cache: pip
+    cache-dependency-path: pyproject.toml
+- run: python -m pip install -e ".[api,ui,pg,search,queue,minio,dev]"
+- run: python -m pytest -q
 ```
 
 要点：
 
-- **Python 版本**：`python:3.13`（项目 `requires-python = ">=3.10"`，本地
-  开发虚拟环境为 3.13.x）。
+- **触发条件**：push 到 `main` 与所有 pull request；带 concurrency，
+  同一分支的新提交会取消旧运行。
+- **Python 版本**：3.10 / 3.13 矩阵（项目 `requires-python = ">=3.10"`，
+  本地开发虚拟环境为 3.13.x）。
 - **安装范围**：`pip install -e ".[api,ui,pg,search,queue,minio,dev]"`。
   全部为纯 pip 依赖，不需要任何中间件在运行。`minio` extra 仅为
   `tests/test_storage_minio.py` 的 boto3 两例解除 importorskip；
   不装它只多 2 个 skip，不影响结论。
+- **权限**：工作流只申请 `contents: read`，不授予写权限。
 - **lint 门禁**：`ruff` 暂不进 CI——当前基线有 312 个历史遗留违规
   （`E/F/I/UP` 规则，主要是行宽/导入排序），开箱即红没有意义。待治理
   分支清零后再把 `ruff check src tests` 加为独立 step。
@@ -35,6 +38,8 @@ steps:
   的路径解析栈（docx/xlsx/pdf 解析在 CI 容器内行为可能漂移）。它不是
   "离线自包含"的测试集，放进通用 CI 会在不同 runner 上产生随机红。
   e2e 由本地或专用演示环境执行，命令与隔离护栏见下一节。
+
+README 顶部的 CI badge 指向该工作流。
 
 ## 本地复跑
 
@@ -63,50 +68,6 @@ e2e 编排器的隔离硬护栏（拒绝生产地址、独立端口/SQLite、强
 静默把隔离实例翻成 prod 档。护栏本身（拒绝 8010/非 loopback、子进程钉死
 单机栈并击落 `FINRAG_ENV_FILE`、auth 限流放宽仅限 e2e 子进程且生产默认
 60 不变）由 `tests/test_e2e_guardrails.py` 单测锚定，随 CI 默认套件一起跑。
-
-## GitHub Actions（github.com）
-
-公开镜像仓库使用 `.github/workflows/ci.yml`，默认套件与 Woodpecker 保持一致：
-Python 3.10 / 3.13 矩阵，安装 `.[api,ui,pg,search,queue,minio,dev]` 后执行
-`python -m pytest -q`。只在 push 到 `main` 与 PR 时触发，带 concurrency
-取消旧运行；同样不启用 ruff 门禁（原因见上）。README 顶部的 CI badge
-指向该工作流。
-
-## Woodpecker 接入（自托管 git.ai-bong.cn）
-
-自托管 git 走 smart-HTTP + cgit 浏览界面，没有 Gitea/GitLab 的 webhook
-体系，Woodpecker 的 forge 集成（push 事件自动触发）用不上。两种落地方式：
-
-### 方式 A：woodpepper-cli 手动/定时触发（推荐，零改造）
-
-在一台常驻机器（可以是腾讯云服务器）上：
-
-```bash
-# 1. 安装服务端与 CLI（Docker 最省事）
-docker run -d --name woodpecker-server -p 8000:8000 \
-  -v /srv/woodpecker:/var/lib/woodpecker \
-  woodpeckerci/woodpecker-server
-docker run -d --name woodpecker-agent \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  -e WOODPECKER_SERVER=woodpecker-server:9000 \
-  woodpeckerci/woodpecker-agent
-
-# 2. 克隆仓库后本地/远程触发流水线
-git clone https://git.ai-bong.cn/<owner>/finrag-saturn.git && cd finrag-saturn
-woodpecker-cli run --repo local        # 按 .woodpecker.yml 起容器跑
-```
-
-配合 cron / 计划任务定期 `git pull && woodpecker-cli run`，即可获得准持续
-的 CI；提交哈希会打进流水线元数据，报告可追溯。
-
-### 方式 B：给仓库补一个 Gitea 兼容镜像（全自动 webhook）
-
-若后续需要 push 即触发：在服务器上用 Gitea 建一个镜像仓库（mirror 仓库
-指向自托管 git），Woodpecker 标准对接 Gitea forge，push 事件自动拉起
-`.woodpecker.yml`。`finrag-saturn` 侧无需任何代码改动。
-
-无论哪种方式，runner 需可访问公网 PyPI（拉 `python:3.13` 镜像与依赖包）；
-预计单次流水线 5～8 分钟（安装约 4 分钟 + 测试约 1 分钟）。
 
 ## 门控测试（默认 skip）说明
 
