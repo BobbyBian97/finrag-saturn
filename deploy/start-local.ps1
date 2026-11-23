@@ -32,16 +32,6 @@ if (-not $env:FINRAG_ENV_FILE -and (Test-Path $envFile)) {
     $env:FINRAG_ENV_FILE = $envFile
 }
 
-# LAN access token: generated once, stored in data/access_token.txt (git-ignored).
-$tokenFile = Join-Path $logDir "access_token.txt"
-if (-not (Test-Path $tokenFile)) {
-    $bytes = New-Object byte[] 18
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    $token = [Convert]::ToBase64String($bytes).Replace("+", "A").Replace("/", "B").Replace("=", "")
-    Set-Content -Path $tokenFile -Value $token -NoNewline -Encoding ascii
-}
-$env:FINRAG_ACCESS_TOKEN = (Get-Content -Path $tokenFile -Raw).Trim()
-
 # Backing services: local Ollama LLM + FinRAG API (idempotent, detached).
 & (Join-Path $root "deploy\start-ollama.ps1")
 & (Join-Path $root "deploy\start-api.ps1") -Env $Env
