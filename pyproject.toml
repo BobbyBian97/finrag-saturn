@@ -29,7 +29,7 @@ pg = ["psycopg[binary,pool]>=3.2", "alembic>=1.13"]
 # T2b：分布式索引。qdrant-client 上界 <1.15：客户端 1.20 对服务端 1.13.x
 # 报「minor 版本差不得超过 1」兼容性警告；1.13/1.14 为服务端 v1.13.2 的
 # 兼容区间。meilisearch 0.43 已对服务端 v1.15.0 实测通过。
-search = ["qdrant-client>=1.13,<1.15", "meilisearch>=0.31"]
+search = ["qdrant-client>=1.13,<1.21", "meilisearch>=0.31"]
 # T2c：arq 持久作业队列（Valkey 后端）。0.28 已在 win32 实测可导入/可运行
 #（无 uvloop 硬依赖）；上界 <0.29 锁定 RedisSettings/keep_result 语义。
 queue = ["arq>=0.28,<0.29"]
