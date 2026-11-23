@@ -16,7 +16,7 @@ from finrag_saturn.bootstrap import build_container
 from finrag_saturn.config import Settings
 from finrag_saturn.core.security.passwords import hash_password
 from finrag_saturn.observability import monitor
-from finrag_saturn.types import User
+from finrag_saturn.types import DataLevel, PermissionGrant, User
 
 _TEXT = (
     "星环科技2025年第三季度报告显示，公司实现营业收入12.5亿元，同比增长20%。"
@@ -55,15 +55,31 @@ def _make_api(tmp_path, **overrides):
     # dev 空库会自动预置 admin；prod 不会，统一显式落三员账号行。
     container.store.save_user(User(id="admin", username="admin", role="sysadmin"))
     container.store.set_password("admin", hash_password(PASSWORD))
+    # 问答端账号（analyst）：与三员互斥；public+internal 授权覆盖接入分级。
+    container.store.save_user(User(id="qa1", username="qa1", role="analyst"))
+    container.store.set_password("qa1", hash_password(PASSWORD))
+    for level in (DataLevel.PUBLIC, DataLevel.INTERNAL):
+        container.store.save_grant(
+            PermissionGrant(
+                subject="analyst",
+                subject_type="role",
+                corpus_id="*",
+                data_level=level,
+            )
+        )
+    # 授权器快照在 build_container 时读取；测试补授权后同步刷新。
+    container.authorizer.grants = container.store.list_grants()
     app = create_app(settings=settings)
     app.dependency_overrides[get_container] = lambda: container
     return app, container
 
 
-def _login(client: TestClient, username: str = "admin") -> dict[str, str]:
+def _login(
+    client: TestClient, username: str = "admin", *, client_kind: str = "admin"
+) -> dict[str, str]:
     resp = client.post(
         "/api/v1/auth/login",
-        json={"username": username, "password": PASSWORD},
+        json={"username": username, "password": PASSWORD, "client": client_kind},
     )
     assert resp.status_code == 200, resp.text
     return {"Authorization": f"Bearer {resp.json()['token']}"}
@@ -80,8 +96,11 @@ def _reset_monitor():
 def api(tmp_path):
     app, container = _make_api(tmp_path)
     with TestClient(app) as client:
-        admin = _login(client)
-        yield client, container, tmp_path, admin
+        headers = {
+            "admin": _login(client),
+            "qa": _login(client, "qa1", client_kind="qa"),
+        }
+        yield client, container, tmp_path, headers
     container.store.close()
 
 
@@ -199,13 +218,13 @@ def test_metrics_snapshot_and_prometheus(tmp_path) -> None:
 
 
 def test_http_trace_and_trace_id_propagation(api) -> None:
-    client, _, _, admin = api
+    client, _, _, headers = api
     resp = client.get("/healthz", headers={"X-Trace-Id": "trace-abc-001"})
     assert resp.status_code == 200
     assert resp.headers["X-Trace-Id"] == "trace-abc-001"
 
     detail = client.get(
-        "/api/v1/monitor/traces/trace-abc-001", headers=admin
+        "/api/v1/monitor/traces/trace-abc-001", headers=headers["admin"]
     ).json()
     assert detail["attributes"]["route"] == "/healthz"
     assert detail["attributes"]["status_code"] == 200
@@ -217,18 +236,18 @@ def test_http_trace_and_trace_id_propagation(api) -> None:
 
 
 def test_qa_trace_contains_full_chain(api) -> None:
-    client, _, tmp_path, admin = api
-    _ingest(client, tmp_path, admin)
+    client, _, tmp_path, headers = api
+    _ingest(client, tmp_path, headers["admin"])
     resp = client.post(
         "/api/v1/qa/ask",
         json={"question": "营业收入是多少？"},
-        headers=admin,
+        headers=headers["qa"],
     )
     assert resp.status_code == 200, resp.text
     trace_id = resp.headers["X-Trace-Id"]
 
     detail = client.get(
-        f"/api/v1/monitor/traces/{trace_id}", headers=admin
+        f"/api/v1/monitor/traces/{trace_id}", headers=headers["admin"]
     ).json()
     names = {span["name"] for span in detail["spans"]}
     expected = {
@@ -244,18 +263,18 @@ def test_qa_trace_contains_full_chain(api) -> None:
     assert expected <= names
     assert detail["status"] == "ok"
 
-    listed = client.get("/api/v1/monitor/traces", headers=admin).json()
+    listed = client.get("/api/v1/monitor/traces", headers=headers["admin"]).json()
     assert listed["enabled"] is True
     assert any(item["trace_id"] == trace_id for item in listed["traces"])
 
 
 def test_qa_and_ingest_counters_in_prometheus(api) -> None:
-    client, _, tmp_path, admin = api
-    _ingest(client, tmp_path, admin)
+    client, _, tmp_path, headers = api
+    _ingest(client, tmp_path, headers["admin"])
     resp = client.post(
         "/api/v1/qa/ask",
         json={"question": "营业收入是多少？"},
-        headers=admin,
+        headers=headers["qa"],
     )
     assert resp.status_code == 200, resp.text
 

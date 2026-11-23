@@ -27,7 +27,8 @@ from finrag_saturn.core.security.passwords import hash_password
 from finrag_saturn.services.auth_service import AuthService, UserProfile
 from finrag_saturn.types import User
 
-MANAGED_ROLES = ("sysadmin", "secadmin", "auditor")
+# 管理端三员 + 问答端普通用户/游客（后者只能登录问答端，无管理页面）。
+MANAGED_ROLES = ("sysadmin", "secadmin", "auditor", "analyst", "guest")
 SECADMIN_ROLE = "secadmin"
 SYSADMIN_ROLE = "sysadmin"
 
@@ -405,7 +406,7 @@ class UserAdminService:
     def _validate_role(role: str) -> None:
         if role not in MANAGED_ROLES:
             raise ValidationError(
-                "角色必须是 sysadmin / secadmin / auditor 之一"
+                "角色必须是 sysadmin / secadmin / auditor / analyst / guest 之一"
             )
 
     @staticmethod

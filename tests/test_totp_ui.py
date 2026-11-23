@@ -220,3 +220,135 @@ def test_totp_material_cleared_on_logout_and_session_invalidation(ui) -> None:
     admin_app._handle_logout(settings)
     assert "admin_totp_material" not in st.session_state
     assert "admin_token" not in st.session_state
+
+
+# ---------------------------------------------------------------------------
+# 刷新保持登录：SID 会话句柄（服务端 token，浏览器只有不透明句柄）
+# ---------------------------------------------------------------------------
+def _patch_cookies(
+    monkeypatch: pytest.MonkeyPatch, sid: str
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """固定 read_cookie 返回值，并记录 delete/set 调用。"""
+    deletes: list[str] = []
+    sets: list[tuple[str, str]] = []
+    monkeypatch.setattr(admin_app.browser_state, "read_cookie", lambda name: sid)
+    monkeypatch.setattr(
+        admin_app.browser_state, "delete_cookie", lambda name: deletes.append(name)
+    )
+    monkeypatch.setattr(
+        admin_app.browser_state,
+        "set_cookie",
+        lambda name, value, **kwargs: sets.append((name, value)),
+    )
+    return deletes, sets
+
+
+def test_login_success_persists_sid_and_flushes_cookie(ui, monkeypatch) -> None:
+    st, api, settings = ui
+    admin_app._SESSION_VAULT.clear()
+    _deletes, sets = _patch_cookies(monkeypatch, "")
+    _fill_credentials(st, "admin", "S3cret-Pw!")
+    api.responses.append((200, LOGIN_OK_PAYLOAD))
+
+    admin_app._submit_login(settings)
+
+    sid = str(st.session_state.get("admin_sid") or "")
+    assert sid
+    assert admin_app._SESSION_VAULT.resolve(sid) == "tok-1"
+    assert st.session_state.get("_admin_sid_cookie_op") == ("set", sid)
+
+    admin_app._flush_admin_cookie_op()
+    assert sets == [("fs_admin_sid", sid)]
+    assert "_admin_sid_cookie_op" not in st.session_state
+    admin_app._SESSION_VAULT.clear()
+
+
+def test_must_change_login_does_not_persist_sid(ui) -> None:
+    st, api, settings = ui
+    admin_app._SESSION_VAULT.clear()
+    _fill_credentials(st, "admin", "S3cret-Pw!")
+    api.responses.append(
+        (200, dict(LOGIN_OK_PAYLOAD, must_change_password=True))
+    )
+
+    admin_app._submit_login(settings)
+
+    assert st.session_state.get("admin_must_change") is True
+    assert "admin_sid" not in st.session_state
+    assert admin_app._SESSION_VAULT.active_count() == 0
+    assert st.session_state.get("_admin_sid_cookie_op") == ("delete", "")
+
+
+def test_restore_after_refresh_uses_sid(ui, monkeypatch) -> None:
+    st, api, settings = ui
+    admin_app._SESSION_VAULT.clear()
+    sid = admin_app._SESSION_VAULT.issue("tok-1")
+    deletes, _sets = _patch_cookies(monkeypatch, sid)
+    gate_calls: list[Settings] = []
+    monkeypatch.setattr(admin_app, "_render_login_page", gate_calls.append)
+    identity = dict(LOGIN_OK_PAYLOAD["user"])
+    api.responses.extend([(200, identity), (200, identity)])
+
+    assert admin_app._require_login(settings) is True
+
+    assert gate_calls == []
+    assert st.session_state.get("admin_token") == "tok-1"
+    assert st.session_state.get("admin_sid") == sid
+    assert st.session_state.get("admin_identity") == identity
+    assert api.calls == [
+        ("GET", "/api/v1/auth/me"),
+        ("GET", "/api/v1/auth/me"),
+    ]
+    assert deletes == []
+    admin_app._SESSION_VAULT.clear()
+
+
+def test_restore_rejects_role_mismatch_and_revokes(ui, monkeypatch) -> None:
+    st, api, settings = ui
+    admin_app._SESSION_VAULT.clear()
+    sid = admin_app._SESSION_VAULT.issue("tok-qa")
+    deletes, _sets = _patch_cookies(monkeypatch, sid)
+    gate_calls: list[Settings] = []
+    monkeypatch.setattr(admin_app, "_render_login_page", gate_calls.append)
+    api.responses.append((200, {"username": "alice", "role": "analyst"}))
+
+    assert admin_app._require_login(settings) is False
+
+    assert gate_calls == [settings]
+    assert deletes == ["fs_admin_sid"]
+    assert admin_app._SESSION_VAULT.resolve(sid) is None
+    assert "admin_token" not in st.session_state
+
+
+def test_restore_api_unreachable_keeps_sid_and_gates(ui, monkeypatch) -> None:
+    st, api, settings = ui
+    admin_app._SESSION_VAULT.clear()
+    sid = admin_app._SESSION_VAULT.issue("tok-1")
+    deletes, _sets = _patch_cookies(monkeypatch, sid)
+    gate_calls: list[Settings] = []
+    monkeypatch.setattr(admin_app, "_render_login_page", gate_calls.append)
+    api.responses.append((0, "无法连接 API 服务"))
+
+    assert admin_app._require_login(settings) is False
+
+    # 网络失败不吊销句柄：API 恢复后刷新仍可恢复登录。
+    assert gate_calls == [settings]
+    assert deletes == []
+    assert admin_app._SESSION_VAULT.resolve(sid) == "tok-1"
+    admin_app._SESSION_VAULT.clear()
+
+
+def test_api_401_revokes_sid(ui) -> None:
+    st, api, settings = ui
+    admin_app._SESSION_VAULT.clear()
+    sid = admin_app._SESSION_VAULT.issue("tok-1")
+    st.session_state["admin_token"] = "tok-1"
+    st.session_state["admin_sid"] = sid
+    api.responses.append((401, {"message": "会话失效"}))
+
+    admin_app._api(settings, "GET", "/api/v1/documents")
+
+    assert admin_app._SESSION_VAULT.resolve(sid) is None
+    assert "admin_sid" not in st.session_state
+    assert st.session_state.get("_admin_sid_cookie_op") == ("delete", "")
+    assert st.rerun_calls == 1

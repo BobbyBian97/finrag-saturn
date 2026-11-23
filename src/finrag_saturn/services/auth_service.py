@@ -49,7 +49,11 @@ SCOPE_PASSWORD_CHANGE = "password_change"
 PASSWORD_CHANGE_MINUTES = 10
 MAX_SESSIONS_PER_USER = 3
 LOGIN_ERROR_MESSAGE = "用户名或密码错误"
-ALLOWED_LOGIN_ROLES = frozenset({"sysadmin", "secadmin", "auditor"})
+ADMIN_LOGIN_ROLES = frozenset({"sysadmin", "secadmin", "auditor"})
+# 问答端账号与三员严格互斥（同一账号不能跨端使用）：问答端只认普通用户/游客，
+# 管理端只认三员；两端 API 侧同样按角色拦截（见 api.deps）。
+QA_LOGIN_ROLES = frozenset({"analyst", "guest"})
+ALLOWED_LOGIN_ROLES = ADMIN_LOGIN_ROLES
 # TOTP 双因素仅面向系统管理员/安全管理员（auditor 不绑定）。
 TOTP_ROLES = frozenset({"sysadmin", "secadmin"})
 TOTP_REQUIRED_MESSAGE = "该账号已启用动态口令（TOTP），请输入验证码后重新登录"
@@ -167,6 +171,7 @@ class AuthService:
         ip: str = "",
         user_agent: str = "",
         totp_code: str | None = None,
+        client: str = "admin",
     ) -> LoginResult:
         clean_username = (username or "").strip()
         user = self.store.get_user_by_username(clean_username) if clean_username else None
@@ -250,7 +255,8 @@ class AuthService:
             )
             raise AuthenticationError(LOGIN_ERROR_MESSAGE)
 
-        if user.role not in ALLOWED_LOGIN_ROLES:
+        allowed_roles = QA_LOGIN_ROLES if client == "qa" else ADMIN_LOGIN_ROLES
+        if user.role not in allowed_roles:
             self._record(
                 user_id=user.id,
                 action=AuditAction.LOGIN_FAILED,
@@ -259,12 +265,14 @@ class AuthService:
                     "username": user.username,
                     "reason": "role_not_allowed",
                     "role": user.role,
+                    "client": client,
                     "ip": ip,
                     "user_agent": user_agent,
                 },
                 outcome="denied",
             )
-            raise PermissionDeniedError("该账号角色不允许登录管理端")
+            target = "问答端" if client == "qa" else "管理端"
+            raise PermissionDeniedError(f"该账号角色不允许登录{target}")
 
         # T3 TOTP 登录门：仅在全局开关开启时生效；关闭时零额外查询，
         # 登录行为与现状逐字节一致。

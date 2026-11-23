@@ -1,7 +1,7 @@
 """API 请求/响应模型（pydantic 仅进 api 层，FRS-RA-003 3.2）。"""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -173,6 +173,8 @@ class LoginRequest(BaseModel):
     password: str
     # T3 TOTP：账号已启用 TOTP 且全局开关开启时必填；其余场景忽略。
     totp_code: str | None = None
+    # 登录端：admin 仅三员；qa 额外放行 analyst/guest（问答端用户）。
+    client: Literal["admin", "qa"] = "admin"
 
 
 class TotpVerifyRequest(BaseModel):

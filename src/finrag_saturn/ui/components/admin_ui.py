@@ -1421,11 +1421,13 @@ _ACTION: dict[str, tuple[str, str]] = {
     "ACCOUNT_UNLOCK": ("解锁账号", "ok"),
 }
 
-# 三权分立角色：中文名 + 展示语义。
+# 角色：中文名 + 展示语义（analyst/guest 仅问答端使用）。
 _ROLE: dict[str, tuple[str, str]] = {
     "sysadmin": ("系统管理员", "ok"),
     "secadmin": ("安全管理员", "ice"),
     "auditor": ("安全审计员", "muted"),
+    "analyst": ("分析师", "ice"),
+    "guest": ("游客", "muted"),
 }
 
 _REFUSAL_REASON: dict[str, str] = {

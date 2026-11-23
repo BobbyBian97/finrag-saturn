@@ -5,12 +5,15 @@ Streamlit 的 ``st.session_state`` 绑定在 websocket 会话上，浏览器刷�
 Cookie，并通过同文档脚本（``st.html``，旧版回退 iframe）写入/清除 Cookie
 或在页面内执行脚本（问答端用它把主区滚动到最新消息）。
 
-安全边界（T0-4）：脚本写入的 Cookie 无法设为 HttpOnly，因此只允许保存
-低价值数据。问答端已改为系统账号登录门禁，不再使用访问令牌 Cookie；
-**管理端登录 token 与问答端登录 token 一律只存 ``st.session_state``，
-不落任何 JS 可读 Cookie**；浏览器刷新后须重新登录（已知取舍）。历史遗留
-的 ``finrag_admin_token`` Cookie 由管理端在登录/退出时下发清除脚本移除。
-管理端应仅经 TLS 访问，以降低 Cookie 被截获或窃取的风险。
+安全边界（T0-4 / 刷新保持登录）：脚本写入的 Cookie 无法设为 HttpOnly，
+因此只允许保存低价值数据。**管理端登录 token 与问答端登录 token 一律只存
+``st.session_state`` 与服务端句柄表（``session_vault.SessionVault``），不落
+任何 JS 可读 Cookie**。浏览器 Cookie 只保存不透明会话句柄 SID
+（``fs_qa_sid`` / ``fs_admin_sid``，会话 Cookie，随浏览器关闭失效）；
+刷新时服务端以 SID 换回 token 并经 ``GET /api/v1/auth/me`` 复核，SID 泄露
+只能在对应 Streamlit 进程内冒用登录态、不能调用 API，进程重启后全部失效。
+历史遗留的 ``finrag_admin_token`` Cookie 由管理端在登录/退出时下发清除
+脚本移除。管理端应仅经 TLS 访问，以降低 Cookie 被截获或窃取的风险。
 """
 from __future__ import annotations
 

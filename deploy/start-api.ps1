@@ -54,7 +54,8 @@ if ($listener) {
 # embedding off); prod is fail-closed (Bearer/Cookie only, /docs off, anonymous
 # public-level single-turn QA) and carries the T0-1 production vector channel:
 # Ollama bge-m3, all corpora at 1024 dims. Rerank stays off (F-05 phase 1);
-# T0-2 thresholds live in .env, never here.
+# T0-2 thresholds live in .env, except the rerank-off cosine fallback below,
+# which must move together with FINRAG_RERANK_ENABLE.
 $env:FINRAG_ENV = $Env
 if ($Env -eq "prod") {
     $env:FINRAG_EMBEDDING_ENABLE = "true"
@@ -65,6 +66,10 @@ if ($Env -eq "prod") {
     $env:FINRAG_EMBEDDING_ENABLE = "false"
 }
 $env:FINRAG_RERANK_ENABLE = "false"
+# Rerank off => threshold applies to cosine raw scores (typically 0.55-0.78);
+# the .env value 0.80 is calibrated for rerank raw scores and would refuse
+# every query as low_score. 0.595 is the documented cosine-scale fallback.
+$env:FINRAG_REFUSAL_MIN_SCORE = "0.595"
 $env:FINRAG_BASE_URL = "http://127.0.0.1:11434/v1"
 $env:FINRAG_API_KEY = "ollama"
 $env:FINRAG_CHAT_MODEL = "qwen2.5-8k"

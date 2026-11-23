@@ -18,7 +18,7 @@ from finrag_saturn.bootstrap import build_container
 from finrag_saturn.config import Settings
 from finrag_saturn.core.exceptions import ProviderError
 from finrag_saturn.core.security.passwords import hash_password
-from finrag_saturn.types import ChatMessage, User
+from finrag_saturn.types import ChatMessage, DataLevel, PermissionGrant, User
 from finrag_saturn.ui import stream_client
 from finrag_saturn.ui.stream_client import _parse_frame, _sse_events, stream_ask
 
@@ -71,14 +71,34 @@ def stream_api(tmp_path):
     container = build_container(settings, chat=PieceChat(), embedder=None)
     container.store.save_user(User(id="admin", username="admin", role="sysadmin"))
     container.store.set_password("admin", hash_password(PASSWORD))
+    # 问答端账号（analyst）：与三员互斥；public+internal 授权覆盖接入分级。
+    container.store.save_user(User(id="qa1", username="qa1", role="analyst"))
+    container.store.set_password("qa1", hash_password(PASSWORD))
+    for level in (DataLevel.PUBLIC, DataLevel.INTERNAL):
+        container.store.save_grant(
+            PermissionGrant(
+                subject="analyst",
+                subject_type="role",
+                corpus_id="*",
+                data_level=level,
+            )
+        )
+    # 授权器快照在 build_container 时读取；测试补授权后同步刷新。
+    container.authorizer.grants = container.store.list_grants()
     app = create_app(max_upload_bytes=1024 * 1024)
     app.dependency_overrides[get_container] = lambda: container
     with TestClient(app) as client:
-        login = client.post(
+        admin_login = client.post(
             "/api/v1/auth/login", json={"username": "admin", "password": PASSWORD}
         )
-        token = login.json()["token"]
-        headers = {"Authorization": f"Bearer {token}"}
+        qa_login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "qa1", "password": PASSWORD, "client": "qa"},
+        )
+        headers = {
+            "admin": {"Authorization": f"Bearer {admin_login.json()['token']}"},
+            "qa": {"Authorization": f"Bearer {qa_login.json()['token']}"},
+        }
         yield client, container, tmp_path, headers
     container.store.close()
 
@@ -96,11 +116,11 @@ def _ingest_text(tmp_path, client, headers) -> None:
 
 def test_stream_endpoint_headers_and_frames(stream_api) -> None:
     client, _, tmp_path, headers = stream_api
-    _ingest_text(tmp_path, client, headers)
+    _ingest_text(tmp_path, client, headers["admin"])
 
     with client.stream(
         "POST", "/api/v1/qa/stream", json={"question": "营业收入是多少？"},
-        headers=headers,
+        headers=headers["qa"],
     ) as response:
         assert response.status_code == 200
         assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
@@ -132,23 +152,23 @@ def test_stream_endpoint_headers_and_frames(stream_api) -> None:
 
 def test_stream_endpoint_with_session(stream_api) -> None:
     client, _, tmp_path, headers = stream_api
-    _ingest_text(tmp_path, client, headers)
+    _ingest_text(tmp_path, client, headers["admin"])
     session = client.post(
-        "/api/v1/qa/sessions", json={"title": "投研"}, headers=headers
+        "/api/v1/qa/sessions", json={"title": "投研"}, headers=headers["qa"]
     )
     session_id = session.json()["id"]
 
     with client.stream(
         "POST", "/api/v1/qa/stream",
         json={"question": "营业收入是多少？", "session_id": session_id},
-        headers=headers,
+        headers=headers["qa"],
     ) as response:
         body = "".join(response.iter_text())
     parsed = _sse_frames(body)
     assert parsed[0][1] == {"session_id": session_id}
 
     history = client.get(
-        f"/api/v1/qa/sessions/{session_id}/messages", headers=headers
+        f"/api/v1/qa/sessions/{session_id}/messages", headers=headers["qa"]
     ).json()
     assert [m["role"] for m in history] == ["user", "assistant"]
     assert history[1]["content"] == "营业收入为12.5亿元[1]。"
@@ -158,7 +178,7 @@ def test_stream_endpoint_refusal_frame(stream_api) -> None:
     client, _, _, headers = stream_api
     with client.stream(
         "POST", "/api/v1/qa/stream", json={"question": "毫不相关的问题？"},
-        headers=headers,
+        headers=headers["qa"],
     ) as response:
         assert response.status_code == 200
         body = "".join(response.iter_text())
@@ -186,25 +206,45 @@ def test_stream_endpoint_error_frame_without_traceback(tmp_path) -> None:
     container = build_container(settings, chat=ExplodingChat(), embedder=None)
     container.store.save_user(User(id="admin", username="admin", role="sysadmin"))
     container.store.set_password("admin", hash_password(PASSWORD))
+    container.store.save_user(User(id="qa1", username="qa1", role="analyst"))
+    container.store.set_password("qa1", hash_password(PASSWORD))
+    for level in (DataLevel.PUBLIC, DataLevel.INTERNAL):
+        container.store.save_grant(
+            PermissionGrant(
+                subject="analyst",
+                subject_type="role",
+                corpus_id="*",
+                data_level=level,
+            )
+        )
+    # 授权器快照在 build_container 时读取；测试补授权后同步刷新。
+    container.authorizer.grants = container.store.list_grants()
     app = create_app(max_upload_bytes=1024 * 1024)
     app.dependency_overrides[get_container] = lambda: container
     with TestClient(app) as client:
-        login = client.post(
+        admin_login = client.post(
             "/api/v1/auth/login", json={"username": "admin", "password": PASSWORD}
         )
-        headers = {"Authorization": f"Bearer {login.json()['token']}"}
+        qa_login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "qa1", "password": PASSWORD, "client": "qa"},
+        )
+        admin_headers = {
+            "Authorization": f"Bearer {admin_login.json()['token']}"
+        }
+        qa_headers = {"Authorization": f"Bearer {qa_login.json()['token']}"}
         path = tmp_path / "三季报.txt"
         path.write_text(_TEXT, encoding="utf-8")
         created = client.post(
             "/api/v1/documents",
             json={"source_uri": str(path), "corpus_id": "research"},
-            headers=headers,
+            headers=admin_headers,
         )
         assert created.status_code == 200, created.text
 
         with client.stream(
             "POST", "/api/v1/qa/stream", json={"question": "营业收入是多少？"},
-            headers=headers,
+            headers=qa_headers,
         ) as response:
             assert response.status_code == 200
             body = "".join(response.iter_text())
@@ -561,9 +601,9 @@ def test_stream_ask_401_surfaces_error(monkeypatch) -> None:
 def test_ask_persist_question_false_avoids_duplicate_user_message(stream_api) -> None:
     """/qa/ask 支持 persist_question=false：SSE 已落问题后回退不重复入会话。"""
     client, _container, tmp_path, headers = stream_api
-    _ingest_text(tmp_path, client, headers)
+    _ingest_text(tmp_path, client, headers["admin"])
     created = client.post(
-        "/api/v1/qa/sessions", json={"title": "降级重放"}, headers=headers
+        "/api/v1/qa/sessions", json={"title": "降级重放"}, headers=headers["qa"]
     )
     assert created.status_code == 200, created.text
     session_id = created.json()["id"]
@@ -574,10 +614,10 @@ def test_ask_persist_question_false_avoids_duplicate_user_message(stream_api) ->
             "session_id": session_id,
             "persist_question": False,
         },
-        headers=headers,
+        headers=headers["qa"],
     )
     assert response.status_code == 200, response.text
     messages = client.get(
-        f"/api/v1/qa/sessions/{session_id}/messages", headers=headers
+        f"/api/v1/qa/sessions/{session_id}/messages", headers=headers["qa"]
     ).json()
     assert [m["role"] for m in messages] == ["assistant"]

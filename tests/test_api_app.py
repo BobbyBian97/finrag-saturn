@@ -1,6 +1,7 @@
 """API 端到端（FRS-RA-003 8 章）：接入 → 问答 → 会话 → 审计 → 权限。
 
-管理端端点仅接受 Bearer 完整会话；问答/会话端点保留旧请求头回退（TQ-6 前）。
+管理端端点仅接受三员 Bearer 完整会话；问答/会话端点接受问答端账号
+（analyst/guest）Bearer 会话，并保留旧请求头回退（TQ-6 前）。
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ from finrag_saturn.api.deps import get_container
 from finrag_saturn.bootstrap import build_container
 from finrag_saturn.config import Settings
 from finrag_saturn.core.security.passwords import hash_password
-from finrag_saturn.types import User
+from finrag_saturn.types import DataLevel, PermissionGrant, User
 
 _TEXT = (
     "星环科技2025年第三季度报告显示，公司实现营业收入12.5亿元，同比增长20%。"
@@ -29,10 +30,10 @@ class FakeChat:
         return self.reply
 
 
-def _login(client: TestClient, username: str) -> str:
+def _login(client: TestClient, username: str, *, client_kind: str = "admin") -> str:
     response = client.post(
         "/api/v1/auth/login",
-        json={"username": username, "password": PASSWORD},
+        json={"username": username, "password": PASSWORD, "client": client_kind},
     )
     assert response.status_code == 200, response.text
     return response.json()["token"]
@@ -53,12 +54,29 @@ def api(tmp_path):
     container.store.save_user(User(id="auditor", username="auditor", role="auditor"))
     container.store.set_password("admin", hash_password(PASSWORD))
     container.store.set_password("auditor", hash_password(PASSWORD))
+    # 问答端账号（analyst）：与三员互斥，用于问答/会话端点。
+    container.store.save_user(User(id="qa1", username="qa1", role="analyst"))
+    container.store.set_password("qa1", hash_password(PASSWORD))
+    for level in (DataLevel.PUBLIC, DataLevel.INTERNAL):
+        container.store.save_grant(
+            PermissionGrant(
+                subject="analyst",
+                subject_type="role",
+                corpus_id="*",
+                data_level=level,
+            )
+        )
+    # 授权器快照在 build_container 时读取；测试补授权后同步刷新。
+    container.authorizer.grants = container.store.list_grants()
     app = create_app()
     app.dependency_overrides[get_container] = lambda: container
     with TestClient(app) as client:
         tokens = {
             "admin": {"Authorization": f"Bearer {_login(client, 'admin')}"},
             "auditor": {"Authorization": f"Bearer {_login(client, 'auditor')}"},
+            "qa": {
+                "Authorization": f"Bearer {_login(client, 'qa1', client_kind='qa')}"
+            },
         }
         yield client, container, tmp_path, tokens
     container.store.close()
@@ -66,6 +84,10 @@ def api(tmp_path):
 
 def _admin(tokens: dict[str, dict[str, str]]) -> dict[str, str]:
     return tokens["admin"]
+
+
+def _qa(tokens: dict[str, dict[str, str]]) -> dict[str, str]:
+    return tokens["qa"]
 
 
 def _auditor(tokens: dict[str, dict[str, str]]) -> dict[str, str]:
@@ -127,7 +149,7 @@ def test_ingest_ask_sessions_audit_flow(api) -> None:
     )
 
     ask = client.post(
-        "/api/v1/qa/ask", json={"question": "营业收入是多少？"}, headers=_admin(tokens)
+        "/api/v1/qa/ask", json={"question": "营业收入是多少？"}, headers=_qa(tokens)
     )
     assert ask.status_code == 200, ask.text
     body = ask.json()
@@ -138,24 +160,24 @@ def test_ingest_ask_sessions_audit_flow(api) -> None:
     assert body["disclaimer"]
 
     session = client.post(
-        "/api/v1/qa/sessions", json={"title": "投研"}, headers=_admin(tokens)
+        "/api/v1/qa/sessions", json={"title": "投研"}, headers=_qa(tokens)
     )
     assert session.status_code == 200
     session_id = session.json()["id"]
     follow = client.post(
         f"/api/v1/qa/sessions/{session_id}/messages",
         json={"question": "净利润是多少？"},
-        headers=_admin(tokens),
+        headers=_qa(tokens),
     )
     assert follow.status_code == 200 and follow.json()["session_id"] == session_id
 
     messages = client.get(
-        f"/api/v1/qa/sessions/{session_id}/messages", headers=_admin(tokens)
+        f"/api/v1/qa/sessions/{session_id}/messages", headers=_qa(tokens)
     ).json()
     assert [message["role"] for message in messages] == ["user", "assistant"]
     assert messages[1]["citations"][0]["doc_id"] == document_id
 
-    own_sessions = client.get("/api/v1/qa/sessions", headers=_admin(tokens)).json()
+    own_sessions = client.get("/api/v1/qa/sessions", headers=_qa(tokens)).json()
     assert [item["id"] for item in own_sessions] == [session_id]
 
     events = client.get("/api/v1/audit/events", headers=_auditor(tokens)).json()
@@ -183,7 +205,7 @@ def test_ingest_ask_sessions_audit_flow(api) -> None:
     )
 
     session_deleted = client.delete(
-        f"/api/v1/qa/sessions/{session_id}", headers=_admin(tokens)
+        f"/api/v1/qa/sessions/{session_id}", headers=_qa(tokens)
     )
     assert session_deleted.json() == {"deleted": True}
 
@@ -236,8 +258,13 @@ def test_api_error_mapping(api) -> None:
     assert client.get("/api/v1/documents/missing/status", headers=admin).status_code == 404
     assert client.delete("/api/v1/documents/missing", headers=admin).status_code == 404
 
-    session = client.post("/api/v1/qa/sessions", json={"title": "私有"}, headers=admin)
+    session = client.post(
+        "/api/v1/qa/sessions", json={"title": "私有"}, headers=_qa(tokens)
+    )
     session_id = session.json()["id"]
+    # 登录会下发 finrag_session Cookie，deps 在无 Authorization 时兜底解析；
+    # 本用例验证「他人」身份，先清空 Cookie 罐以免继承属主会话。
+    client.cookies.jar.clear()
     other = {"X-FinRAG-User": "hacker"}
     assert (
         client.get(f"/api/v1/qa/sessions/{session_id}/messages", headers=other).status_code
@@ -252,10 +279,13 @@ def test_ask_with_foreign_session_id_denied(api) -> None:
     修复后 ask/stream 与 sessions 端点共用 ensure_session_owner。
     """
     client, _, _, tokens = api
-    admin = _admin(tokens)
-    session = client.post("/api/v1/qa/sessions", json={"title": "私有"}, headers=admin)
+    qa = _qa(tokens)
+    session = client.post("/api/v1/qa/sessions", json={"title": "私有"}, headers=qa)
     session_id = session.json()["id"]
 
+    # 登录会下发 finrag_session Cookie，deps 在无 Authorization 时兜底解析；
+    # 先清空 Cookie 罐，确保下面的请求真正以「他人」身份发出。
+    client.cookies.jar.clear()
     other = {"X-FinRAG-User": "hacker"}
     hijack = client.post(
         "/api/v1/qa/ask",
@@ -276,7 +306,7 @@ def test_ask_with_foreign_session_id_denied(api) -> None:
 
     # 会话历史保持 0 条：越权请求未留下任何写入。
     messages = client.get(
-        f"/api/v1/qa/sessions/{session_id}/messages", headers=admin
+        f"/api/v1/qa/sessions/{session_id}/messages", headers=qa
     ).json()
     assert messages == []
 
@@ -284,6 +314,6 @@ def test_ask_with_foreign_session_id_denied(api) -> None:
     missing = client.post(
         "/api/v1/qa/ask",
         json={"question": "营业收入是多少？", "session_id": "no-such-session"},
-        headers=admin,
+        headers=qa,
     )
     assert missing.status_code == 404
