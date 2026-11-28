@@ -19,8 +19,9 @@
 LAN 浏览器 --http--> Windows:8089 --portproxy--> WSL eth0:8089 --> finrag-caddy:8089
 
 WSL rootful Podman（systemd Quadlet，开机自动恢复）：
-  finrag-net:     finrag-{pg,qdrant,meili,valkey,xinference,minio,ollama-bridge,
+  finrag-net:     finrag-{pg,qdrant,meili,valkey,xinference,minio,
                           api,worker,qa,admin,caddy,tunnel}
+  host 网络:      finrag-ollama-bridge（socat 转发 Windows Ollama）
   finrag-monitor: finrag-{prometheus,grafana,loki,promtail}
 Windows: Ollama 127.0.0.1:11434（原生）
 ```
@@ -94,12 +95,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File deploy\install-autostart.ps1
   **只补缺、不轮换**，创建 podman secrets `pg_password` / `meili_master_key` /
   `valkey_password` / `qdrant_api_key`。
 - `install-monitoring.sh` 以同样语义管理 `gf_security_admin_password`。
-- `install-app.sh` 从 `local/config/.env`（CRLF→LF）生成 `/etc/finrag/app.env`
-  （600）：仅把中间件端点改写为容器 DNS、补 `FINRAG_ENV=prod` 等固定项，
-  **原值原样带入，绝不重新生成口令/密钥**；隧道 env/私钥安装到
-  `/etc/finrag/tunnel*`（ext4 0600）；MinIO 的 `minio_root_*` 取自 `.env`。
-- 轮换某个 secret：`podman secret rm <name>` → 改 local 中对应值（或删除该行
-  让安装脚本新生成）→ 重跑安装脚本 → `systemctl restart finrag-<name>`。
+- `install-app.sh` 从 `local/config/.env` 生成 `/etc/finrag/app.env`（600）：
+  先去除 CRLF、`export` 前缀、行内注释与值引号，再把中间件端点改写为容器
+  DNS、补 `FINRAG_ENV=prod` 等固定项，**原值原样带入，绝不重新生成口令/
+  密钥**；隧道 env/私钥安装到 `/etc/finrag/tunnel*`（ext4 0600）；MinIO 的
+  `minio_root_*` 取自 `.env`。
+- `install-app.sh` 等待 `/healthz` 默认 **1200s**（5400rpm HDD 冷启实测
+  17–41 分钟）；可用环境变量 `FINRAG_HEALTHZ_TIMEOUT`（秒）覆盖。
+- 轮换口令/密钥：
+  - **PostgreSQL**：`POSTGRES_PASSWORD_FILE` 只在 initdb 生效。必须先
+    `podman exec finrag-pg psql -U finrag -d finrag -c "ALTER USER finrag WITH PASSWORD '<新口令>'"`，
+    再同步更新 secrets 中的 `PG_PASSWORD` 与 `.env` 的 `FINRAG_PG_DSN`，重跑
+    安装脚本并重启 API/worker；仅删 secret 重跑不会改变已初始化的角色口令。
+  - **Grafana**：同理只在首次初始化生效；用
+    `podman exec finrag-grafana grafana cli admin reset-admin-password <新口令>`。
+  - **Meili / Valkey / Qdrant**：`podman secret rm <name>` → 更新 local 值 →
+    重跑安装脚本 → 重启对应服务。
+  - 删除 secrets 文件中的行**不会自动重建**（唯一例外是 Qdrant API key）；
+    必须显式提供新值。
 
 ## 日常运维
 

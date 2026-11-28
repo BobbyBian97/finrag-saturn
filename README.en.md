@@ -50,7 +50,7 @@
 
 ### Q&A console · citations and refusal
 
-Each `[1]`, `[2]` in the answer maps to a citation card with an expandable source snippet. When the corpus has no supporting evidence, the answer is replaced with a refusal, its reason, and next-step suggestions.
+Each `[1]`, `[2]` in the answer maps to a citation card with an expandable source snippet and an on-demand full-chunk preview. When the corpus has no supporting evidence, the answer is replaced with a refusal, its reason, and next-step suggestions.
 
 <p align="center">
   <picture>
@@ -83,7 +83,7 @@ Every question can be replayed stage by stage: HTTP entry, authentication, BM25/
 | **Hybrid retrieval** | BM25 (Chinese bigram) plus vector recall, fused with RRF; optional external rerank (e.g., bge-reranker). Pre-filtering by role × department × corpus × data level (public / internal / sensitive). |
 | **Grounded generation** | Delimited evidence prompts, `[n]` citation alignment, three refusal conditions (no recall / low score / generator-determined lack of evidence), streaming output, and an AI disclaimer. Refused answers never carry citations. |
 | **Sessions** | Multiple sessions, follow-up questions, configurable history injection, session deletion; history and citations persist with the session. |
-| **Corpus governance** | Document list / status / deletion, parsing quality reports, chunk audits, index statistics and rebuild; deleting a non-terminal document returns 409. |
+| **Corpus governance** | Document list / status / deletion, parsing quality reports, chunk audit (first 20), index statistics and rebuild; deleting a non-terminal document returns 409. |
 | **Security & compliance** | Login sessions, password policy, three-role separation, optional TOTP, login lockout, rate limiting; audit events are written into a SHA-256 hash chain that detects both tampering and tail truncation. |
 | **Observability** | Stage-level tracing from HTTP → auth → recall → rerank → generation → citation / refusal → session → audit; `/metrics` exposes Prometheus metrics and integrates with Grafana / Loki. |
 | **Swappable infrastructure** | SQLite / PostgreSQL; local vector index / Qdrant + Meilisearch; local queue / Valkey + arq; local file storage / MinIO. |
@@ -237,8 +237,8 @@ These accounts exist only in the project's demo environment (`data/` is not comm
 | Q&A `8501` | `analyst`, `guest` | Q&A only, limited to authorized corpora; cannot enter the admin console. |
 | Admin `8502` | `sysadmin`, `secadmin`, `auditor` | Separation of duties: system administration, security administration, and audit do not overlap. |
 
-- `sysadmin` accounts can only be created or assigned a password by operations through the local CLI. The admin API refuses to create, promote, or reset a system administrator, preventing a security administrator from granting themselves business privileges.
-- A `secadmin` cannot change their own role, disable themselves, or reset their own password; the last remaining security administrator is protected.
+- `sysadmin` / `secadmin` / `auditor` accounts can only be created or assigned a password by operations through the local CLI. The admin API's security administrator can manage only `analyst` / `guest` business accounts; it cannot create, reset, or disable privileged roles, preventing it from granting itself audit or corpus access.
+- A `secadmin` cannot change their own role, disable themselves, or reset their own password; the CLI also protects the last enabled security administrator and system administrator.
 - Five consecutive failed logins lock the account for 30 minutes. Sessions expire after 8 hours absolute or 30 minutes idle. Passwords require at least 12 characters from three of four character classes, rotate every 90 days, and cannot reuse the last five.
 
 Common account operations:
@@ -258,11 +258,11 @@ python -m finrag_saturn.cli audit-verify      # verify the audit hash chain (inc
 1. Sign in to the admin console as `sysadmin` and open **Document ingestion**.
 2. Upload a file or provide a server-side path readable by the API; set the corpus ID, title, and data level.
 3. Submit — the request returns immediately and parsing/indexing continues in the background. The page polls every 2 seconds and shows the error type and reason on failure.
-4. Use **Corpus management** to inspect document status, parsing quality reports, and delete documents; use **Index status** for chunk statistics and index rebuild.
+4. Use **Corpus management** to inspect document status, failure reasons, parsing quality reports, and chunk audit, and to delete documents; use **Index status** for chunk statistics and index rebuild.
 
 Ingestion rules:
 
-- Supported formats: PDF / DOCX / HTML / XLSX / CSV / TXT / MD; OFD is rejected explicitly. The default upload limit is 50 MiB per file (`FINRAG_MAX_UPLOAD_BYTES`).
+- Supported formats: PDF / DOCX / HTML / XLSX / CSV / TXT / MD; OFD is rejected explicitly. The upload limit is 50 MiB per file (`FINRAG_MAX_UPLOAD_BYTES`); non-upload request bodies are capped at 1 MiB (`FINRAG_MAX_REQUEST_BYTES`, enforced before authentication).
 - Re-ingesting the same `(corpus_id, source_uri)` keeps the document ID, increments the version by one, and replaces its old chunks.
 - If parsing or chunking fails, the last successful version is kept and remains searchable; failures during the commit phase roll back to the base version.
 - Documents in a non-terminal state (`pending / parsing / indexing`) cannot be deleted until ingestion finishes.
@@ -271,14 +271,14 @@ Ingestion rules:
 
 1. Sign in to the Q&A console as `analyst` / `guest` and start a new session.
 2. Ask a question, for example: "Compare revenue and gross margin over the last three years."
-3. Each `[n]` in the answer maps to a citation card; expand **source snippet** to check the page, section, and original text.
+3. Each `[n]` in the answer maps to a citation card; expand **source snippet** to check the page and section, then click **Load full text** to fetch the complete chunk.
 4. When the corpus has no supporting evidence, the answer becomes a refusal with the reason (no evidence / score below threshold / generator found no basis) and next-step suggestions.
 5. Sessions support follow-ups, switching, and deletion; history is injected into generation context up to the configured limit.
 
 ### Separation of duties
 
 - **System administrator**: document ingestion, corpus management, index rebuild, quality reports, tracing, TOTP enrollment.
-- **Security administrator**: create / disable / enable accounts, change roles, reset passwords, unlock accounts; cannot create or reset a `sysadmin`.
+- **Security administrator**: create / disable / enable business accounts (`analyst` / `guest`), change roles, reset passwords, unlock accounts; `sysadmin` / `secadmin` / `auditor` accounts are managed by the operations CLI.
 - **Security auditor**: read-only audit search; cannot manage the system or users.
 
 ### Tracing
@@ -380,8 +380,8 @@ Monitoring endpoints:
 ## Roadmap
 
 - Phase 1 delivers F-01 through F-11: ingestion, indexing, hybrid retrieval, grounded generation, sessions, corpus governance, security, and audit.
-- F-12 evaluation is phase 2: `POST /api/v1/eval/runs` currently returns `501`, and the admin **Evaluation board** is a placeholder.
-- SSO integration awaits a requirements decision (currently `FINRAG_AUTH_MODE=local`); TOTP is implemented but off by default.
+- F-12 evaluation now has a minimal closed loop: `POST /api/v1/eval/runs` supports retrieval-only and full-QA offline runs, and the admin **Evaluation board** can run and display real metrics; annotation-set management and trend comparison are follow-ups.
+- SSO is still not integrated (`FINRAG_AUTH_MODE=sso` now fails at startup instead of silently falling back to local); TOTP is implemented but off by default.
 
 ## Project structure
 

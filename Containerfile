@@ -24,7 +24,9 @@ ENV PYTHONUNBUFFERED=1 \
 
 # curl：健康检查与排障；libgomp1：numpy/onnx 运行库；tzdata：ZoneInfo。
 RUN if [ -n "$DEBIAN_MIRROR" ]; then \
-        sed -i "s|http://deb.debian.org|$DEBIAN_MIRROR|g" \
+        mirror="${DEBIAN_MIRROR%/}"; \
+        case "$mirror" in */debian) mirror="${mirror%/debian}";; esac; \
+        sed -i "s|http://deb.debian.org|$mirror|g" \
             /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
     fi \
  && apt-get update \
@@ -34,7 +36,8 @@ RUN if [ -n "$DEBIAN_MIRROR" ]; then \
 
 WORKDIR /app
 
-# hatchling 构建元数据需要 README；先装依赖层，源码改动不重装依赖。
+# hatchling 构建元数据需要 README/src；源码参与 wheel 构建，故 COPY src
+# 必须在 pip install 之前——源码变更会重装依赖，这是构建正确性的取舍。
 COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src ./src
 RUN if [ -n "$PIP_INDEX_URL" ]; then pip config set global.index-url "$PIP_INDEX_URL"; fi \

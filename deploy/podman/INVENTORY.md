@@ -38,9 +38,10 @@
 | 16 | `finrag-loki` | `grafana/loki:3.4.2` | finrag-monitor | `127.0.0.1:3100` | `finrag-loki-data` | — | — |
 | 17 | `finrag-promtail` | `grafana/promtail:3.4.2` | finrag-monitor | 无 | `finrag-promtail-positions` + local `logs/` 只读 | — | 16 |
 
-健康检查：除 `finrag-worker`（队列后端非 arq 时不运行）与
-`finrag-tunnel`（SSH 常驻，无 HTTP 探针）外，每个容器均带
-`HealthCmd`；`systemctl status finrag-*` 可查看。
+健康检查：`finrag-worker`（队列后端非 arq 时不运行）、
+`finrag-tunnel`（SSH 常驻，无 HTTP 探针）、`finrag-promtail`（日志
+shipper）与 `finrag-ollama-bridge`（socat 转发）无 `HealthCmd`；其余
+容器均带健康检查，`systemctl status finrag-*` 可查看。
 
 ## 3. 镜像清单（14）
 

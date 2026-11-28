@@ -61,7 +61,35 @@ fi
 install -d -m 755 "$FINRAG_DIR" "$FINRAG_DIR/caddy" "$FINRAG_DIR/tunnel"
 chmod 700 "$FINRAG_DIR/tunnel"
 
-pg_dsn="$(sed -n 's/^FINRAG_PG_DSN=//p' "$CONFIG_ENV" | head -n1)"
+# 标准化 .env：去 CRLF/export 前缀/行内注释/值引号。Windows 编辑过的
+# .env 若直接把 \r、注释或引号带进 DSN/app.env，会造成数据库名带 \r、
+# podman --env-file 解析失败等只在部署时暴露的问题。
+normalize_env() {
+    sed -e 's/\r$//' "$1" \
+        | sed -E 's/(^|[[:space:]])#.*$/\1/' \
+        | awk '
+            BEGIN { sq = sprintf("%c", 39) }
+            /^[[:space:]]*$/ { next }
+            {
+                line=$0
+                sub(/^[[:space:]]*export[[:space:]]+/, "", line)
+                if (line !~ /^[A-Za-z_][A-Za-z0-9_]*=/) next
+                eq=index(line,"=")
+                key=substr(line,1,eq-1)
+                val=substr(line,eq+1)
+                sub(/^[[:space:]]+/,"",val); sub(/[[:space:]]+$/,"",val)
+                if ((val ~ /^".*"$/) || (val ~ ("^" sq ".*" sq "$"))) \
+                    val=substr(val,2,length(val)-2)
+                print key "=" val
+            }'
+}
+
+app_env_tmp="$(mktemp)"
+normalized_env="$(mktemp)"
+trap 'rm -f "$app_env_tmp" "$normalized_env"' EXIT
+normalize_env "$CONFIG_ENV" > "$normalized_env"
+
+pg_dsn="$(sed -n 's/^FINRAG_PG_DSN=//p' "$normalized_env" | head -n1)"
 [ -n "$pg_dsn" ] || die "FINRAG_PG_DSN missing in $CONFIG_ENV"
 pg_dsn="$(printf '%s' "$pg_dsn" | sed -E 's#@(127\.0\.0\.1|localhost)(:5432)?/#@finrag-pg:5432/#')"
 case "$pg_dsn" in
@@ -69,17 +97,25 @@ case "$pg_dsn" in
     *) die "cannot rewrite PG DSN host to finrag-pg (check FINRAG_PG_DSN)" ;;
 esac
 
-minio_user="$(sed -n 's/^FINRAG_STORAGE_ACCESS_KEY=//p' "$CONFIG_ENV" | head -n1)"
-minio_pass="$(sed -n 's/^FINRAG_STORAGE_SECRET_KEY=//p' "$CONFIG_ENV" | head -n1)"
+embedding_base_url="$(sed -n 's/^FINRAG_EMBEDDING_BASE_URL=//p' "$normalized_env" | head -n1)"
+case "$embedding_base_url" in
+    http://127.0.0.1*)
+        embedding_base_url="http://host.containers.internal${embedding_base_url#http://127.0.0.1}"
+        ;;
+    http://localhost*)
+        embedding_base_url="http://host.containers.internal${embedding_base_url#http://localhost}"
+        ;;
+esac
+
+minio_user="$(sed -n 's/^FINRAG_STORAGE_ACCESS_KEY=//p' "$normalized_env" | head -n1)"
+minio_pass="$(sed -n 's/^FINRAG_STORAGE_SECRET_KEY=//p' "$normalized_env" | head -n1)"
 [ -n "$minio_user" ] && [ -n "$minio_pass" ] \
     || die "FINRAG_STORAGE_ACCESS_KEY/SECRET_KEY missing in $CONFIG_ENV"
 
-app_env_tmp="$(mktemp)"
-trap 'rm -f "$app_env_tmp"' EXIT
-sed 's/\r$//' "$CONFIG_ENV" | awk -F= '
-    /^FINRAG_(ENV|PG_DSN|QDRANT_URL|MEILI_URL|VALKEY_URL|RERANK_BASE_URL|BASE_URL|STORAGE_ENDPOINT|DATA_DIR|UPLOAD_TEMP_DIR|API_BASE_URL|ASSETS_DIR)=/ { next }
+awk -F= '
+    /^FINRAG_(ENV|PG_DSN|QDRANT_URL|MEILI_URL|VALKEY_URL|RERANK_BASE_URL|EMBEDDING_BASE_URL|BASE_URL|STORAGE_ENDPOINT|DATA_DIR|UPLOAD_TEMP_DIR|API_BASE_URL|ASSETS_DIR)=/ { next }
     { print }
-' > "$app_env_tmp"
+' "$normalized_env" > "$app_env_tmp"
 {
     echo "FINRAG_ENV=prod"
     printf 'FINRAG_PG_DSN=%s\n' "$pg_dsn"
@@ -88,6 +124,9 @@ sed 's/\r$//' "$CONFIG_ENV" | awk -F= '
     echo "FINRAG_VALKEY_URL=redis://finrag-valkey:6379/0"
     echo "FINRAG_RERANK_BASE_URL=http://finrag-xinference:9997/v1"
     echo "FINRAG_BASE_URL=http://host.containers.internal:11434/v1"
+    if [ -n "$embedding_base_url" ]; then
+        echo "FINRAG_EMBEDDING_BASE_URL=$embedding_base_url"
+    fi
     echo "FINRAG_STORAGE_ENDPOINT=http://finrag-minio:9000"
     echo "FINRAG_DATA_DIR=/app/data"
     echo "FINRAG_UPLOAD_TEMP_DIR=/tmp/finrag"
@@ -163,20 +202,23 @@ mkdir -p "$LOCAL_DIR/logs" "$LOCAL_DIR/data"
 systemctl daemon-reload
 
 # --- 6. start in dependency order ------------------------------------------
-systemctl start finrag-minio.service finrag-ollama-bridge.service
+systemctl restart finrag-minio.service finrag-ollama-bridge.service
 echo "[start] finrag-minio, finrag-ollama-bridge"
 
 systemctl restart finrag-api.service
 echo "[start] finrag-api (alembic upgrade head -> uvicorn); waiting for /healthz ..."
+# 冷启（5400rpm HDD）实测 17–41 分钟；180s 会在正常冷启时误报失败。
+# 可用 FINRAG_HEALTHZ_TIMEOUT 覆盖（秒），默认 1200。
+healthz_timeout="${FINRAG_HEALTHZ_TIMEOUT:-1200}"
 ready=0
-for _ in $(seq 1 90); do
+for _ in $(seq 1 $((healthz_timeout / 2))); do
     if curl -fsS --max-time 2 http://127.0.0.1:8010/healthz >/dev/null 2>&1; then
         ready=1
         break
     fi
     sleep 2
 done
-[ "$ready" -eq 1 ] || die "finrag-api /healthz not ready after 180s; inspect: podman logs finrag-api"
+[ "$ready" -eq 1 ] || die "finrag-api /healthz not ready after ${healthz_timeout}s; inspect: podman logs finrag-api"
 echo "[start] finrag-api ready"
 
 queue_backend="$(sed -n 's/^FINRAG_QUEUE_BACKEND=//p' "$FINRAG_DIR/app.env" | tail -n1)"

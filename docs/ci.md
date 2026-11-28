@@ -16,7 +16,8 @@
     cache: pip
     cache-dependency-path: pyproject.toml
 - run: python -m pip install -e ".[api,ui,pg,search,queue,minio,dev]"
-- run: python -m pytest -q
+- run: python -m ruff check src
+- run: python -m pytest -q --timeout=300 --cov=finrag_saturn --cov-report=term-missing
 ```
 
 要点：
@@ -30,9 +31,13 @@
   `tests/test_storage_minio.py` 的 boto3 两例解除 importorskip；
   不装它只多 2 个 skip，不影响结论。
 - **权限**：工作流只申请 `contents: read`，不授予写权限。
-- **lint 门禁**：`ruff` 暂不进 CI——当前基线有 312 个历史遗留违规
-  （`E/F/I/UP` 规则，主要是行宽/导入排序），开箱即红没有意义。待治理
-  分支清零后再把 `ruff check src tests` 加为独立 step。
+- **动作版本**：`actions/checkout` / `actions/setup-python` 固定到 v7 tag
+  对应 commit SHA，避免浮动 major tag 被供应链替换。
+- **lint 门禁**：CI 只对 `src` 执行 `ruff check src`（当前零违规）；
+  `tests/client_e2e/` 仍有历史 E501 等违规，待治理后再扩展门禁。
+- **覆盖率**：`pytest-cov` 输出 `finrag_saturn` 的 term-missing 报告，
+  当前不设硬阈值（先建立可见基线，再按模块逐步收紧）。
+- **单测超时**：`pytest-timeout` 单测 300s，防止死锁拖满 CI 20 分钟上限。
 - **不跑 e2e 的原因**：`tests/client_e2e/` 需要（1）本机 Ollama 服务且已
   拉取 `qwen2.5-8k` 模型（问答用例会真实调用大模型）；（2）Windows 语义
   的路径解析栈（docx/xlsx/pdf 解析在 CI 容器内行为可能漂移）。它不是

@@ -66,9 +66,11 @@
 #    "model_type":"rerank","enabled":true,"priority":100,
 #    "max_retries":20,"retry_interval_seconds":30}
 # which persists in XINFERENCE_HOME (volume) and relaunches the model on
-# every supervisor start. Registered once on 2026-11-21; verified with TWO
-# restart cycles (model back in ~4.3 / ~4.7 min, rerank 200 after each).
-# No ExecStartPost fallback needed. Caveat: during the post-restart
+# every supervisor start. The entrypoint now POSTs this registration
+# automatically once the server answers, so a fresh volume self-heals
+# instead of 404ing until someone runs the command by hand. Verified with
+# TWO restart cycles (model back in ~4.3 / ~4.7 min, rerank 200 after each).
+# Caveat: during the post-restart
 # restore window the container is already "healthy" but /v1/rerank 404s;
 # QA queries in that window fail at the rerank stage (documented residual
 # risk, see README WP-1 section).
@@ -96,9 +98,11 @@ HealthInterval=30s
 HealthTimeout=10s
 HealthRetries=5
 # First start (and restart-with-model-restore) can be slow on CPU; do not
-# mark unhealthy during the ramp-up window. WP-4 F1: 120s -> 450s to also
-# cover the wrapper's 300s boot-stagger sleep on fresh VM boots.
-HealthStartPeriod=450s
+# mark unhealthy during the ramp-up window. R7 §4-1: 450s -> 900s to cover
+# the wrapper's 300s boot-stagger sleep plus cold model load (16-18min
+# observed cold recovery is handled by the B-clock, this only prevents
+# spurious unhealthy flapping during ramp-up).
+HealthStartPeriod=900s
 
 [Service]
 Restart=always

@@ -34,5 +34,13 @@ limits_config:
   retention_period: 168h
   reject_old_samples: true
   reject_old_samples_max_age: 24h
+
+# Loki 3.x 必须显式开启 compactor 才会执行 retention_period 删除；
+# 只配 limits_config 时数据不会按 7 天清理。
+compactor:
+  working_directory: /loki/compactor
+  retention_enabled: true
+  delete_request_store: filesystem
+  compaction_interval: 10m
 # 注意：Loki 3.x 已移除 analytics.reports_enabled（3.4.2 实测解析报错）；
 # 镜像默认即不回传 usage 统计，无需配置。

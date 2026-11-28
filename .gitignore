@@ -9,6 +9,14 @@ dist/
 data/
 *.db
 .env
+# 密钥/证书：等保要求不得入库（.env.example 例外）
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.crt
+tls/
 
 # local test run logs
 pytest-*.log
