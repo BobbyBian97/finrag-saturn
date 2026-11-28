@@ -432,10 +432,14 @@ def classify_route(route: str, method: str) -> tuple[str, str]:
     path = _normalize_route(route)
     verb = str(method or "").strip().upper()
     if verb == "POST" and (
-        path == "/api/v1/qa/ask" or _SESSION_MESSAGES.match(path) is not None
+        path in {"/api/v1/qa/ask", "/api/v1/qa/stream"}
+        or _SESSION_MESSAGES.match(path) is not None
     ):
         return "qa", "问答请求"
-    if verb == "POST" and path == "/api/v1/documents":
+    if verb == "POST" and path in {
+        "/api/v1/documents",
+        "/api/v1/documents/async",
+    }:
         return "ingest", "文档接入"
     if verb == "POST" and path == "/api/v1/index/rebuild":
         return "rebuild", "索引重建"
@@ -464,7 +468,17 @@ def trace_rows(traces: Sequence[Mapping[str, Any]] | None) -> list[TraceRow]:
         started_at = str(item.get("started_at") or "")
         status = str(item.get("status") or "ok")
         slow = bool(item.get("slow"))
-        status_label = "失败" if status == "error" else ("慢" if slow else "正常")
+        try:
+            status_code = int(attributes.get("status_code"))
+        except (TypeError, ValueError):
+            status_code = None
+        if status == "error" or (status_code is not None and status_code >= 500):
+            status_label = "失败"
+        elif status_code is not None and 400 <= status_code < 500:
+            # 401/403/404/429 是拒绝/鉴权/限流信号，不能显示为「正常」。
+            status_label = "客户端错误"
+        else:
+            status_label = "慢" if slow else "正常"
         rows.append(
             TraceRow(
                 trace_id=str(item.get("trace_id") or ""),

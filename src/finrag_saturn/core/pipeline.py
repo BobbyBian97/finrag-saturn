@@ -9,6 +9,7 @@ ask_stream（T0-5）：同一链路的流式形态——审计 QUERY（开始）
 """
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Iterator
 
@@ -123,11 +124,18 @@ class QAPipeline:
         session_id: str | None,
     ) -> None:
         if audit is not None:
+            # 不落问题正文（README 隐私承诺）：只保留可对账的哈希与长度。
             audit.record(
                 user_id=user.id,
                 action=AuditAction.QUERY,
                 resource="qa",
-                detail={"question": question, "session_id": session_id},
+                detail={
+                    "question_sha256": hashlib.sha256(
+                        question.encode("utf-8")
+                    ).hexdigest(),
+                    "question_chars": len(question),
+                    "session_id": session_id,
+                },
             )
 
     def _generate_and_persist(
@@ -176,25 +184,43 @@ class QAPipeline:
         audit = AuditService(self.audit_logger) if self.audit_logger is not None else None
         self._query_audit(audit, question, user, session_id)
 
-        history, hits = self._prepare(
-            question,
-            user,
-            session_id=session_id,
-            persist_user_question=persist_question,
-        )
-        with monitor.span(
-            "qa.generate", hits=len(hits), history=len(history)
-        ) as span:
-            answer = self.generator.generate(question, hits, history)
-            span.set_attributes(
-                {
-                    "refused": answer.refused,
-                    "citations": len(answer.citations),
-                    "refusal_reason": answer.refusal_reason or "",
-                }
+        try:
+            history, hits = self._prepare(
+                question,
+                user,
+                session_id=session_id,
+                persist_user_question=persist_question,
             )
-        answer.latency_ms = (time.perf_counter() - started) * 1000
-        self._generate_and_persist(question, hits, history, answer, session_id=session_id)
+            with monitor.span(
+                "qa.generate", hits=len(hits), history=len(history)
+            ) as span:
+                answer = self.generator.generate(question, hits, history)
+                span.set_attributes(
+                    {
+                        "refused": answer.refused,
+                        "citations": len(answer.citations),
+                        "refusal_reason": answer.refusal_reason or "",
+                    }
+                )
+            answer.latency_ms = (time.perf_counter() - started) * 1000
+            self._generate_and_persist(
+                question, hits, history, answer, session_id=session_id
+            )
+        except Exception as exc:
+            # 与流式一致：生成/持久化失败同样留 ANSWER(outcome=error)。
+            if audit is not None:
+                audit.record(
+                    user_id=user.id,
+                    action=AuditAction.ANSWER,
+                    resource="qa",
+                    detail={
+                        "session_id": session_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "latency_ms": (time.perf_counter() - started) * 1000,
+                    },
+                    outcome="error",
+                )
+            raise
 
         if audit is not None:
             audit.record(

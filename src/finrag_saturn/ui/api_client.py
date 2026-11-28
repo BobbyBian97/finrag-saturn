@@ -24,6 +24,7 @@ def api_request(
     服务端优先 Bearer。
     """
     url = f"{settings.api_base_url.rstrip('/')}{path}"
+    timeout = kwargs.pop("timeout", settings.timeout)
     headers: dict[str, str] = {}
     if user:
         headers["X-FinRAG-User"] = user
@@ -34,7 +35,7 @@ def api_request(
             method,
             url,
             headers=headers,
-            timeout=settings.timeout,
+            timeout=timeout,
             **kwargs,
         )
     except httpx.HTTPError as exc:

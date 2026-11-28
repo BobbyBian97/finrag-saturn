@@ -13,7 +13,9 @@ from collections.abc import Sequence
 
 import streamlit as st
 
+from finrag_saturn.config import Settings
 from finrag_saturn.types import Citation
+from finrag_saturn.ui.api_client import api_error_message, api_request
 
 
 def _position_html(citation: Citation) -> str:
@@ -27,7 +29,14 @@ def _position_html(citation: Citation) -> str:
     return "".join(parts)
 
 
-def _render_citation(index: int, citation: Citation, key_prefix: str) -> None:
+def _render_citation(
+    index: int,
+    citation: Citation,
+    key_prefix: str,
+    *,
+    settings: Settings | None = None,
+    token: str | None = None,
+) -> None:
     title = html.escape(str(citation.title or "未命名来源"))
     with st.container(key=f"{key_prefix}-{index}"):
         st.markdown(
@@ -49,12 +58,36 @@ def _render_citation(index: int, citation: Citation, key_prefix: str) -> None:
                 st.code(citation.snippet, language=None, wrap_lines=True)
             else:
                 st.caption("该来源未提供原文片段。")
+            # 原文预览：引用自带 chunk_id 时按需拉取完整切片（不预加载）。
+            if citation.chunk_id and settings is not None:
+                preview_key = f"{key_prefix}-{index}-preview"
+                if st.button("加载完整原文", key=f"{preview_key}-btn"):
+                    status, payload = api_request(
+                        settings,
+                        "GET",
+                        f"/api/v1/documents/{citation.doc_id}/chunks/"
+                        f"{citation.chunk_id}",
+                        token=token,
+                    )
+                    if status == 200 and isinstance(payload, dict):
+                        st.session_state[preview_key] = payload
+                    else:
+                        st.error(api_error_message(payload))
+                preview = st.session_state.get(preview_key)
+                if isinstance(preview, dict) and preview.get("text"):
+                    st.caption(
+                        f"完整切片 · seq={preview.get('seq')} · "
+                        f"page={preview.get('page')}"
+                    )
+                    st.code(str(preview["text"]), language=None, wrap_lines=True)
 
 
 def render_citations(
     citations: Sequence[Citation],
     *,
     key_prefix: str = "fs-cite",
+    settings: Settings | None = None,
+    token: str | None = None,
 ) -> None:
     """渲染引用卡片列表（编号与答案 ``[n]`` 严格一致）。
 
@@ -73,4 +106,10 @@ def render_citations(
         unsafe_allow_html=True,
     )
     for index, citation in enumerate(items, start=1):
-        _render_citation(index, citation, key_prefix)
+        _render_citation(
+            index,
+            citation,
+            key_prefix,
+            settings=settings,
+            token=token,
+        )
