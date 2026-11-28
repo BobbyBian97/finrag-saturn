@@ -603,6 +603,51 @@ class SqliteStore:
             except sqlite3.Error as exc:  # pragma: no cover
                 raise ProviderError(f"切片写入失败：{exc}") from exc
 
+    def get_chunk(self, chunk_id: str) -> tuple[Chunk, str, str] | None:
+        """按 id 取单个切片（原文预览）；不存在返回 None。"""
+        rows = self._query("SELECT * FROM chunks WHERE id = ?", (chunk_id,))
+        if not rows:
+            return None
+        row = rows[0]
+        return (
+            Chunk(
+                id=row["id"],
+                doc_id=row["doc_id"],
+                seq=row["seq"],
+                text=row["text"],
+                page=row["page"],
+                section=row["section"],
+                anchor=json.loads(row["anchor"] or "{}"),
+                vector_ref=row["vector_ref"],
+                is_table=bool(row["is_table"]),
+            ),
+            row["corpus_id"],
+            row["data_level"],
+        )
+
+    def list_chunks(
+        self, document_id: str, *, limit: int = 20, offset: int = 0
+    ) -> list[Chunk]:
+        """管理端切片审计：按文档分页读取切片（不含向量）。"""
+        rows = self._query(
+            "SELECT * FROM chunks WHERE doc_id = ? ORDER BY seq LIMIT ? OFFSET ?",
+            (document_id, max(1, min(limit, 200)), max(0, offset)),
+        )
+        return [
+            Chunk(
+                id=row["id"],
+                doc_id=row["doc_id"],
+                seq=row["seq"],
+                text=row["text"],
+                page=row["page"],
+                section=row["section"],
+                anchor=json.loads(row["anchor"] or "{}"),
+                vector_ref=row["vector_ref"],
+                is_table=bool(row["is_table"]),
+            )
+            for row in rows
+        ]
+
     def load_chunks(self) -> list[tuple[Chunk, str, str]]:
         rows = self._query("SELECT * FROM chunks ORDER BY doc_id, seq")
         result: list[tuple[Chunk, str, str]] = []
@@ -778,6 +823,7 @@ class SqliteStore:
                             "page": c.page,
                             "section": c.section,
                             "snippet": c.snippet,
+                            "chunk_id": c.chunk_id,
                         }
                         for c in message.citations
                     ]
@@ -801,6 +847,7 @@ class SqliteStore:
                     page=c.get("page"),
                     section=c.get("section"),
                     snippet=c.get("snippet", ""),
+                    chunk_id=c.get("chunk_id", ""),
                 )
                 for c in json.loads(row["citations"] or "[]")
             ]

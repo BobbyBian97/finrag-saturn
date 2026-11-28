@@ -5,7 +5,12 @@ import logging
 from collections import Counter
 from typing import Any
 
-from finrag_saturn.core.exceptions import ConflictError, NotFoundError
+from finrag_saturn.core.exceptions import (
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+)
+from finrag_saturn.core.ingest.validity import parse_iso_date
 from finrag_saturn.core.protocols import AuditLogger, Indexer, PersistentStore
 from finrag_saturn.core.security.audit import AuditAction, AuditService
 from finrag_saturn.observability import monitor
@@ -77,6 +82,101 @@ class CorpusService:
         doc = self.store.get_document(document_id)
         if doc is None:
             raise NotFoundError(f"文档不存在：{document_id}")
+        return self._view(doc)
+
+    def list_chunks(
+        self, document_id: str, *, limit: int = 20, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """管理端切片审计：返回切片摘要（正文截断 400 字）。"""
+        if self.store.get_document(document_id) is None:
+            raise NotFoundError(f"文档不存在：{document_id}")
+        lister = getattr(self.store, "list_chunks", None)
+        chunks = (
+            lister(document_id, limit=limit, offset=offset)
+            if lister is not None
+            else []
+        )
+        return [
+            {
+                "chunk_id": chunk.id,
+                "seq": chunk.seq,
+                "page": chunk.page,
+                "section": chunk.section,
+                "is_table": chunk.is_table,
+                "text": chunk.text[:400],
+                "anchor": chunk.anchor,
+            }
+            for chunk in chunks
+        ]
+
+    def get_chunk(self, document_id: str, chunk_id: str) -> dict[str, Any]:
+        """原文预览：按 (doc_id, chunk_id) 返回完整切片与定位信息。"""
+        getter = getattr(self.store, "get_chunk", None)
+        row = getter(chunk_id) if getter is not None else None
+        if row is None or row[0].doc_id != document_id:
+            raise NotFoundError(f"切片不存在：{document_id}/{chunk_id}")
+        chunk, corpus_id, data_level = row
+        return {
+            "chunk_id": chunk.id,
+            "doc_id": chunk.doc_id,
+            "corpus_id": corpus_id,
+            "data_level": data_level,
+            "seq": chunk.seq,
+            "text": chunk.text,
+            "page": chunk.page,
+            "section": chunk.section,
+            "anchor": chunk.anchor,
+            "is_table": chunk.is_table,
+        }
+
+    def update_document_metadata(
+        self,
+        document_id: str,
+        *,
+        changes: dict[str, Any],
+        user_id: str = "system",
+    ) -> dict[str, Any]:
+        """R-06：更新有效期（effective/expiry），无需重建索引。
+
+        数据分级变更会影响引擎 payload 与权限过滤，必须走重新接入；此处
+        只接受日期字段，其他字段一律 400，避免“改了但没生效”的假象。
+        """
+        doc = self.store.get_document(document_id)
+        if doc is None:
+            raise NotFoundError(f"文档不存在：{document_id}")
+        allowed = {"effective_date", "expiry_date"}
+        unknown = set(changes) - allowed
+        if unknown:
+            raise ValidationError(
+                "仅支持更新 effective_date / expiry_date；"
+                "数据分级/标题变更请重新接入（版本 +1）"
+            )
+        applied: dict[str, Any] = {}
+        for key in allowed:
+            if key not in changes:
+                continue
+            value = changes[key]
+            if value in (None, ""):
+                setattr(doc, key, None)
+                applied[key] = None
+                continue
+            parsed = parse_iso_date(value)
+            if parsed is None:
+                raise ValidationError(f"{key} 必须是 ISO 日期（YYYY-MM-DD）")
+            setattr(doc, key, parsed.isoformat())
+            applied[key] = parsed.isoformat()
+        start = parse_iso_date(doc.effective_date)
+        end = parse_iso_date(doc.expiry_date)
+        if start is not None and end is not None and start > end:
+            raise ValidationError("effective_date 不得晚于 expiry_date")
+        self.store.save_document(doc)
+        if self._audit is not None:
+            self._audit.record(
+                user_id=user_id,
+                action=AuditAction.DOC_UPDATE,
+                resource=document_id,
+                detail={"changes": applied, "corpus_id": doc.corpus_id},
+            )
         return self._view(doc)
 
     def delete_document(self, document_id: str, *, user_id: str = "system") -> None:

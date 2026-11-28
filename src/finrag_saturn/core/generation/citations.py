@@ -44,6 +44,7 @@ class CitationBuilder:
                     page=chunk.page,
                     section=chunk.section,
                     snippet=snippet,
+                    chunk_id=chunk.id,
                 )
             )
         return citations

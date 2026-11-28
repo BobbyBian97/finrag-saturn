@@ -30,6 +30,21 @@ def test_distributed_requires_postgres_fact_source() -> None:
         Settings(index_backend="distributed", embedding_enable=False)
 
 
+def test_postgres_requires_distributed_index() -> None:
+    """PG 事实源 + local 索引会静默丢向量/分数拒答，启动即拒绝。"""
+    from finrag_saturn.bootstrap import build_container
+
+    settings = Settings(
+        env="dev",
+        store_backend="postgres",
+        pg_dsn="postgresql://u:p@127.0.0.1:1/db",
+        index_backend="local",
+        embedding_enable=False,
+    )
+    with pytest.raises(ValueError, match="INDEX_BACKEND=distributed"):
+        build_container(settings, chat=object(), embedder=None)
+
+
 def test_distributed_requires_embedding() -> None:
     with pytest.raises(ValueError, match="EMBEDDING_ENABLE"):
         Settings(

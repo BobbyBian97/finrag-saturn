@@ -48,6 +48,7 @@ from finrag_saturn.core.security.passwords import hash_password
 from finrag_saturn.observability import monitor
 from finrag_saturn.services.auth_service import AuthService
 from finrag_saturn.services.corpus_service import CorpusService
+from finrag_saturn.services.eval_service import EvalService
 from finrag_saturn.services.files_service import FilesService
 from finrag_saturn.services.ingest_runner import IngestRunner, IngestRunnerProtocol
 from finrag_saturn.services.ingest_service import IngestService
@@ -76,6 +77,7 @@ class Container:
     corpus: CorpusService
     sessions: SessionService
     qa: QAService
+    eval: EvalService
     auth: AuthService
     users: UserAdminService
 
@@ -248,6 +250,7 @@ def _build_embedder(settings: Settings) -> EmbeddingProvider | None:
         batch_size=settings.embedding_batch_size,
         timeout=settings.timeout,
         max_retries=settings.max_retries,
+        num_gpu=settings.embedding_num_gpu,
     )
 
 
@@ -306,6 +309,13 @@ def build_container(
     """构建完整依赖图；chat/embedder/storage 可注入（测试或本地替身）。"""
     settings = settings or load_app_settings()
     monitor.configure(settings)  # 链路监控总开关在此生效（关闭时零埋点开销）
+    if settings.store_backend == "postgres" and settings.index_backend == "local":
+        # PgStore.save_vectors 为 no-op、load_vectors 恒空：重启后向量检索与
+        # 分数拒答会静默失效，属于不可接受的降级组合。
+        raise ValueError(
+            "FINRAG_STORE_BACKEND=postgres 必须配合 "
+            "FINRAG_INDEX_BACKEND=distributed；local 索引会使向量在重启后丢失"
+        )
     store = _build_store(settings)
     storage = storage or _build_storage(settings)
     temp_dir = settings.upload_temp_dir or str(Path(settings.data_dir) / "tmp")
@@ -424,6 +434,7 @@ def build_container(
         )
     else:
         ingest_runner = IngestRunner(ingest)
+    qa_service = QAService(pipeline)
     container = Container(
         settings=settings,
         store=store,
@@ -437,7 +448,14 @@ def build_container(
             store=store, indexer=index, audit_logger=store, files=files
         ),
         sessions=SessionService(store),
-        qa=QAService(pipeline),
+        qa=qa_service,
+        eval=EvalService(
+            data_dir=settings.data_dir,
+            qa=qa_service,
+            retriever=retriever,
+            authorizer=authorizer,
+            top_k=settings.top_k,
+        ),
         auth=auth,
         users=UserAdminService(store, auth=auth, audit_logger=store),
     )

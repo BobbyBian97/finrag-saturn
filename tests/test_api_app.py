@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+import finrag_saturn.api.deps as deps_module
 from finrag_saturn.api.app import create_app
 from finrag_saturn.api.deps import get_container
 from finrag_saturn.bootstrap import build_container
@@ -115,9 +116,53 @@ def test_healthz(api) -> None:
     assert client.get("/healthz").json() == {"status": "ok"}
 
 
-def test_eval_still_501(api) -> None:
+def test_eval_validation_and_rbac(api) -> None:
     client, _, _, tokens = api
-    assert client.post("/api/v1/eval/runs", headers=_admin(tokens)).status_code == 501
+    empty = client.post(
+        "/api/v1/eval/runs", json={"cases": []}, headers=_admin(tokens)
+    )
+    assert empty.status_code == 422
+    denied = client.post(
+        "/api/v1/eval/runs",
+        json={"cases": [{"question": "q"}]},
+        headers=_auditor(tokens),
+    )
+    assert denied.status_code == 403
+
+
+def test_document_patch_updates_validity_and_audits(api) -> None:
+    client, container, tmp_path, tokens = api
+    document_id = _ingest(client, tmp_path, tokens)
+    patched = client.patch(
+        f"/api/v1/documents/{document_id}",
+        json={"effective_date": "2020-01-01", "expiry_date": "2030-01-01"},
+        headers=_admin(tokens),
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["effective_date"] == "2020-01-01"
+    assert patched.json()["expiry_date"] == "2030-01-01"
+    doc = container.store.get_document(document_id)
+    assert doc is not None and doc.expiry_date == "2030-01-01"
+
+    bad_date = client.patch(
+        f"/api/v1/documents/{document_id}",
+        json={"expiry_date": "not-a-date"},
+        headers=_admin(tokens),
+    )
+    assert bad_date.status_code == 400
+    unsupported = client.patch(
+        f"/api/v1/documents/{document_id}",
+        json={"data_level": "public"},
+        headers=_admin(tokens),
+    )
+    assert unsupported.status_code == 400
+    denied = client.patch(
+        f"/api/v1/documents/{document_id}",
+        json={"expiry_date": "2030-01-01"},
+        headers=_auditor(tokens),
+    )
+    assert denied.status_code == 403
+    assert container.store.query(action="DOC_UPDATE", limit=10)
 
 
 def test_ingest_ask_sessions_audit_flow(api) -> None:
@@ -157,6 +202,29 @@ def test_ingest_ask_sessions_audit_flow(api) -> None:
     assert body["answer"].startswith("营业收入为12.5亿元[1]")
     assert len(body["citations"]) == 1
     assert body["citations"][0]["title"] == "三季报"
+    chunk_id = body["citations"][0]["chunk_id"]
+    assert chunk_id
+    preview = client.get(
+        f"/api/v1/documents/{document_id}/chunks/{chunk_id}",
+        headers=_qa(tokens),
+    )
+    assert preview.status_code == 200, preview.text
+    assert "营业收入" in preview.json()["text"]
+    assert preview.json()["doc_id"] == document_id
+    chunks = client.get(
+        f"/api/v1/documents/{document_id}/chunks",
+        params={"limit": 5},
+        headers=_admin(tokens),
+    )
+    assert chunks.status_code == 200, chunks.text
+    assert chunks.json() and chunks.json()[0]["chunk_id"] == chunk_id
+    client.cookies.jar.clear()
+    assert (
+        client.get(
+            f"/api/v1/documents/{document_id}/chunks/{chunk_id}"
+        ).status_code
+        in {401, 403}
+    )
     assert body["disclaimer"]
 
     session = client.post(
@@ -317,3 +385,55 @@ def test_ask_with_foreign_session_id_denied(api) -> None:
         headers=qa,
     )
     assert missing.status_code == 404
+
+
+def test_eval_api_runs_lists_and_enforces_sysadmin(api) -> None:
+    client, container, _, tokens = api
+    payload = {
+        "cases": [
+            {
+                "question": "营业收入是多少？",
+                "expected_doc_ids": [],
+                "expect_refusal": True,
+            }
+        ],
+        "mode": "full",
+        "top_k": 3,
+    }
+    created = client.post(
+        "/api/v1/eval/runs", json=payload, headers=_admin(tokens)
+    )
+    assert created.status_code == 200, created.text
+    run = created.json()
+    assert run["case_count"] == 1
+    assert run["metrics"]["refusal_accuracy"] == 1.0
+
+    listed = client.get("/api/v1/eval/runs", headers=_admin(tokens))
+    assert listed.status_code == 200
+    assert listed.json()[0]["id"] == run["id"]
+
+    detail = client.get(
+        f"/api/v1/eval/runs/{run['id']}", headers=_admin(tokens)
+    )
+    assert detail.status_code == 200 and detail.json()["results"]
+
+    denied = client.post(
+        "/api/v1/eval/runs", json=payload, headers=_qa(tokens)
+    )
+    assert denied.status_code == 403
+
+
+def test_get_container_caches_even_if_recover_fails(monkeypatch) -> None:
+    """启动恢复失败（如 Valkey 不可达）不得让 API 永久无法构建容器。"""
+    from types import SimpleNamespace
+
+    class _Runner:
+        def recover(self) -> None:
+            raise RuntimeError("Valkey 不可达")
+
+    fake = SimpleNamespace(ingest_runner=_Runner())
+    monkeypatch.setattr(deps_module, "_container", None)
+    monkeypatch.setattr(deps_module, "build_container", lambda: fake)
+
+    assert deps_module.get_container() is fake
+    assert deps_module.get_container() is fake

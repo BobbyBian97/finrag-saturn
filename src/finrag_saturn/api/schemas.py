@@ -17,6 +17,7 @@ class CitationOut(BaseModel):
     page: int | None = None
     section: str | None = None
     snippet: str = ""
+    chunk_id: str = ""
 
 
 class AskRequest(BaseModel):
@@ -51,6 +52,15 @@ class DocumentCreate(BaseModel):
         if bool(self.source_uri) == bool(self.file_id):
             raise ValueError("source_uri 与 file_id 必须且只能提供一个")
         return self
+
+
+class DocumentPatchRequest(BaseModel):
+    """R-06：仅允许更新有效期（分级/标题需重新接入）。"""
+
+    effective_date: str | None = None
+    expiry_date: str | None = None
+    # 显式接收后再由服务层 400 拒绝，避免 Pydantic 静默忽略导致“看似成功”。
+    data_level: str | None = None
 
 
 class DocumentOut(BaseModel):

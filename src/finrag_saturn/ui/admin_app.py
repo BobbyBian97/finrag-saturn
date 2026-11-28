@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import html
 import inspect
+import json
 import time
 from typing import Any
 
@@ -896,25 +897,20 @@ def _render_health(settings: Settings, token: str) -> None:
         rows.append(
             {
                 "label": "索引",
-                "value": "占位",
-                "tone": "",
-                "hint": "索引 API 返回异常，暂不展示",
+                "value": "—",
+                "tone": "warn",
+                "hint": "索引 API 返回异常，暂无法展示",
             }
         )
 
     # 拒答率依赖审计接口，而审计查询本身会写入 AUDIT_VIEW 留痕；
-    # 为避免打开管理端就污染审计日志，这里不自动查询，引导到审计检索显式查看。
-    rows.append(
-        {
-            "label": "近期拒答率",
-            "value": "—",
-            "tone": "",
-            "hint": "由安全审计员在审计检索中查看",
-        }
-    )
-
+    # 为避免打开管理端就污染审计日志，这里不自动查询，也不伪造占位指标。
     admin_ui.render_health_summary(
-        rows, note="缓存 2 分钟 · 基于文档与索引 API · 当前账号可见范围"
+        rows,
+        note=(
+            "缓存 2 分钟 · 基于文档与索引 API · 当前账号可见范围；"
+            "拒答率由安全审计员在审计检索中查看"
+        ),
     )
     if st.button(
         "刷新健康摘要",
@@ -1779,6 +1775,46 @@ def _documents_page(settings: Settings, user: str) -> None:
 
     admin_ui.render_documents_table(filtered)
 
+    with st.expander("解析质量报告", expanded=False):
+        if not corpus_filter:
+            st.caption("填写上方「按语料库筛选」后，可按语料库加载质量报告。")
+        else:
+            if st.button(
+                "加载质量报告",
+                icon=":material/query_stats:",
+                key="fs-quality-btn",
+            ):
+                q_status, q_payload = _api(
+                    settings,
+                    "GET",
+                    "/api/v1/documents/quality",
+                    user=user,
+                    params={"corpus_id": corpus_filter},
+                )
+                st.session_state.admin_quality = {
+                    "corpus_id": corpus_filter,
+                    "status": q_status,
+                    "payload": q_payload,
+                }
+            stored_quality = st.session_state.get("admin_quality")
+            if (
+                isinstance(stored_quality, dict)
+                and stored_quality.get("corpus_id") == corpus_filter
+            ):
+                if stored_quality.get("status") == 200 and isinstance(
+                    stored_quality.get("payload"), dict
+                ):
+                    payload = stored_quality["payload"]
+                    st.caption(f"共 {payload.get('total', 0)} 份文档")
+                    if payload.get("by_status"):
+                        st.write("状态分布", payload["by_status"])
+                    if payload.get("failure_reasons"):
+                        st.write("失败原因", payload["failure_reasons"])
+                    if payload.get("chunk_quality"):
+                        st.json(payload["chunk_quality"])
+                else:
+                    st.error(api_error_message(stored_quality.get("payload")))
+
     selected_key = "fs-doc-selected"
     valid_ids = {str(doc.get("id")) for doc in filtered}
     if st.session_state.get(selected_key) not in valid_ids:
@@ -1793,6 +1829,50 @@ def _documents_page(settings: Settings, user: str) -> None:
         (doc for doc in filtered if str(doc.get("id")) == str(selected_id)), {}
     )
     admin_ui.render_document_detail(selected_doc)
+
+    with st.expander("切片审计（前 20 条）", expanded=False):
+        if st.button(
+            "加载切片",
+            icon=":material/segment:",
+            key="fs-doc-chunks-btn",
+        ):
+            c_status, c_payload = _api(
+                settings,
+                "GET",
+                f"/api/v1/documents/{selected_id}/chunks",
+                user=user,
+                params={"limit": 20, "offset": 0},
+            )
+            st.session_state.admin_doc_chunks = {
+                "document_id": selected_id,
+                "status": c_status,
+                "payload": c_payload,
+            }
+        stored_chunks = st.session_state.get("admin_doc_chunks")
+        if (
+            isinstance(stored_chunks, dict)
+            and str(stored_chunks.get("document_id")) == str(selected_id)
+        ):
+            if stored_chunks.get("status") == 200 and isinstance(
+                stored_chunks.get("payload"), list
+            ):
+                st.dataframe(
+                    [
+                        {
+                            "seq": item.get("seq"),
+                            "page": item.get("page"),
+                            "section": item.get("section"),
+                            "table": item.get("is_table"),
+                            "text": item.get("text"),
+                        }
+                        for item in stored_chunks["payload"]
+                        if isinstance(item, dict)
+                    ],
+                    width="stretch",
+                    hide_index=True,
+                )
+            else:
+                st.error(api_error_message(stored_chunks.get("payload")))
 
     col_status, col_delete = st.columns(2)
     with col_status:
@@ -2107,6 +2187,9 @@ def _index_page(settings: Settings, user: str) -> None:
                     "/api/v1/index/rebuild",
                     user=user,
                     json={"corpus_id": corpus_id or "*"},
+                    # 重建是同步长任务：不能用通用 60s 超时，
+                    # 否则 UI 报错但服务端仍在重建，用户重试会叠加。
+                    timeout=600.0,
                 )
                 if status_code == 200:
                     st.session_state.admin_rebuild_result = result
@@ -2120,21 +2203,171 @@ def _index_page(settings: Settings, user: str) -> None:
 # ---------------------------------------------------------------------------
 # 评测看板（质量）
 # ---------------------------------------------------------------------------
+_EVAL_EXAMPLE = json.dumps(
+    [
+        {
+            "question": "2025 年三季报营业收入是多少？",
+            "expected_doc_ids": ["替换为真实文档 ID"],
+            "expect_refusal": False,
+            "expected_terms": ["12.5亿元"],
+        }
+    ],
+    ensure_ascii=False,
+    indent=2,
+)
+
+
+def _eval_metric(value: Any) -> str:
+    if value is None:
+        return "—"
+    try:
+        return f"{float(value) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _render_eval_run(run: dict[str, Any]) -> None:
+    metrics = run.get("metrics") if isinstance(run.get("metrics"), dict) else {}
+    st.caption(
+        f"运行 {str(run.get('id', ''))[:8]} · {run.get('mode')} · "
+        f"{run.get('case_count')} 条 · {run.get('created_at', '')}"
+    )
+    cols = st.columns(4)
+    cols[0].metric("Hit@K", _eval_metric(metrics.get("hit_rate")))
+    cols[1].metric("MRR", _eval_metric(metrics.get("mrr")))
+    cols[2].metric("召回率", _eval_metric(metrics.get("recall")))
+    cols[3].metric("错误用例", str(metrics.get("error_count", 0)))
+    if run.get("mode") == "full":
+        cols = st.columns(4)
+        cols[0].metric("拒答准确率", _eval_metric(metrics.get("refusal_accuracy")))
+        cols[1].metric("引用精确率", _eval_metric(metrics.get("citation_precision")))
+        cols[2].metric("引用召回率", _eval_metric(metrics.get("citation_recall")))
+        cols[3].metric("关键项覆盖", _eval_metric(metrics.get("term_coverage")))
+    rows = []
+    for item in run.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        rows.append(
+            {
+                "问题": str(item.get("question") or "")[:80],
+                "命中": item.get("hit"),
+                "RR": item.get("reciprocal_rank"),
+                "拒答": item.get("refused"),
+                "引用召回": item.get("citation_recall"),
+                "错误": item.get("error") or "",
+            }
+        )
+    if rows:
+        st.dataframe(rows, width="stretch", hide_index=True)
+
+
 def _eval_page(settings: Settings, user: str) -> None:
     admin_ui.render_page_header(
         "质量 · QUALITY / 04",
         "评测看板",
-        "证明问答可信：评测指标结构与真实空态。",
+        "用真实运行数据证明问答可信：召回、引用与拒答。",
     )
     admin_ui.render_impact(
-        "评测看板用于证明问答端是否可信；一期没有真实评测数据，"
-        "因此只展示指标结构，不展示推测值或趋势图。"
+        "评测用例的 expected_doc_ids / expect_refusal / expected_terms 分别对应"
+        "检索命中、拒答正确性与关键数值覆盖；结果只来自真实运行，不填充样例。"
     )
-    admin_ui.render_empty_card(
-        "二期能力 · 评测数据尚未接入",
-        "评测运行接口当前尚未开放（/api/v1/eval/runs 为二期实现）。"
-        "在真实评测结果产生前，这里不绘制趋势、不填充样例数据。",
+
+    with st.container(key="fs-panel-eval-run"):
+        raw = st.text_area(
+            "评测用例（JSON 数组）",
+            value=st.session_state.get("admin_eval_cases", _EVAL_EXAMPLE),
+            height=220,
+            key="fs-eval-cases",
+        )
+        col_mode, col_topk = st.columns(2)
+        with col_mode:
+            mode = st.radio(
+                "模式",
+                ("retrieval", "full"),
+                horizontal=True,
+                format_func=lambda value: (
+                    "仅检索（快，不调用 LLM）"
+                    if value == "retrieval"
+                    else "完整问答（含引用/拒答）"
+                ),
+                key="fs-eval-mode",
+            )
+        with col_topk:
+            top_k = st.number_input(
+                "Top K", min_value=1, max_value=50, value=5, step=1,
+                key="fs-eval-topk",
+            )
+        if st.button("运行评测", type="primary", key="fs-eval-run"):
+            try:
+                cases = json.loads(raw)
+            except ValueError as exc:
+                st.error(f"用例 JSON 解析失败：{exc}")
+                cases = None
+            if isinstance(cases, list):
+                st.session_state["admin_eval_cases"] = raw
+                status, payload = _api(
+                    settings,
+                    "POST",
+                    "/api/v1/eval/runs",
+                    user=user,
+                    json={"cases": cases, "mode": mode, "top_k": int(top_k)},
+                    timeout=600.0,
+                )
+                if status == 200 and isinstance(payload, dict):
+                    st.session_state["admin_eval_last"] = payload
+                else:
+                    st.error(api_error_message(payload))
+            elif cases is not None:
+                st.error("用例必须是 JSON 数组。")
+
+    last = st.session_state.get("admin_eval_last")
+    if isinstance(last, dict):
+        st.subheader("本次运行")
+        _render_eval_run(last)
+
+    status, payload = _api(
+        settings, "GET", "/api/v1/eval/runs?limit=10", user=user
     )
+    if status == 200 and isinstance(payload, list) and payload:
+        st.subheader("最近运行")
+        st.dataframe(
+            [
+                {
+                    "运行": str(item.get("id", ""))[:8],
+                    "时间": item.get("created_at", ""),
+                    "模式": item.get("mode", ""),
+                    "用例数": item.get("case_count", 0),
+                    "Hit@K": _eval_metric((item.get("metrics") or {}).get("hit_rate")),
+                    "拒答准确率": _eval_metric(
+                        (item.get("metrics") or {}).get("refusal_accuracy")
+                    ),
+                }
+                for item in payload
+                if isinstance(item, dict)
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+        selected = st.selectbox(
+            "查看运行详情",
+            [str(item.get("id", "")) for item in payload if isinstance(item, dict)],
+            format_func=lambda value: value[:8],
+            key="fs-eval-run-select",
+        )
+        if selected:
+            detail_status, detail = _api(
+                settings, "GET", f"/api/v1/eval/runs/{selected}", user=user
+            )
+            if detail_status == 200 and isinstance(detail, dict):
+                _render_eval_run(detail)
+            else:
+                st.error(api_error_message(detail))
+    else:
+        admin_ui.render_empty_card(
+            "尚无评测运行",
+            "填写上方 JSON 用例并运行；检索模式不调用 LLM，适合快速回归。",
+        )
+
     admin_ui.render_eval_cards(
         (
             {
