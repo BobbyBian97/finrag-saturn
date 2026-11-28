@@ -117,8 +117,10 @@ echo "[units] installed $FINRAG_DIR/valkey-entrypoint.sh $FINRAG_DIR/xinference-
 systemctl daemon-reload
 for svc in finrag-pg finrag-qdrant finrag-meili finrag-valkey finrag-xinference; do
     # Quadlet's generator applies the [Install] section automatically, so the
-    # services are already enabled for boot; "start" is a no-op if running.
-    systemctl start "$svc.service"
+    # services are already enabled for boot. Use restart (not start): a running
+    # unit would otherwise keep the old container after its .container file
+    # changed, making re-running the installer silently non-idempotent.
+    systemctl restart "$svc.service"
     echo "[start] $svc.service"
     # Live cutover: a container started before Network=finrag-net was added
     # to its unit keeps running without the network. Attach it now so the

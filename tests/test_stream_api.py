@@ -299,12 +299,12 @@ def test_stream_uses_split_read_timeout(monkeypatch) -> None:
 
 def test_stream_read_timeout_default_and_backward_compatible() -> None:
     provider = _provider()
-    assert provider.stream_read_timeout == 30.0
+    assert provider.stream_read_timeout == 180.0
     assert provider.timeout == 60.0  # 构造器默认值保持向后兼容
     legacy = OpenAICompatChatProvider(
         base_url="http://x/v1", api_key="", model="m"
     )
-    assert legacy.stream_read_timeout == 30.0
+    assert legacy.stream_read_timeout == 180.0
 
 
 def test_non_stream_keeps_total_timeout(monkeypatch) -> None:
@@ -383,7 +383,74 @@ def test_stream_ask_maps_events_to_tuples(monkeypatch) -> None:
     assert captured["headers"]["Authorization"] == "Bearer tk"
     timeout = captured["timeout"]
     assert isinstance(timeout, httpx.Timeout)
-    assert timeout.read == 30.0
+    assert timeout.read == 180.0
+
+
+def test_stream_ask_clean_eof_without_terminal_is_error(monkeypatch) -> None:
+    """SSE 连接正常结束但没有 done/refusal：不得把半截答案当成功。"""
+    settings = Settings(
+        db_path="unused", data_dir="unused", storage_backend="local",
+        api_base_url="http://127.0.0.1:8010",
+    )
+    raw = (
+        'event: meta\ndata: {"session_id": null}\n\n'
+        'event: delta\ndata: {"text": "半截答案"}\n\n'
+    )
+
+    class FakeResponse:
+        status_code = 200
+
+        def iter_text(self):
+            yield raw
+
+    @contextlib.contextmanager
+    def fake_stream(method, url, **kwargs):
+        yield FakeResponse()
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    events = list(stream_ask(settings, "q", None))
+    assert events[0] == ("delta", "半截答案")
+    assert events[-1][0] == "error"
+    assert "终止" in events[-1][1]
+
+
+def test_stream_fallback_timeout_covers_stream_read_timeout(monkeypatch) -> None:
+    """非流式回退不得用 60s 总超时卡死 104–116s 的 rerank 链路。"""
+    settings = Settings(
+        db_path="unused",
+        data_dir="unused",
+        storage_backend="local",
+        api_base_url="http://127.0.0.1:8010",
+        timeout=60.0,
+        stream_read_timeout=180.0,
+    )
+
+    class FakeResponse:
+        status_code = 404
+
+        def iter_text(self):  # pragma: no cover
+            return iter([])
+
+    @contextlib.contextmanager
+    def fake_stream(method, url, **kwargs):
+        yield FakeResponse()
+
+    captured: dict = {}
+
+    def fake_api_request(settings, method, path, *, user=None, token=None, **kw):
+        captured.update(kw)
+        return 200, {
+            "answer": "答案",
+            "citations": [],
+            "refused": False,
+            "session_id": None,
+        }
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    monkeypatch.setattr(stream_client, "api_request", fake_api_request)
+    events = list(stream_ask(settings, "q", None))
+    assert events[-1][0] == "done"
+    assert captured["timeout"] == 180.0
 
 
 def test_stream_ask_falls_back_on_404(monkeypatch) -> None:

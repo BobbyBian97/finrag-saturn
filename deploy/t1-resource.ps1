@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $report) | Out-Nul
 
 # ---- collect podman stats ---------------------------------------------------
 # NOTE: no "|" in --format (wsl.exe re-parses the joined line in WSL's shell).
-$stats = (& wsl.exe -d $DISTRO podman stats --no-stream --format "{{.Name}} {{.MemUsage}}" 2>$null)
+$stats = (& wsl.exe -d $DISTRO -u root -- podman stats --no-stream --format "{{.Name}} {{.MemUsage}}" 2>$null)
 if (-not $stats) { Write-Error "podman stats returned nothing (WSL down?)"; exit 1 }
 
 function Convert-Mem([string]$text) {

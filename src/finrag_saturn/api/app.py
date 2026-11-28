@@ -68,39 +68,96 @@ def _content_length(scope: Scope) -> int | None:
     return None
 
 
-class UploadSizeLimitMiddleware:
-    """在 multipart 解析前按 Content-Length 拒绝超限上传。
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 
-    Starlette 的 UploadFile 对 >1MiB 的分块使用 SpooledTemporaryFile（默认写入
-    系统临时目录）。若超大请求先进入解析，文件可能已落盘到 C 盘；本中间件在
-    body 解析前直接返回 413，确保"不写 C 盘"约束。Content-Length 缺失或非法
-    （如 chunked 传输）时无法预判，放行给应用层流式计数兜底（残余风险见文档）。
+
+class RequestBodyTooLargeError(BaseException):
+    """流式读取时发现请求体超限（Content-Length 缺失/分块传输）。
+
+    必须继承 ``BaseException``：FastAPI 的 body 解析会把 ``Exception`` 统一
+    吞成 400 "There was an error parsing the body"，从而掩盖 413。基类信号
+    穿透框架，由本中间件捕获后返回统一 413。
+    """
+
+    def __init__(self, limit: int, *, upload: bool) -> None:
+        super().__init__(f"请求体超过大小上限 {limit} 字节")
+        self.limit = limit
+        self.upload = upload
+
+
+class RequestBodyLimitMiddleware:
+    """在 body 解析/认证前限制请求体大小（含 chunked 传输）。
+
+    上传路径（``/api/v1/files``）用 ``max_upload_bytes``，其余写请求用更严格的
+    ``max_request_bytes``。Content-Length 可预判时直接 413；缺失或分块传输时
+    包装 ``receive`` 逐块计数，超限即中止读取并返回 413，避免 Starlette 把
+    未认证的 multipart 落到 ``SpooledTemporaryFile`` 或把大 JSON 读入内存。
     """
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
+    @staticmethod
+    async def _reject(
+        scope: Scope, receive: Receive, send: Send, limit: int, *, upload: bool
+    ) -> None:
+        code = "FileTooLargeError" if upload else "RequestTooLargeError"
+        message = (
+            f"上传文件超过大小上限 {limit} 字节"
+            if upload
+            else f"请求体超过大小上限 {limit} 字节"
+        )
+        response = JSONResponse(
+            status_code=413,
+            content={"code": code, "message": message, "detail": ""},
+        )
+        await response(scope, receive, send)
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if (
-            scope["type"] == "http"
-            and scope.get("method") == "POST"
-            and scope.get("path", "").rstrip("/") == _UPLOAD_PATH
-        ):
-            app = scope.get("app")
-            limit = getattr(getattr(app, "state", None), "max_upload_bytes", None)
-            length = _content_length(scope)
-            if isinstance(limit, int) and length is not None and length > limit:
-                response = JSONResponse(
-                    status_code=413,
-                    content={
-                        "code": "FileTooLargeError",
-                        "message": f"上传文件超过大小上限 {limit} 字节",
-                        "detail": "",
-                    },
-                )
-                await response(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
+        if scope["type"] != "http" or scope.get("method") not in _BODY_METHODS:
+            await self.app(scope, receive, send)
+            return
+        app = scope.get("app")
+        state = getattr(app, "state", None)
+        upload = scope.get("path", "").rstrip("/") == _UPLOAD_PATH
+        limit = getattr(
+            state, "max_upload_bytes" if upload else "max_request_bytes", None
+        )
+        if not isinstance(limit, int) or limit <= 0:
+            await self.app(scope, receive, send)
+            return
+
+        length = _content_length(scope)
+        if length is not None and length > limit:
+            await self._reject(scope, receive, send, limit, upload=upload)
+            return
+
+        received = 0
+        response_started = False
+
+        async def limited_receive() -> dict:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise RequestBodyTooLargeError(limit, upload=upload)
+            return message
+
+        async def send_wrapper(message: dict) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, send_wrapper)
+        except RequestBodyTooLargeError as exc:
+            if response_started:
+                raise
+            await self._reject(
+                scope, receive, send, exc.limit, upload=exc.upload
+            )
 
 
 def _middleware_container(scope: Scope):
@@ -118,7 +175,7 @@ def create_app(
     max_upload_bytes: int | None = None,
     settings: Settings | None = None,
 ) -> FastAPI:
-    """构建 FastAPI 应用；业务端点已按期次点亮（评测二期仍 501）。
+    """构建 FastAPI 应用；业务端点已按期次点亮（F-12 评测已提供最小闭环）。
 
     ``max_upload_bytes`` 供测试显式注入；缺省从应用配置加载，保证 uvicorn
     ``--factory`` 启动时中间件与 FilesService 使用同一上限。``settings``
@@ -145,15 +202,18 @@ def create_app(
         openapi_url=None if is_prod else "/openapi.json",
     )
     app.state.max_upload_bytes = max_upload_bytes
+    app.state.max_request_bytes = settings.max_request_bytes
     app.state.finrag_settings = settings
     # 中间件栈（后添加者在最外层）：Monitoring 最外，413/429/CORS/安全头等
     # 短路响应也计入请求指标；监控关闭时直接透传，无额外开销。
-    app.add_middleware(UploadSizeLimitMiddleware)
+    app.add_middleware(RequestBodyLimitMiddleware)
     app.add_middleware(
         RateLimitMiddleware,
         auth_cpm=settings.rate_limit_auth_cpm,
         anon_qpm=settings.rate_limit_anonymous_qpm,
+        login_per_min=settings.rate_limit_login_per_min,
         anon_paths=("/api/v1/qa/ask", "/api/v1/qa/stream"),
+        identity_header_enabled=settings.env != "prod",
         # /metrics 供 Prometheus 回环采集：与 /healthz 同样免限流（无鉴权只读）。
         exempt_paths=("/healthz", "/metrics"),
         trust_proxy=settings.trust_proxy,
@@ -166,7 +226,7 @@ def create_app(
             CORSMiddleware,
             allow_origins=allow_origins,
             allow_credentials=True,
-            allow_methods=("GET", "POST", "PUT", "DELETE", "OPTIONS"),
+            allow_methods=("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"),
             allow_headers=("Authorization", "Content-Type", "X-FinRAG-User"),
             max_age=600,
         )

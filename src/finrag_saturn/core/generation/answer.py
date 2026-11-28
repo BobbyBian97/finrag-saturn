@@ -92,6 +92,10 @@ class GroundedGenerator(Generator):
             return self._refuse(hits, REASON_NO_BASIS, started)
 
         content = content.replace(NO_EVIDENCE_MARKER, "")
+        if not content.strip():
+            # 模型返回空/纯空白：不是有效答案，按无依据拒答，避免把空回答
+            # 连同全部引用一起持久化为成功结果。
+            return self._refuse(hits, REASON_NO_BASIS, started)
         with monitor.span("generation.citations", hits=len(hits)) as span:
             content, citations = self.citations.align(content, hits)
             span.set_attribute("citations", len(citations))
@@ -186,6 +190,12 @@ class GroundedGenerator(Generator):
             return
 
         content = "".join(emitted)
+        if not content.strip():
+            yield StreamEvent(
+                kind=EVT_REFUSAL,
+                answer=self._refuse(hits, REASON_NO_BASIS, started),
+            )
+            return
         with monitor.span("generation.citations", hits=len(hits)) as span:
             content, citations = self.citations.align(content, hits)
             span.set_attribute("citations", len(citations))

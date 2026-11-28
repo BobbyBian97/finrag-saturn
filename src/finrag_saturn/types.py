@@ -131,6 +131,8 @@ class Citation:
     page: int | None = None
     section: str | None = None
     snippet: str = ""
+    # 原文预览定位：chunk_id 供 /documents/{id}/chunks/{chunk_id} 拉取全文。
+    chunk_id: str = ""
 
 
 @dataclass
@@ -183,11 +185,34 @@ class AuthSession:
 class AccessFilter:
     """权限可见范围（F-10）：检索前置过滤。
 
-    语义：任一集合为空 = 无任何可见范围（默认拒绝）；语料集合含 "*" = 全部语料。
+    语义：``allowed_pairs`` 非空时以其成对授权为准（``("*", level)`` 表示
+    全部语料的该分级）；否则回退到 ``allowed_corpuses × allowed_levels``
+    的旧口径（任一为空 = 默认拒绝）。成对语义用于避免把
+    ``(研报, internal)`` 与 ``(交易, sensitive)`` 两条 grant 错放成
+    ``(研报, sensitive)`` / ``(交易, internal)``。
     """
 
     allowed_corpuses: frozenset[str] = frozenset()
     allowed_levels: frozenset[DataLevel] = frozenset()
+    allowed_pairs: frozenset[tuple[str, DataLevel]] = frozenset()
+
+    def allows(self, corpus_id: str, level: DataLevel) -> bool:
+        if self.allowed_pairs:
+            return (corpus_id, level) in self.allowed_pairs or (
+                "*",
+                level,
+            ) in self.allowed_pairs
+        if not self.allowed_corpuses or not self.allowed_levels:
+            return False
+        return (
+            "*" in self.allowed_corpuses or corpus_id in self.allowed_corpuses
+        ) and level in self.allowed_levels
+
+    @property
+    def is_empty(self) -> bool:
+        if self.allowed_pairs:
+            return False
+        return not self.allowed_corpuses or not self.allowed_levels
 
 
 @dataclass(frozen=True)

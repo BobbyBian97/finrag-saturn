@@ -5,6 +5,7 @@
     python -m finrag_saturn.cli create-user <username> --role secadmin [--dept 安全部]
     python -m finrag_saturn.cli set-password <username>
     python -m finrag_saturn.cli disable-user <username>
+    python -m finrag_saturn.cli reset-totp <username>
     python -m finrag_saturn.cli list-users
     python -m finrag_saturn.cli audit-verify
 
@@ -42,6 +43,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     disable = subparsers.add_parser("disable-user", help="禁用账号并吊销会话")
     disable.add_argument("username")
+
+    reset_totp = subparsers.add_parser(
+        "reset-totp", help="清除账号 TOTP 绑定（验证器丢失/换机）"
+    )
+    reset_totp.add_argument("username")
 
     subparsers.add_parser("list-users", help="列出全部账号")
     subparsers.add_parser("audit-verify", help="校验审计事件哈希链")
@@ -103,8 +109,24 @@ def _cmd_disable_user(container: Container, args: argparse.Namespace) -> int:
         disabled=True,
         ip=_CLI_IP,
         user_agent=_CLI_USER_AGENT,
+        allow_sysadmin=True,  # 运维本地 CLI 是特权账号的唯一管理通道
     )
     print(f"已禁用 {user.username}，并吊销其全部登录会话。")
+    return 0
+
+
+def _cmd_reset_totp(container: Container, args: argparse.Namespace) -> int:
+    user = _find_user(container, args.username)
+    if user is None:
+        print(f"用户不存在：{args.username}", file=sys.stderr)
+        return 1
+    container.users.reset_totp(
+        user.id,
+        actor=_CLI_ACTOR,
+        ip=_CLI_IP,
+        user_agent=_CLI_USER_AGENT,
+    )
+    print(f"已清除 {user.username} 的 TOTP 绑定，并吊销其全部会话。")
     return 0
 
 
@@ -152,6 +174,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_set_password(container, args)
         if args.command == "disable-user":
             return _cmd_disable_user(container, args)
+        if args.command == "reset-totp":
+            return _cmd_reset_totp(container, args)
         if args.command == "list-users":
             return _cmd_list_users(container)
         if args.command == "audit-verify":

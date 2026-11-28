@@ -4,7 +4,7 @@
 # 仅回环发布 8010（公网走 tunnel -> finrag-caddy:8088 -> /api/*）。
 [Unit]
 Description=FinRAG-Saturn app: API (finrag-api)
-After=finrag-pg.service finrag-qdrant.service finrag-meili.service finrag-valkey.service finrag-minio.service finrag-ollama-bridge.service
+After=finrag-pg.service finrag-qdrant.service finrag-meili.service finrag-valkey.service finrag-minio.service finrag-ollama-bridge.service finrag-xinference.service
 Wants=finrag-pg.service finrag-qdrant.service finrag-meili.service finrag-valkey.service finrag-minio.service finrag-ollama-bridge.service
 
 [Container]

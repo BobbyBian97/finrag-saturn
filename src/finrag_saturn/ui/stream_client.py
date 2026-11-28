@@ -31,7 +31,7 @@ import httpx
 from finrag_saturn.config import Settings
 from finrag_saturn.ui.api_client import api_error_message, api_request
 
-_DEFAULT_READ_TIMEOUT = 30.0
+_DEFAULT_READ_TIMEOUT = 180.0
 
 
 def stream_ask(
@@ -88,6 +88,12 @@ def stream_ask(
                     yield ("done", data)
                 elif name == "error":
                     yield ("error", str(data.get("message") or "流式回答失败"))
+                    return
+            # 正常 EOF 但从未收到 done/refusal：代理截断或服务端异常收尾，
+            # 不得把半截答案当作完整回答渲染。
+            if not got_terminal:
+                yield ("error", "流式回答异常结束：未收到终止帧")
+                return
     except httpx.HTTPError as exc:
         # 终止帧已交付：尾部传输异常不影响已完成的回答。
         if got_terminal:
@@ -137,12 +143,18 @@ def _fallback_events(
     *,
     persist_question: bool,
 ) -> Iterator[tuple[str, Any]]:
+    # 非流式回退也要覆盖 rerank/冷载：沿用流读超时，且不低于总超时。
+    fallback_timeout = max(
+        float(getattr(settings, "timeout", _DEFAULT_READ_TIMEOUT)),
+        float(getattr(settings, "stream_read_timeout", _DEFAULT_READ_TIMEOUT)),
+    )
     status, payload = api_request(
         settings,
         "POST",
         "/api/v1/qa/ask",
         user=user,
         token=token,
+        timeout=fallback_timeout,
         json={
             "question": question,
             "session_id": session_id,

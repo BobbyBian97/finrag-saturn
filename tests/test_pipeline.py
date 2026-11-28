@@ -97,6 +97,45 @@ def test_pipeline_qa_with_audit(store) -> None:
     assert "QUERY" in actions and "ANSWER" in actions
 
 
+def test_query_audit_stores_hash_not_question_text(store) -> None:
+    """审计不落问题正文（README 承诺），只留可对账的哈希与长度。"""
+    import hashlib
+
+    question = "客户张三的持仓风险如何？"
+    pipeline = QAPipeline(
+        authorizer=RoleBasedAuthorizer(),
+        retriever=FakeRetriever([]),
+        generator=GroundedGenerator(chat=FakeChat()),
+        audit_logger=store,
+    )
+    pipeline.ask(question, _admin())
+    event = store.query(action="QUERY", limit=10)[0]
+    assert "question" not in event.detail
+    assert event.detail["question_chars"] == len(question)
+    assert event.detail["question_sha256"] == hashlib.sha256(
+        question.encode("utf-8")
+    ).hexdigest()
+
+
+def test_pipeline_ask_error_is_audited(store) -> None:
+    """非流式生成异常也必须留 ANSWER(outcome=error)，与流式一致。"""
+
+    class BoomGenerator:
+        def generate(self, question, hits, history=None):
+            raise RuntimeError("provider down")
+
+    pipeline = QAPipeline(
+        authorizer=RoleBasedAuthorizer(),
+        retriever=FakeRetriever(_hits()),
+        generator=BoomGenerator(),
+        audit_logger=store,
+    )
+    with pytest.raises(RuntimeError, match="provider down"):
+        pipeline.ask("营业收入？", _admin())
+    answers = store.query(action="ANSWER", limit=10)
+    assert answers and answers[-1].outcome == "error"
+
+
 def test_pipeline_refusal_audited(store) -> None:
     chat = FakeChat()
     pipeline = QAPipeline(

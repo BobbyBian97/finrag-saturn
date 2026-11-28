@@ -19,7 +19,11 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import PlainTextResponse
 
-from finrag_saturn.api.deps import get_container, get_management_user
+from finrag_saturn.api.deps import (
+    get_container,
+    get_management_user,
+    record_auth_deny,
+)
 from finrag_saturn.bootstrap import Container
 from finrag_saturn.core.exceptions import NotFoundError, PermissionDeniedError
 from finrag_saturn.observability import monitor
@@ -40,6 +44,12 @@ def _require_viewer(user: User, container: Container) -> None:
     if container.settings.env == "dev":
         return
     if user.role not in _VIEWER_ROLES:
+        record_auth_deny(
+            container,
+            user_id=user.id,
+            role=user.role,
+            reason="monitor_viewer_denied",
+        )
         raise PermissionDeniedError("仅系统管理员/审计员可查看链路监控")
 
 

@@ -3,28 +3,32 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Response
 
-from finrag_saturn.api.deps import get_container, get_management_user
+from finrag_saturn.api.deps import (
+    get_container,
+    get_current_user,
+    get_management_user,
+)
 from finrag_saturn.api.schemas import (
     AsyncIngestOut,
     DocumentCreate,
     DocumentOut,
+    DocumentPatchRequest,
     IndexRebuildRequest,
     IndexStatsOut,
 )
 from finrag_saturn.bootstrap import Container
+from finrag_saturn.core.exceptions import PermissionDeniedError
 from finrag_saturn.core.security.audit import AuditAction
-from finrag_saturn.types import User
+from finrag_saturn.types import DataLevel, User
 
 router = APIRouter(prefix="/api/v1", tags=["documents"])
 
 
 def _visible(container: Container, user: User, view: dict) -> bool:
     access = container.authorizer.access_filter(user)
-    if not access.allowed_corpuses or not access.allowed_levels:
+    if access.is_empty:
         return False
-    corpus_ok = "*" in access.allowed_corpuses or view["corpus_id"] in access.allowed_corpuses
-    level_ok = view["data_level"] in {level.value for level in access.allowed_levels}
-    return corpus_ok and level_ok
+    return access.allows(view["corpus_id"], DataLevel(view["data_level"]))
 
 
 @router.post("/documents", response_model=DocumentOut)
@@ -146,6 +150,54 @@ def quality_report(
     """解析质量报告：状态分布与失败原因分类（F-09，仅系统管理员）。"""
     container.authorizer.authorize(user, AuditAction.DOC_READ, f"quality:{corpus_id}")
     return container.corpus.quality_report(corpus_id)
+
+
+@router.get("/documents/{document_id}/chunks", response_model=list[dict])
+def list_document_chunks(
+    document_id: str,
+    limit: int = 20,
+    offset: int = 0,
+    user: User = Depends(get_management_user),
+    container: Container = Depends(get_container),
+) -> list[dict]:
+    """管理端切片审计：分页返回切片摘要。"""
+    view = container.corpus.get_document(document_id)
+    if not _visible(container, user, view):
+        raise PermissionDeniedError("无权查看该文档")
+    return container.corpus.list_chunks(
+        document_id, limit=limit, offset=offset
+    )
+
+
+@router.get("/documents/{document_id}/chunks/{chunk_id}", response_model=dict)
+def get_document_chunk(
+    document_id: str,
+    chunk_id: str,
+    user: User = Depends(get_current_user),
+    container: Container = Depends(get_container),
+) -> dict:
+    """原文预览：返回完整切片文本与页码/章节/锚点（需具备文档可见权）。"""
+    view = container.corpus.get_document(document_id)
+    if not _visible(container, user, view):
+        raise PermissionDeniedError("无权查看该文档")
+    return container.corpus.get_chunk(document_id, chunk_id)
+
+
+@router.patch("/documents/{document_id}", response_model=DocumentOut)
+def update_document(
+    document_id: str,
+    payload: DocumentPatchRequest,
+    user: User = Depends(get_management_user),
+    container: Container = Depends(get_container),
+) -> DocumentOut:
+    """R-06：更新有效期；数据分级/标题变更需重新接入。"""
+    container.authorizer.authorize(user, AuditAction.DOC_UPDATE, document_id)
+    view = container.corpus.update_document_metadata(
+        document_id,
+        changes=payload.model_dump(exclude_unset=True),
+        user_id=user.id,
+    )
+    return DocumentOut.model_validate(view)
 
 
 @router.get("/documents/{document_id}/status", response_model=DocumentOut)

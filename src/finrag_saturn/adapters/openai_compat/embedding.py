@@ -21,6 +21,7 @@ class OpenAICompatEmbeddingProvider(EmbeddingProvider):
         batch_size: int = 32,
         timeout: float = 60.0,
         max_retries: int = 3,
+        num_gpu: int = 0,
     ) -> None:
         self.base_url = base_url
         self.api_key = api_key
@@ -28,6 +29,9 @@ class OpenAICompatEmbeddingProvider(EmbeddingProvider):
         self.batch_size = max(1, batch_size)
         self.timeout = timeout
         self.max_retries = max(1, max_retries)
+        # Ollama 专用：num_gpu=0 把 bge-m3 钉在 CPU，避免与 qwen 争 6GB 显存
+        # 并被挤出后回载 GPU（R7 §4-1）。-1 = 不发送 options（非 Ollama 端点）。
+        self.num_gpu = num_gpu
 
     def _url(self) -> str:
         return f"{self.base_url.rstrip('/')}/embeddings"
@@ -50,7 +54,9 @@ class OpenAICompatEmbeddingProvider(EmbeddingProvider):
     def _embed(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
-        payload = {"model": self.model, "input": list(texts)}
+        payload: dict = {"model": self.model, "input": list(texts)}
+        if self.num_gpu >= 0:
+            payload["options"] = {"num_gpu": self.num_gpu}
         with monitor.span(
             "provider.embedding", provider="openai_compat", model=self.model, batch=len(texts)
         ) as span:

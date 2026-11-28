@@ -76,6 +76,26 @@ cp "$ENV_SRC" "$STAGING/env-$TS.env"
 PRODUCED+=("$STAGING/env-$TS.env")
 step "config .env staged: env-$TS.env ($(stat -c '%s' "$ENV_SRC") bytes)"
 
+# Middleware credentials (PG/Valkey/Meili/Qdrant) must ride the same
+# encrypted chain; without them a restored stack cannot authenticate.
+if [ -r "$SECRETS_FILE" ]; then
+  install -m 600 "$SECRETS_FILE" "$STAGING/secrets-$TS.env"
+  PRODUCED+=("$STAGING/secrets-$TS.env")
+  step "middleware secrets staged: secrets-$TS.env"
+fi
+
+# --- MinIO: object data first ("objects before database") ------------------
+# Volume export is a filesystem-level copy; run during a quiet window for
+# strict consistency. It is still far better than restoring PG pointers to
+# objects that were never backed up.
+step "MinIO: export volume minio-data"
+if podman volume export minio-data -o "$STAGING/minio-$TS.tar"; then
+  PRODUCED+=("$STAGING/minio-$TS.tar")
+  step "MinIO volume staged: minio-$TS.tar"
+else
+  die "minio-data volume export failed (is finrag-minio/minio-data present?)"
+fi
+
 # --- PostgreSQL: custom-format dump of the finrag database ----------------
 # Local unix-socket auth inside the container is trust, no password needed.
 step "PG: pg_dump -U finrag -d finrag -Fc"

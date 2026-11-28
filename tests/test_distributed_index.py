@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager
 
 import pytest
 
@@ -150,6 +151,16 @@ class FakeStore:
         self.deleted_doc_calls: list[str] = []
         self.stats_saved: list[IndexStats] = []
         self.advisory_lock_seen: list[bool] = []
+        self.lock_events: list[str] = []
+
+    @contextmanager
+    def index_rebuild_lock(self):
+        """模拟 PgStore 的重建会话级 advisory lock。"""
+        self.lock_events.append("enter")
+        try:
+            yield
+        finally:
+            self.lock_events.append("exit")
 
     def get_document(self, document_id: str) -> Document | None:
         return self.documents.get(document_id)
@@ -264,6 +275,17 @@ def _build(store=None, embedder=None, qdrant=None, meili=None) -> DistributedInd
 # ---- 装配与 fail-closed ----
 
 
+def test_rebuild_uses_cross_process_advisory_lock() -> None:
+    """全量重建必须持有 store 的跨进程锁，防止与 worker 接入互相覆盖。"""
+    store = FakeStore()
+    store.documents["d1"] = _doc("d1")
+    idx = _build(store=store)
+    idx.upsert([_chunk("c1", "d1")])
+    assert store.lock_events == []  # 普通写入走 PG 事务级锁，不占会话锁
+    idx.rebuild("*")
+    assert store.lock_events == ["enter", "exit"]
+
+
 def test_distributed_index_satisfies_indexer_protocol() -> None:
     assert isinstance(_build(), Indexer)
 
@@ -323,8 +345,8 @@ def test_qdrant_delete_tolerates_missing_collection(monkeypatch) -> None:
 
     monkeypatch.setattr("qdrant_client.QdrantClient", MockClient)
     idx = qdmod.QdrantIndex(url="http://mocked", collection="finrag_x")
-    idx.delete_points_by_ids([uuid.uuid4().hex])  # 不抛：集合缺失 = no-op
-    idx.delete_document("d-fresh")  # 不抛：无此文档的任何引擎残留
+    assert idx.delete_points_by_ids([uuid.uuid4().hex]) is None  # 集合缺失 = no-op
+    assert idx.delete_document("d-fresh") is None  # 无此文档的任何引擎残留
 
 
 def test_qdrant_delete_other_errors_still_fail_closed(monkeypatch) -> None:
@@ -385,8 +407,8 @@ def test_meili_delete_documents_tolerates_missing_index(monkeypatch) -> None:
     idx = mmod.MeiliIndex(
         url="http://mocked", api_key="", index_uid="finrag_x", timeout=2
     )
-    idx.delete_documents(["c1"])  # 不抛：index 缺失 = no-op（本修复）
-    idx.delete_document("d-fresh")  # 不抛：既有容忍顺带锁定
+    assert idx.delete_documents(["c1"]) is None  # index 缺失 = no-op（本修复）
+    assert idx.delete_document("d-fresh") is None  # 既有容忍顺带锁定
 
 
 def test_meili_delete_documents_other_errors_still_fail_closed(monkeypatch) -> None:
@@ -614,15 +636,136 @@ def test_oversample_trims_to_top_k() -> None:
 # ---- 权限过滤语义（构造层）----
 
 
+def test_assemble_drops_expired_document_hits() -> None:
+    """R-06：分布式回源组装时丢弃已过期/未生效文档的引擎命中。"""
+    store = FakeStore()
+    doc = _doc("d1")
+    doc.expiry_date = "2000-01-01"
+    store.documents["d1"] = doc
+    store.rows["c1"] = (
+        _chunk("c1", "d1"),
+        "research",
+        "internal",
+        1,
+    )
+    meili = FakeKeywordEngine()
+    meili.scripted = [("c1", 0.9)]
+    idx = _build(store=store, meili=meili)
+    access = _access({"research"}, {DataLevel.INTERNAL})
+    assert idx.search_bm25("q", top_k=5, access=access) == []
+
+    doc.expiry_date = None
+    assert idx.search_bm25("q", top_k=5, access=access)
+
+
+def test_meili_filter_for_spec_nests_or_correctly() -> None:
+    """Meili 顶层数组是 AND、内层数组是 OR：多 grant 必须放进同一内层。"""
+    from finrag_saturn.adapters.stores.index_common import AccessSpec
+    from finrag_saturn.adapters.stores.meili_index import meili_filter_for_spec
+
+    spec = AccessSpec((("a", "internal"), ("b", "sensitive")))
+    assert meili_filter_for_spec(spec) == [
+        [
+            'corpus_id IN ["a"] AND data_level IN ["internal"]',
+            'corpus_id IN ["b"] AND data_level IN ["sensitive"]',
+        ]
+    ]
+    wildcard = AccessSpec(((None, "public"), (None, "internal")))
+    assert meili_filter_for_spec(wildcard) == [
+        ['data_level IN ["public"]', 'data_level IN ["internal"]']
+    ]
+
+
+def test_meili_search_uses_short_timeout(monkeypatch) -> None:
+    """检索客户端与任务等待客户端使用独立超时，避免热路径被 1200s 拖死。"""
+    pytest.importorskip("meilisearch")
+    captured: list[int] = []
+
+    class MockClient:
+        def __init__(self, url, api_key=None, timeout=None) -> None:
+            self.timeout = timeout
+            captured.append(timeout)
+
+        def version(self):
+            return "mocked"
+
+    monkeypatch.setattr("meilisearch.Client", MockClient)
+    from finrag_saturn.adapters.stores.meili_index import MeiliIndex
+
+    idx = MeiliIndex(
+        url="http://mocked",
+        api_key="",
+        index_uid="finrag_x",
+        timeout=1200,
+        search_timeout=7,
+    )
+    assert captured == [1200, 7]
+    assert idx._search_timeout == 7
+
+
+def test_assemble_refills_when_expired_hits_dominate() -> None:
+    """有效期后置过滤耗尽前 3 倍取样时，应扩大取样而不是直接拒答。"""
+    store = FakeStore()
+    meili = FakeKeywordEngine()
+    scripted: list[tuple[str, float]] = []
+    for index in range(6):
+        doc_id = f"expired-{index}"
+        doc = _doc(doc_id)
+        doc.expiry_date = "2000-01-01"
+        store.documents[doc_id] = doc
+        chunk_id = f"c{index}"
+        store.rows[chunk_id] = (
+            _chunk(chunk_id, doc_id),
+            "research",
+            "internal",
+            1,
+        )
+        scripted.append((chunk_id, 1.0 - index * 0.01))
+    valid = _doc("valid")
+    store.documents["valid"] = valid
+    store.rows["c-valid"] = (
+        _chunk("c-valid", "valid"),
+        "research",
+        "internal",
+        1,
+    )
+    scripted.append(("c-valid", 0.5))
+    meili.scripted = scripted
+    idx = _build(store=store, meili=meili)
+    hits = idx.search_bm25(
+        "q", top_k=2, access=_access({"research"}, {DataLevel.INTERNAL})
+    )
+    assert [hit.chunk.id for hit in hits] == ["c-valid"]
+
+
 def test_access_filter_spec_semantics() -> None:
     assert access_filter_spec(_access(set(), {DataLevel.PUBLIC})) is None
     assert access_filter_spec(_access({"a"}, set())) is None
-    # 通配语料 → 空语料子句。
+    # 通配语料 → corpus=None。
     spec = access_filter_spec(_access({"*"}, {DataLevel.PUBLIC, DataLevel.INTERNAL}))
-    assert spec == ([], ["internal", "public"])
-    assert access_filter_spec(_access({"b", "a"}, {DataLevel.SENSITIVE})) == (
-        ["a", "b"],
-        ["sensitive"],
+    assert spec is not None and spec.pairs == (
+        (None, "internal"),
+        (None, "public"),
+    )
+    spec = access_filter_spec(_access({"b", "a"}, {DataLevel.SENSITIVE}))
+    assert spec is not None and spec.pairs == (
+        ("a", "sensitive"),
+        ("b", "sensitive"),
+    )
+    # 成对授权：不得展开为笛卡尔积。
+    pair_spec = access_filter_spec(
+        AccessFilter(
+            allowed_pairs=frozenset(
+                {
+                    ("a", DataLevel.INTERNAL),
+                    ("b", DataLevel.SENSITIVE),
+                }
+            )
+        )
+    )
+    assert pair_spec is not None and pair_spec.pairs == (
+        ("a", "internal"),
+        ("b", "sensitive"),
     )
 
 

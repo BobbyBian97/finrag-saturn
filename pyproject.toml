@@ -33,7 +33,13 @@ search = ["qdrant-client>=1.13,<1.15", "meilisearch>=0.31"]
 # T2c：arq 持久作业队列（Valkey 后端）。0.28 已在 win32 实测可导入/可运行
 #（无 uvloop 硬依赖）；上界 <0.29 锁定 RedisSettings/keep_result 语义。
 queue = ["arq>=0.28,<0.29"]
-dev = ["pytest>=8.0", "ruff>=0.6", "moto[s3]>=5.0"]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "pytest-timeout>=2.3",
+    "ruff>=0.6",
+    "moto[s3]>=5.0",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/finrag_saturn"]

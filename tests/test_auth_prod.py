@@ -242,6 +242,36 @@ def test_dev_header_fallback_unchanged(dev) -> None:
     assert {event.user_id for event in queries} == {"alice", "anonymous"}
 
 
+def test_dependency_layer_denials_are_audited(dev) -> None:
+    """角色跨端 403 必须写 AUTH_DENY（此前只有 authorizer 路径有审计）。"""
+    client, container = dev
+    container.store.set_password("alice", hash_password(PASSWORD))
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"username": "alice", "password": PASSWORD, "client": "qa"},
+    )
+    token = login.json()["token"]
+    response = client.get(
+        "/api/v1/documents", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert response.status_code == 403
+    events = container.store.query(action="AUTH_DENY", limit=10)
+    assert events and events[-1].user_id == "alice"
+    assert events[-1].detail["reason"] == "management_role_denied"
+
+
+def test_prod_spoofed_header_denial_is_audited(prod) -> None:
+    client, container = prod
+    response = client.post(
+        "/api/v1/qa/ask",
+        json={"question": ""},
+        headers={"X-FinRAG-User": "admin"},
+    )
+    assert response.status_code == 403
+    events = container.store.query(action="AUTH_DENY", limit=10)
+    assert events and events[-1].detail["reason"] == "prod_identity_header_denied"
+
+
 def test_dev_disabled_user_still_rejected(dev) -> None:
     client, container = dev
     container.store.save_user(
@@ -294,7 +324,7 @@ def test_prod_bootstrap_seeds_anonymous_grant_once(tmp_path) -> None:
 
 
 def test_dev_and_test_env_do_not_seed_anonymous_grant(tmp_path) -> None:
-    for env in ("dev", "test"):
+    for env in ("dev", "development"):
         settings = _settings(tmp_path, env)
         container = build_container(settings, chat=NoLLMChat(), embedder=None)
         try:
@@ -304,7 +334,7 @@ def test_dev_and_test_env_do_not_seed_anonymous_grant(tmp_path) -> None:
 
 
 def test_save_grant_idempotent_for_duplicates(tmp_path) -> None:
-    settings = _settings(tmp_path, "test")
+    settings = _settings(tmp_path, "dev")
     container = build_container(settings, chat=NoLLMChat(), embedder=None)
     store = container.store
     try:

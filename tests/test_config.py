@@ -79,6 +79,23 @@ def test_auth_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.admin_password == "Str0ng-Passw0rd!"
 
 
+def test_unknown_env_value_rejected() -> None:
+    # 未知值不得静默按 dev 处理（会开放 /docs、信任 X-FinRAG-User）。
+    with pytest.raises(ValueError, match="FINRAG_ENV"):
+        Settings(env="prd")
+    with pytest.raises(ValueError, match="FINRAG_ENV"):
+        Settings(env="staging")
+    with pytest.raises(ValueError, match="FINRAG_ENV"):
+        Settings(env="")
+
+
+def test_unimplemented_auth_mode_fails_fast() -> None:
+    with pytest.raises(ValueError, match="sso"):
+        Settings(auth_mode="sso")
+    with pytest.raises(ValueError, match="AUTH_MODE"):
+        Settings(auth_mode="oidc")
+
+
 def test_env_normalized_case_and_alias() -> None:
     # prod 分支是安全开关（fail-closed 身份、/docs 关闭），拼写差异不得退化。
     # 3a：prod 档要求 totp_enc_key（缺失即配置校验失败）。

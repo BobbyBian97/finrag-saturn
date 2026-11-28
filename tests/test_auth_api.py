@@ -50,7 +50,7 @@ def _make_api(tmp_path, *, trust_proxy: bool = False):
     settings = Settings(
         db_path=str(tmp_path / "finrag.db"),
         data_dir=str(tmp_path / "data"),
-        env="test",
+        env="dev",
         embedding_enable=False,
         rerank_enable=False,
         api_key="test",
@@ -324,7 +324,8 @@ def test_change_password_policy_and_history(api) -> None:
         json={"old_password": "Wr0ng-Passw0rd!", "new_password": NEW_PASSWORD},
         headers=_auth(token),
     )
-    assert wrong_old.status_code == 401
+    assert wrong_old.status_code == 400
+    assert wrong_old.json()["message"] == "原密码不正确"
 
     too_short = client.post(
         change_url,

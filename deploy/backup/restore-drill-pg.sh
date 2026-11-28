@@ -73,6 +73,15 @@ else
 fi
 
 # ---- 5) restore the LATEST production backup into the scratch ------------
+# A schema-only or truncated dump would otherwise restore "successfully"
+# into an empty schema and be reported as PASS. Require real TABLE DATA.
+DATA_ENTRIES=$(podman exec -i finrag-pg pg_restore --list < "$BACKUP_DUMP" \
+  | grep -c "TABLE DATA" || true)
+echo "BACKUP_TABLE_DATA_ENTRIES=$DATA_ENTRIES"
+if [ "$DATA_ENTRIES" -lt 4 ]; then
+  echo "BACKUP_PASS=false"
+  fail "production dump looks schema-only/truncated (TABLE DATA entries=$DATA_ENTRIES)"
+fi
 $PG dropdb -U finrag "$SCRATCH" || fail "dropdb scratch (pre-backup-restore)"
 $PG createdb -U finrag "$SCRATCH" || fail "createdb scratch (pre-backup-restore)"
 podman exec -i finrag-pg pg_restore -U finrag -d "$SCRATCH" < "$BACKUP_DUMP" >/dev/null 2>&1

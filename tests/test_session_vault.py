@@ -43,12 +43,12 @@ def test_expired_entry_is_pruned_on_resolve() -> None:
 
 
 def test_ttl_from_settings_falls_back_and_scales() -> None:
-    assert ttl_seconds_from_settings(Settings(env="test", storage_backend="local")) == (
+    assert ttl_seconds_from_settings(Settings(env="dev", storage_backend="local")) == (
         8 * 3600
     )
     assert (
         ttl_seconds_from_settings(
-            Settings(env="test", storage_backend="local", auth_session_hours=2)
+            Settings(env="dev", storage_backend="local", auth_session_hours=2)
         )
         == 2 * 3600
     )

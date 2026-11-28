@@ -30,7 +30,7 @@ class OpenAICompatChatProvider(ChatProvider):
         model: str,
         timeout: float = 60.0,
         max_retries: int = 3,
-        stream_read_timeout: float = 30.0,
+        stream_read_timeout: float = 180.0,
     ) -> None:
         self.base_url = base_url
         self.api_key = api_key

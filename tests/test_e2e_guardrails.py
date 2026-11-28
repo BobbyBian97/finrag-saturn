@@ -60,7 +60,7 @@ class TestAssertSafeBase:
         ],
     )
     def test_accepts_loopback_http_with_port(self, base: str) -> None:
-        support.assert_safe_base(base)  # 不抛异常即通过
+        assert support.assert_safe_base(base) is None
 
     @pytest.mark.parametrize("base", ["http://127.0.0.1:8010", "http://localhost:8010"])
     def test_rejects_production_port_8010(self, base: str) -> None:

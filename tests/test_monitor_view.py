@@ -324,8 +324,10 @@ def test_waterfall_empty_input() -> None:
     ("route", "method", "kind", "title"),
     [
         ("/api/v1/qa/ask", "POST", "qa", "问答请求"),
+        ("/api/v1/qa/stream", "POST", "qa", "问答请求"),
         ("/api/v1/qa/sessions/sess-1/messages", "POST", "qa", "问答请求"),
         ("/api/v1/documents", "POST", "ingest", "文档接入"),
+        ("/api/v1/documents/async", "POST", "ingest", "文档接入"),
         ("/api/v1/index/rebuild", "POST", "rebuild", "索引重建"),
         ("/api/v1/documents/doc-1", "DELETE", "delete", "文档删除"),
         ("/api/v1/documents", "DELETE", "delete", "文档删除"),
@@ -362,6 +364,28 @@ def test_classify_route_normalizes_case_and_trailing_slash(
 # ---------------------------------------------------------------------------
 # trace_rows
 # ---------------------------------------------------------------------------
+
+
+def test_trace_rows_marks_4xx_as_client_error() -> None:
+    """401/403/404/429 等 4xx 不得显示为「正常」。"""
+    rows = trace_rows(
+        [
+            {
+                "trace_id": "t-403",
+                "started_at": "2026-11-13T01:02:03.000Z",
+                "duration_ms": 5,
+                "status": "ok",
+                "slow": False,
+                "span_count": 1,
+                "attributes": {
+                    "route": "/api/v1/documents",
+                    "method": "GET",
+                    "status_code": 403,
+                },
+            }
+        ]
+    )
+    assert rows[0].status_label == "客户端错误"
 
 
 def test_trace_rows_status_priority_and_route_fallback() -> None:

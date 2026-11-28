@@ -29,6 +29,7 @@ class RoleBasedAuthorizer(Authorizer):
             AuditAction.DOC_UPLOAD,
             AuditAction.DOC_DELETE,
             AuditAction.DOC_READ,
+            AuditAction.DOC_UPDATE,
             AuditAction.INDEX_REBUILD,
             AuditAction.INDEX_READ,
         }
@@ -50,13 +51,15 @@ class RoleBasedAuthorizer(Authorizer):
             return AccessFilter(
                 allowed_corpuses=frozenset({"*"}),
                 allowed_levels=frozenset(DataLevel),
+                allowed_pairs=frozenset(
+                    ("*", level) for level in DataLevel
+                ),
             )
         if user.role in self.SEPARATED_ROLES:
             # 安全管理员/审计员不接触语料（三权分立）。
             return AccessFilter()
 
-        corpuses: set[str] = set()
-        levels: set[DataLevel] = set()
+        pairs: set[tuple[str, DataLevel]] = set()
         for grant in self.grants:
             matched = (
                 grant.subject_type == "role" and grant.subject == user.role
@@ -66,10 +69,13 @@ class RoleBasedAuthorizer(Authorizer):
                 and grant.subject == user.dept
             )
             if matched:
-                corpuses.add(grant.corpus_id)
-                levels.add(grant.data_level)
+                pairs.add((grant.corpus_id, grant.data_level))
+        corpuses = {corpus for corpus, _ in pairs}
+        levels = {level for _, level in pairs}
         return AccessFilter(
-            allowed_corpuses=frozenset(corpuses), allowed_levels=frozenset(levels)
+            allowed_corpuses=frozenset(corpuses),
+            allowed_levels=frozenset(levels),
+            allowed_pairs=frozenset(pairs),
         )
 
     def authorize(self, user: User, action: str, resource: str) -> None:

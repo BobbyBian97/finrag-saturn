@@ -76,7 +76,7 @@ class _FakeApi:
 def ui(monkeypatch: pytest.MonkeyPatch) -> tuple[_FakeSt, _FakeApi, Settings]:
     st = _FakeSt()
     api = _FakeApi()
-    settings = Settings(env="test", storage_backend="local")
+    settings = Settings(env="dev", storage_backend="local")
     monkeypatch.setattr(qa_app, "st", st)
     monkeypatch.setattr(qa_app, "api_request", api)
     return st, api, settings
@@ -216,6 +216,65 @@ def test_change_password_local_validation_skips_api(ui) -> None:
     assert st.session_state["_qa_change_error"] == "两次输入的新密码不一致。"
     assert api.calls == []
     assert st.rerun_calls == 0
+
+
+def test_change_password_wrong_old_keeps_pending_and_shows_error(ui) -> None:
+    """原密码错误是 400 校验错误，不得按 401 会话失效处理。"""
+    st, api, settings = ui
+    st.session_state["_qa_pending_change"] = {
+        "token": "tok-change",
+        "username": "alice",
+    }
+    api.responses.append(
+        (400, {"code": "ValidationError", "message": "原密码不正确", "detail": ""})
+    )
+
+    qa_app._submit_change_password(
+        settings, "Wr0ng-Passw0rd!", "N3w-Str0ng-Passw0rd!", "N3w-Str0ng-Passw0rd!"
+    )
+
+    assert st.session_state["_qa_pending_change"]["token"] == "tok-change"
+    assert st.session_state["_qa_change_error"] == "原密码不正确"
+    assert st.rerun_calls == 0
+
+
+def test_refresh_sessions_clears_messages_when_current_missing(ui) -> None:
+    st, api, settings = ui
+    st.session_state.update(
+        {
+            "sessions": [{"id": "s2"}],
+            "session_id": "gone",
+            "messages": [{"role": "user", "content": "旧对话"}],
+        }
+    )
+    api.responses.append((200, [{"id": "s2"}]))
+
+    qa_app._refresh_sessions(settings, "tok")
+
+    assert st.session_state["session_id"] is None
+    assert st.session_state["messages"] == []
+
+
+def test_switch_to_temp_session_clears_previous_messages(ui, monkeypatch) -> None:
+    st, _, settings = ui
+    st.session_state.update(
+        {
+            "sessions": [{"id": "s1", "title": "已保存"}],
+            "session_id": "s1",
+            "messages": [{"role": "user", "content": "旧对话"}],
+        }
+    )
+    monkeypatch.setattr(
+        st,
+        "selectbox",
+        lambda *args, **kwargs: qa_app._TEMP_SESSION_LABEL,
+        raising=False,
+    )
+
+    qa_app._session_picker(settings, "tok")
+
+    assert st.session_state["session_id"] is None
+    assert st.session_state["messages"] == []
 
 
 def test_change_password_expired_session_clears_pending(ui) -> None:

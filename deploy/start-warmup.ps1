@@ -164,7 +164,7 @@ $pinBody1 = '{"model":"bge-m3","input":"warmup","keep_alive":-1,"options":{"num_
 $swPin = [System.Diagnostics.Stopwatch]::StartNew()
 try {
     Invoke-RestMethod -Uri "$ollamaBase/api/embed" -Method Post `
-        -Body $pinBody1 -ContentType "application/json" -TimeoutSec 300 | Out-Null
+        -Body $pinBody1 -ContentType "application/json" -TimeoutSec 600 | Out-Null
     $swPin.Stop()
     $pinSeconds = [math]::Round($swPin.Elapsed.TotalSeconds, 1)
     Write-WarmLog $embedWarmLog ("embedding warmup ok seconds={0}" -f $pinSeconds)
@@ -231,7 +231,7 @@ if (-not $qwenResident) {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
             Invoke-RestMethod -Uri "$ollamaBase/api/generate" -Method Post `
-                -Body $body -ContentType "application/json" -TimeoutSec 300 | Out-Null
+                -Body $body -ContentType "application/json" -TimeoutSec 600 | Out-Null
             $sw.Stop()
             Write-WarmLog $outLog ("llm warmup ok seconds={0}" -f [math]::Round($sw.Elapsed.TotalSeconds, 1))
         } catch {
@@ -263,7 +263,7 @@ if ($embedPinned) {
     $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         Invoke-RestMethod -Uri "$ollamaBase/api/embed" -Method Post `
-            -Body $pinBody -ContentType "application/json" -TimeoutSec 300 | Out-Null
+            -Body $pinBody -ContentType "application/json" -TimeoutSec 600 | Out-Null
         $sw2.Stop()
         Write-WarmLog $outLog ("bge-m3 cpu pin ok seconds={0}" -f [math]::Round($sw2.Elapsed.TotalSeconds, 1))
     } catch {

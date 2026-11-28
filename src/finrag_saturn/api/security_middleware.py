@@ -21,11 +21,14 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
+from http.cookies import CookieError, SimpleCookie
 from math import ceil
 from typing import Any
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from finrag_saturn.api.deps import SESSION_COOKIE_NAME
 
 # 统一错误模型（与 api.app 的 FinragError 处理器同构）。
 RATE_LIMIT_CODE = "RateLimitError"
@@ -112,9 +115,13 @@ class _SlidingWindow:
 class RateLimitMiddleware:
     """按身份滑动窗口限流。
 
-    - Bearer 用户：按 user_id 计 ``auth_cpm`` 次/分，覆盖 ``api_prefix`` 下
-      全部端点（/healthz 等豁免路径除外）；
-    - 匿名（无 Authorization 亦无 X-FinRAG-User）：按客户端 IP 计
+    - 已登录用户：按 user_id 计 ``auth_cpm`` 次/分，覆盖 ``api_prefix`` 下
+      全部端点（/healthz 等豁免路径除外）；身份令牌同时接受
+      ``Authorization: Bearer`` 与 ``finrag_session`` Cookie（二者等价，
+      不能通过省略 Bearer 绕过配额）；
+    - 登录端点：按客户端 IP 独立计 ``login_per_min`` 次/分，抵御口令爆破与
+      锁定 DoS；
+    - 匿名（无 Bearer/Cookie 亦无 X-FinRAG-User）：按客户端 IP 计
       ``anon_qpm`` 次/分，仅作用于 ``anon_paths``（单轮问答入口）；
     - 超限返回 429 + ``Retry-After``，JSON 与统一错误模型一致。
     """
@@ -125,7 +132,10 @@ class RateLimitMiddleware:
         *,
         auth_cpm: int,
         anon_qpm: int,
+        login_per_min: int,
         anon_paths: Iterable[str],
+        identity_header_enabled: bool = True,
+        login_path: str = "/api/v1/auth/login",
         api_prefix: str = "/api/v1/",
         exempt_paths: Iterable[str] = ("/healthz",),
         trust_proxy: bool = False,
@@ -137,10 +147,13 @@ class RateLimitMiddleware:
         self.api_prefix = api_prefix
         self.exempt_paths = frozenset(exempt_paths)
         self.anon_paths = frozenset(anon_paths)
+        self.identity_header_enabled = identity_header_enabled
+        self.login_path = login_path
         self.trust_proxy = trust_proxy
         self.container_provider = container_provider
         self._users = _SlidingWindow(auth_cpm, window)
         self._anonymous = _SlidingWindow(anon_qpm, window)
+        self._login = _SlidingWindow(login_per_min, window)
         self._clock = clock
 
     # ---- 工具 ----
@@ -163,6 +176,33 @@ class RateLimitMiddleware:
             # 格式错误的 Authorization 交给依赖层 401，不按匿名计。
             return ""
         return token
+
+    @staticmethod
+    def _cookie_token(headers: dict[str, str]) -> str | None:
+        raw = headers.get("cookie")
+        if not raw:
+            return None
+        # 必须用 Starlette 同款 SimpleCookie 解析：它能正确处理引号与
+        # 同名 Cookie（后者覆盖前者）；手写 split 会把带引号的值/首个
+        # 重复值拿去鉴权，与依赖层解析结果不一致，从而绕过用户配额。
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+        except CookieError:
+            return None
+        morsel = jar.get(SESSION_COOKIE_NAME)
+        return morsel.value if morsel is not None and morsel.value else None
+
+    def _identity_token(self, headers: dict[str, str]) -> str | None:
+        """返回请求携带的身份令牌。
+
+        ``Authorization`` 存在时优先（含格式错误返回空串，交给依赖层 401）；
+        完全缺失时才回退 Cookie。Cookie 与 Bearer 共用同一用户配额。
+        """
+        authorization = headers.get("authorization")
+        if authorization is not None:
+            return self._bearer_token(headers)
+        return self._cookie_token(headers)
 
     def _client_ip(self, scope: Scope, headers: dict[str, str]) -> str:
         client = scope.get("client")
@@ -217,8 +257,19 @@ class RateLimitMiddleware:
             return
 
         headers = self._request_headers(scope)
-        token = self._bearer_token(headers)
         now = self._clock()
+
+        # 登录端点：独立按 IP 限速，先于身份识别（登录请求通常无令牌）。
+        if scope.get("method") == "POST" and path.rstrip("/") == self.login_path:
+            ip = self._client_ip(scope, headers)
+            allowed, retry_after = self._login.allow(f"ip:{ip}", now)
+            if not allowed:
+                await self._reject(scope, receive, send, retry_after)
+                return
+            await self.app(scope, receive, send)
+            return
+
+        token = self._identity_token(headers)
 
         if token is not None:
             if token == "":
@@ -227,7 +278,14 @@ class RateLimitMiddleware:
                 return
             user_id = self._bearer_user_id(scope, token)
             if user_id is None:
-                # 无效 Bearer：依赖层会 401，不占任何预算。
+                # 无效令牌不能成为绕过限流的通道：匿名入口仍按 IP 计配额
+                # （管理端点由依赖层 401，不触达昂贵检索/生成）。
+                if path in self.anon_paths:
+                    ip = self._client_ip(scope, headers)
+                    allowed, retry_after = self._anonymous.allow(f"ip:{ip}", now)
+                    if not allowed:
+                        await self._reject(scope, receive, send, retry_after)
+                        return
                 await self.app(scope, receive, send)
                 return
             allowed, retry_after = self._users.allow(f"user:{user_id}", now)
@@ -238,7 +296,17 @@ class RateLimitMiddleware:
             return
 
         if headers.get("x-finrag-user"):
-            # dev 旧身份头协议：prod 会被依赖层 403；为保持 dev e2e 兼容不计数。
+            if self.identity_header_enabled:
+                # dev 旧身份头协议：为保持 dev e2e 兼容不计数。
+                await self.app(scope, receive, send)
+                return
+            # prod：该头必被依赖层 403。若完全免限流，攻击者可用它低成本
+            # 洪泛 403 并触发审计写入；因此按匿名 IP 配额计数。
+            ip = self._client_ip(scope, headers)
+            allowed, retry_after = self._anonymous.allow(f"ip:{ip}", now)
+            if not allowed:
+                await self._reject(scope, receive, send, retry_after)
+                return
             await self.app(scope, receive, send)
             return
 

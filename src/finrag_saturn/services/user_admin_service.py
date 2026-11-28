@@ -31,6 +31,10 @@ from finrag_saturn.types import User
 MANAGED_ROLES = ("sysadmin", "secadmin", "auditor", "analyst", "guest")
 SECADMIN_ROLE = "secadmin"
 SYSADMIN_ROLE = "sysadmin"
+# 安全管理员只能自助管理业务账号；特权角色（sysadmin/secadmin/auditor）
+# 只能经运维 CLI（trusted）创建/改密/禁用，防止 secadmin 自建 auditor 后
+# 登录读取审计、或自建 analyst 后读取语料，绕过三权分立。
+SECADMIN_MANAGED_ROLES = frozenset({"analyst", "guest"})
 
 
 @dataclass
@@ -70,6 +74,35 @@ class UserAdminService:
             raise NotFoundError(f"用户不存在：{username}")
         return user
 
+    def _ensure_role_manageable(
+        self,
+        actor: User,
+        role: str,
+        action: str,
+        target: str,
+        *,
+        trusted: bool,
+        ip: str,
+        user_agent: str,
+    ) -> None:
+        """secadmin 只能管理业务账号；特权角色须走运维 CLI（trusted）。"""
+        if trusted or actor.role != SECADMIN_ROLE:
+            return
+        if role in SECADMIN_MANAGED_ROLES:
+            return
+        self._audit_denied(
+            actor,
+            action,
+            target,
+            "privileged_role_denied",
+            ip=ip,
+            user_agent=user_agent,
+        )
+        raise PermissionDeniedError(
+            "安全管理员只能创建/管理业务账号（analyst/guest）；"
+            f"{role} 账号请由运维通过 CLI 管理"
+        )
+
     # ---- 创建 ----
 
     def create_user(
@@ -100,6 +133,15 @@ class UserAdminService:
             raise PermissionDeniedError(
                 "安全管理员不能创建系统管理员账号，请由运维通过 CLI 创建"
             )
+        self._ensure_role_manageable(
+            actor,
+            role,
+            AuditAction.USER_CREATE,
+            clean,
+            trusted=allow_sysadmin,
+            ip=ip,
+            user_agent=user_agent,
+        )
         temporary_password = self._generate_password(clean)
         user = User(
             id=uuid.uuid4().hex,
@@ -179,6 +221,15 @@ class UserAdminService:
                 user_agent=user_agent,
             )
             raise PermissionDeniedError("不能修改或禁用当前登录账号")
+        self._ensure_role_manageable(
+            actor,
+            target.role,
+            AuditAction.USER_UPDATE,
+            target.username,
+            trusted=allow_sysadmin,
+            ip=ip,
+            user_agent=user_agent,
+        )
         if role is not None:
             self._validate_role(role)
             if (
@@ -197,6 +248,38 @@ class UserAdminService:
                 raise PermissionDeniedError(
                     "安全管理员不能把账号提升为系统管理员，请由运维通过 CLI 处理"
                 )
+            self._ensure_role_manageable(
+                actor,
+                role,
+                AuditAction.USER_UPDATE,
+                target.username,
+                trusted=allow_sysadmin,
+                ip=ip,
+                user_agent=user_agent,
+            )
+        if target.role == SYSADMIN_ROLE and not target.disabled:
+            loses_sysadmin = (role is not None and role != SYSADMIN_ROLE) or (
+                disabled is True
+            )
+            if loses_sysadmin:
+                other_active = any(
+                    user.id != target.id
+                    and user.role == SYSADMIN_ROLE
+                    and not user.disabled
+                    for user in self.store.list_users()
+                )
+                if not other_active:
+                    self._audit_denied(
+                        actor,
+                        AuditAction.USER_UPDATE,
+                        target.username,
+                        "last_sysadmin_protected",
+                        ip=ip,
+                        user_agent=user_agent,
+                    )
+                    raise PermissionDeniedError(
+                        "不能禁用或降级最后一个启用状态的系统管理员"
+                    )
         if target.role == SECADMIN_ROLE and not target.disabled:
             loses_secadmin = (role is not None and role != SECADMIN_ROLE) or disabled is True
             if loses_secadmin:
@@ -287,6 +370,15 @@ class UserAdminService:
             raise PermissionDeniedError(
                 "安全管理员不能重置系统管理员口令，请由运维通过 CLI 处理"
             )
+        self._ensure_role_manageable(
+            actor,
+            target.role,
+            AuditAction.PASSWORD_RESET,
+            target.username,
+            trusted=allow_sysadmin,
+            ip=ip,
+            user_agent=user_agent,
+        )
         temporary_password = self._generate_password(target.username)
         self._apply_password(
             target,
@@ -323,6 +415,15 @@ class UserAdminService:
                 user_agent=user_agent,
             )
             raise PermissionDeniedError("不能重置系统管理员口令，请由运维处理")
+        self._ensure_role_manageable(
+            actor,
+            target.role,
+            AuditAction.PASSWORD_RESET,
+            target.username,
+            trusted=allow_sysadmin,
+            ip=ip,
+            user_agent=user_agent,
+        )
         errors = validate_password(password, target.username)
         if errors:
             raise ValidationError("；".join(errors))
@@ -366,6 +467,36 @@ class UserAdminService:
             },
         )
 
+    def reset_totp(
+        self,
+        user_id: str,
+        *,
+        actor: User,
+        ip: str = "",
+        user_agent: str = "",
+    ) -> UserProfile:
+        """运维 CLI：清除目标账号 TOTP 绑定并吊销全部会话。
+
+        用于验证器丢失/更换手机等无法自助验证的场景；不提供管理端 API
+        （secadmin 不得重置其他特权账号的 MFA）。
+        """
+        target = self._get_user(user_id)
+        self.store.disable_user_totp(target.id)
+        self.store.prune_user_auth_sessions(target.id, keep=0)
+        self._record(
+            user_id=actor.id,
+            action=AuditAction.TOTP_DISABLE,
+            resource="auth",
+            detail={
+                "target_user_id": target.id,
+                "username": target.username,
+                "via": "cli",
+                "ip": ip,
+                "user_agent": user_agent,
+            },
+        )
+        return self.auth.profile_for(target)
+
     def unlock(
         self,
         user_id: str,
@@ -375,6 +506,17 @@ class UserAdminService:
         user_agent: str = "",
     ) -> UserProfile:
         target = self._get_user(user_id)
+        # 解锁同样是账号生命周期操作：secadmin 不得解锁特权账号，
+        # 否则可反复清除策略施加的登录锁定。
+        self._ensure_role_manageable(
+            actor,
+            target.role,
+            AuditAction.ACCOUNT_UNLOCK,
+            target.username,
+            trusted=False,
+            ip=ip,
+            user_agent=user_agent,
+        )
         self.store.update_user_security(
             target.id, failed_attempts=0, locked_until=None
         )

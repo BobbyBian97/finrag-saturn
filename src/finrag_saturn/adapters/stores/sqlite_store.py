@@ -389,6 +389,20 @@ class SqliteStore:
             ),
         )
 
+    def update_document_dates(
+        self,
+        document_id: str,
+        *,
+        effective_date: str | None,
+        expiry_date: str | None,
+    ) -> bool:
+        """只更新日期列（不触碰 version/status/meta），不存在返回 False。"""
+        cur = self._execute(
+            "UPDATE documents SET effective_date=?, expiry_date=? WHERE id=?",
+            (effective_date, expiry_date, document_id),
+        )
+        return bool(cur.rowcount and cur.rowcount > 0)
+
     def update_document_if_exists(self, doc: Document) -> bool:
         """仅更新已存在文档行；不存在返回 False，绝不插入（防止已删文档复活）。
 
@@ -603,6 +617,51 @@ class SqliteStore:
             except sqlite3.Error as exc:  # pragma: no cover
                 raise ProviderError(f"切片写入失败：{exc}") from exc
 
+    def get_chunk(self, chunk_id: str) -> tuple[Chunk, str, str] | None:
+        """按 id 取单个切片（原文预览）；不存在返回 None。"""
+        rows = self._query("SELECT * FROM chunks WHERE id = ?", (chunk_id,))
+        if not rows:
+            return None
+        row = rows[0]
+        return (
+            Chunk(
+                id=row["id"],
+                doc_id=row["doc_id"],
+                seq=row["seq"],
+                text=row["text"],
+                page=row["page"],
+                section=row["section"],
+                anchor=json.loads(row["anchor"] or "{}"),
+                vector_ref=row["vector_ref"],
+                is_table=bool(row["is_table"]),
+            ),
+            row["corpus_id"],
+            row["data_level"],
+        )
+
+    def list_chunks(
+        self, document_id: str, *, limit: int = 20, offset: int = 0
+    ) -> list[Chunk]:
+        """管理端切片审计：按文档分页读取切片（不含向量）。"""
+        rows = self._query(
+            "SELECT * FROM chunks WHERE doc_id = ? ORDER BY seq LIMIT ? OFFSET ?",
+            (document_id, max(1, min(limit, 200)), max(0, offset)),
+        )
+        return [
+            Chunk(
+                id=row["id"],
+                doc_id=row["doc_id"],
+                seq=row["seq"],
+                text=row["text"],
+                page=row["page"],
+                section=row["section"],
+                anchor=json.loads(row["anchor"] or "{}"),
+                vector_ref=row["vector_ref"],
+                is_table=bool(row["is_table"]),
+            )
+            for row in rows
+        ]
+
     def load_chunks(self) -> list[tuple[Chunk, str, str]]:
         rows = self._query("SELECT * FROM chunks ORDER BY doc_id, seq")
         result: list[tuple[Chunk, str, str]] = []
@@ -778,6 +837,7 @@ class SqliteStore:
                             "page": c.page,
                             "section": c.section,
                             "snippet": c.snippet,
+                            "chunk_id": c.chunk_id,
                         }
                         for c in message.citations
                     ]
@@ -801,6 +861,7 @@ class SqliteStore:
                     page=c.get("page"),
                     section=c.get("section"),
                     snippet=c.get("snippet", ""),
+                    chunk_id=c.get("chunk_id", ""),
                 )
                 for c in json.loads(row["citations"] or "[]")
             ]
@@ -1108,6 +1169,16 @@ class SqliteStore:
             "(SELECT token_hash FROM auth_sessions WHERE user_id = ? "
             "ORDER BY rowid DESC LIMIT ?)",
             (user_id, user_id, max(keep, 0)),
+        )
+        return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+    def prune_user_auth_sessions_except(
+        self, user_id: str, token_hash: str
+    ) -> int:
+        """吊销该用户除指定会话外的全部会话（MFA 绑定保留当前会话）。"""
+        cur = self._execute(
+            "DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?",
+            (user_id, token_hash),
         )
         return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 

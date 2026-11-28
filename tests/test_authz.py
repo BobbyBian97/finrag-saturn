@@ -73,6 +73,38 @@ def test_grants_union_by_role_and_dept() -> None:
     assert no_grant.allowed_corpuses == frozenset() and no_grant.allowed_levels == frozenset()
 
 
+def test_grants_are_pairwise_not_cartesian() -> None:
+    """角色/部门 grant 必须按 (语料, 分级) 成对生效，不得做笛卡尔积。"""
+    authorizer = RoleBasedAuthorizer(
+        [
+            PermissionGrant(
+                subject="analyst",
+                corpus_id="research",
+                data_level=DataLevel.INTERNAL,
+            ),
+            PermissionGrant(
+                subject="投研部",
+                corpus_id="deal",
+                data_level=DataLevel.SENSITIVE,
+                subject_type="dept",
+            ),
+        ]
+    )
+    access = authorizer.access_filter(
+        User(id="u1", username="u1", dept="投研部", role="analyst")
+    )
+    assert access.allows("research", DataLevel.INTERNAL)
+    assert access.allows("deal", DataLevel.SENSITIVE)
+    assert not access.allows("research", DataLevel.SENSITIVE)
+    assert not access.allows("deal", DataLevel.INTERNAL)
+    assert not access.allows("other", DataLevel.INTERNAL)
+
+    # sysadmin 通配全部语料 × 全部级别；分离角色默认拒绝。
+    sys_access = RoleBasedAuthorizer().access_filter(_sysadmin())
+    assert sys_access.allows("any-corpus", DataLevel.SENSITIVE)
+    assert RoleBasedAuthorizer().access_filter(_user("secadmin")).is_empty
+
+
 def test_disabled_user_denied_and_audited() -> None:
     logger = FakeAuditLogger()
     authorizer = RoleBasedAuthorizer(audit_logger=logger)

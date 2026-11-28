@@ -1892,6 +1892,9 @@ def audit_context(event: dict[str, Any]) -> tuple[str, str]:
 
     if detail.get("question"):
         text = f"问题：{_truncate(detail.get('question'), 140)}"
+    elif detail.get("question_chars") is not None:
+        digest = str(detail.get("question_sha256") or "")[:12]
+        text = f"问题已脱敏（{detail.get('question_chars')} 字，SHA-256 {digest}…）"
     elif detail.get("answer"):
         text = f"回答：{_truncate(detail.get('answer'), 140)}"
     elif action == "REFUSAL":
@@ -1990,6 +1993,14 @@ def audit_detail_rows(event: dict[str, Any]) -> list[tuple[str, str]]:
     rows: list[tuple[str, str]] = []
     if detail.get("question"):
         rows.append(("问题", str(detail["question"])))
+    elif detail.get("question_chars") is not None:
+        digest = str(detail.get("question_sha256") or "")[:16]
+        rows.append(
+            (
+                "问题",
+                f"已脱敏（{detail.get('question_chars')} 字，SHA-256 {digest}…）",
+            )
+        )
     if detail.get("answer"):
         rows.append(("回答", str(detail["answer"])))
     if detail.get("refusal_reason"):

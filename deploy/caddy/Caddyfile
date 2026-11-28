@@ -28,7 +28,20 @@
 		-Server
 		-Via
 	}
+	# Edge hard limit before FastAPI parses any body (defense in depth;
+	# the API also enforces 1MiB/50MiB). Uploads get the larger budget.
+	handle /api/v1/files {
+		request_body {
+			max_size 50MB
+		}
+		reverse_proxy finrag-api:8010 {
+			header_up X-Forwarded-Proto https
+		}
+	}
 	handle /api/* {
+		request_body {
+			max_size 1MB
+		}
 		reverse_proxy finrag-api:8010 {
 			header_up X-Forwarded-Proto https
 		}
@@ -52,7 +65,16 @@
 		-Server
 		-Via
 	}
+	handle /api/v1/files {
+		request_body {
+			max_size 50MB
+		}
+		reverse_proxy finrag-api:8010
+	}
 	handle /api/* {
+		request_body {
+			max_size 1MB
+		}
 		reverse_proxy finrag-api:8010
 	}
 	handle {

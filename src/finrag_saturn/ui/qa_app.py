@@ -376,6 +376,7 @@ def _to_citations(items: list[dict]) -> list[Citation]:
             page=item.get("page"),
             section=item.get("section"),
             snippet=item.get("snippet", ""),
+            chunk_id=item.get("chunk_id", ""),
         )
         for item in items
     ]
@@ -606,7 +607,10 @@ def _refresh_sessions(settings: Settings, token: str | None) -> None:
         if current_id and not any(
             str(item.get("id")) == str(current_id) for item in payload
         ):
+            # 当前会话已在服务端消失：清空消息，避免下一次提问时把旧对话
+            # 与新建会话的回答混排。
             st.session_state.session_id = None
+            st.session_state.messages = []
     else:
         st.error(api_error_message(payload))
 
@@ -653,6 +657,10 @@ def _session_picker(settings: Settings, token: str | None) -> None:
         label_visibility="collapsed",
     )
     if choice == _TEMP_SESSION_LABEL:
+        if st.session_state.session_id is not None:
+            # 从已保存会话切到临时对话：旧消息必须清空，否则会与新一次的
+            # 无状态问答混排并造成「临时对话仍显示历史」的误解。
+            st.session_state.messages = []
         st.session_state.session_id = None
         st.session_state["_qs_temp_explicit"] = True
         _sync_session_param(None)
@@ -873,7 +881,13 @@ def _answer_head_html(count: int, *, streaming: bool = False) -> str:
     )
 
 
-def _render_assistant(message: dict, *, key_prefix: str) -> None:
+def _render_assistant(
+    message: dict,
+    *,
+    key_prefix: str,
+    settings: Settings | None = None,
+    token: str | None = None,
+) -> None:
     if message.get("error"):
         st.error(str(message.get("content") or "回答生成失败，请稍后重试。"))
         return
@@ -885,20 +899,36 @@ def _render_assistant(message: dict, *, key_prefix: str) -> None:
         content = str(message.get("content") or "")
         if content:
             st.markdown(content)
-        render_citations(citations, key_prefix=key_prefix)
+        render_citations(
+            citations,
+            key_prefix=key_prefix,
+            settings=settings,
+            token=token,
+        )
     latency = _format_latency(message.get("latency_ms"))
     if latency:
         st.caption(latency)
 
 
-def _render_message(message: dict, *, key_prefix: str) -> None:
+def _render_message(
+    message: dict,
+    *,
+    key_prefix: str,
+    settings: Settings | None = None,
+    token: str | None = None,
+) -> None:
     role = str(message.get("role") or "assistant")
     if role == "user":
         with st.chat_message("user"):
             st.markdown(str(message.get("content") or ""))
         return
     with st.chat_message("assistant", avatar=_ASSISTANT_AVATAR):
-        _render_assistant(message, key_prefix=key_prefix)
+        _render_assistant(
+            message,
+            key_prefix=key_prefix,
+            settings=settings,
+            token=token,
+        )
 
 
 def _queue_prompt(prompt: str) -> None:
@@ -1045,7 +1075,10 @@ def _stream_pending(
                 _answer_head_html(len(citations)), unsafe_allow_html=True
             )
             render_citations(
-                _to_citations(citations), key_prefix=key_prefix
+                _to_citations(citations),
+                key_prefix=key_prefix,
+                settings=settings,
+                token=token,
             )
             latency = _format_latency(message.get("latency_ms"))
             if latency:
@@ -1113,7 +1146,12 @@ def main() -> None:
     )
 
     for index, message in enumerate(st.session_state.messages):
-        _render_message(message, key_prefix=f"fs-cite-msg-{index}")
+        _render_message(
+            message,
+            key_prefix=f"fs-cite-msg-{index}",
+            settings=settings,
+            token=token,
+        )
 
     if not st.session_state.messages and not busy:
         _render_empty_state(settings, token)

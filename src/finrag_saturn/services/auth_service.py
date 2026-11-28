@@ -613,6 +613,7 @@ class AuthService:
         *,
         ip: str = "",
         user_agent: str = "",
+        session_token: str | None = None,
     ) -> None:
         """校验 6 位码 → enabled=true 并记录 confirmed_at；失败 401。
 
@@ -659,6 +660,15 @@ class AuthService:
         # 成功清零失败计数（复用登录成功语义；不动 last_login_at——
         # verify 不是登录）。
         self.store.reset_login_failure(user.id)
+        # MFA 绑定完成即刻吊销其它旧会话：绑定前被盗的会话不能因启用
+        # TOTP 而继续有效。保留**当前操作会话**（按 token 精确保留），
+        # 而不是按 rowid 保留“最新登录”——否则多端登录时会把操作端踢下线。
+        if session_token:
+            self.store.prune_user_auth_sessions_except(
+                user.id, hash_token(session_token)
+            )
+        else:  # pragma: no cover - 路由始终传 token；CLI/测试兜底
+            self.store.prune_user_auth_sessions(user.id, keep=1)
         self._record(
             user_id=user.id,
             action=AuditAction.TOTP_ENABLE,
@@ -786,7 +796,9 @@ class AuthService:
                 },
                 outcome="denied",
             )
-            raise AuthenticationError("原密码不正确")
+            # 会话本身有效，错误出在表单字段：用 400 而非 401，避免 UI
+            # 把「原密码输错」误判为会话失效并踢回登录页。
+            raise ValidationError("原密码不正确")
 
         errors = validate_password(new_password, user.username)
         if errors:

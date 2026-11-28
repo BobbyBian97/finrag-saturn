@@ -36,7 +36,7 @@ def api(tmp_path):
     settings = Settings(
         db_path=str(tmp_path / "finrag.db"),
         data_dir=str(tmp_path / "data"),
-        env="test",
+        env="dev",
         embedding_enable=False,
         rerank_enable=False,
         api_key="test",
@@ -57,14 +57,27 @@ def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _login(client: TestClient, username: str, password: str = PASSWORD):
+def _login(
+    client: TestClient,
+    username: str,
+    password: str = PASSWORD,
+    *,
+    client_type: str = "admin",
+):
     return client.post(
-        "/api/v1/auth/login", json={"username": username, "password": password}
+        "/api/v1/auth/login",
+        json={"username": username, "password": password, "client": client_type},
     )
 
 
-def _token(client: TestClient, username: str, password: str = PASSWORD) -> str:
-    response = _login(client, username, password)
+def _token(
+    client: TestClient,
+    username: str,
+    password: str = PASSWORD,
+    *,
+    client_type: str = "admin",
+) -> str:
+    response = _login(client, username, password, client_type=client_type)
     assert response.status_code == 200, response.text
     return response.json()["token"]
 
@@ -86,7 +99,12 @@ def test_only_secadmin_can_manage_users(api) -> None:
     token = _token(client, "sec1")
     response = client.get("/api/v1/users", headers=_auth(token))
     assert response.status_code == 200
-    assert {item["username"] for item in response.json()} == {"sec1", "sys1", "aud1"}
+    assert {item["username"] for item in response.json()} == {
+        "admin",  # dev 引导账号（sysadmin）
+        "sec1",
+        "sys1",
+        "aud1",
+    }
 
 
 def test_create_user_with_temporary_password(api) -> None:
@@ -94,19 +112,19 @@ def test_create_user_with_temporary_password(api) -> None:
     token = _token(client, "sec1")
     response = client.post(
         "/api/v1/users",
-        json={"username": "new1", "dept": "风控部", "role": "auditor"},
+        json={"username": "new1", "dept": "风控部", "role": "analyst"},
         headers={**_auth(token), "User-Agent": "pytest-admin"},
     )
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["user"]["username"] == "new1"
     assert body["user"]["dept"] == "风控部"
-    assert body["user"]["role"] == "auditor"
+    assert body["user"]["role"] == "analyst"
     assert body["user"]["must_change_password"] is True
     temporary = body["temporary_password"]
     assert validate_password(temporary, "new1") == []
 
-    login = _login(client, "new1", temporary)
+    login = _login(client, "new1", temporary, client_type="qa")
     assert login.status_code == 200
     assert login.json()["must_change_password"] is True
 
@@ -132,8 +150,8 @@ def test_create_user_with_temporary_password(api) -> None:
 
 def test_update_protections_and_disable_revokes_sessions(api) -> None:
     client, container = api
-    victim = _seed_user(container, "victim", "sysadmin")
-    victim_token = _token(client, "victim")
+    victim = _seed_user(container, "victim", "analyst")
+    victim_token = _token(client, "victim", client_type="qa")
     sec_token = _token(client, "sec1")
 
     self_update = client.patch(
@@ -150,19 +168,19 @@ def test_update_protections_and_disable_revokes_sessions(api) -> None:
 
     updated = client.patch(
         f"/api/v1/users/{victim.id}",
-        json={"dept": "合规部", "role": "auditor", "disabled": True},
+        json={"dept": "合规部", "role": "guest", "disabled": True},
         headers=_auth(sec_token),
     )
     assert updated.status_code == 200, updated.text
     assert updated.json()["dept"] == "合规部"
-    assert updated.json()["role"] == "auditor"
+    assert updated.json()["role"] == "guest"
     assert updated.json()["disabled"] is True
     assert client.get("/api/v1/auth/me", headers=_auth(victim_token)).status_code == 401
 
     event = _events(container, AuditAction.USER_UPDATE)[0]
     assert event.detail["changes"] == {
         "dept": "合规部",
-        "role": "auditor",
+        "role": "guest",
         "disabled": True,
     }
     assert event.user_id == "sec1"
@@ -175,10 +193,81 @@ def test_update_protections_and_disable_revokes_sessions(api) -> None:
     assert enabled.status_code == 200 and enabled.json()["disabled"] is False
 
 
+def test_secadmin_cannot_create_privileged_roles(api) -> None:
+    """secadmin 不得自建 auditor/secadmin/sysadmin：否则可登录后越权读审计/语料。"""
+    client, container = api
+    token = _token(client, "sec1")
+    for role in ("auditor", "secadmin", "sysadmin"):
+        response = client.post(
+            "/api/v1/users",
+            json={"username": f"new-{role}", "role": role},
+            headers=_auth(token),
+        )
+        assert response.status_code == 403, role
+        assert container.store.get_user_by_username(f"new-{role}") is None
+
+
+def test_secadmin_cannot_modify_or_reset_privileged_accounts(api) -> None:
+    client, container = api
+    token = _token(client, "sec1")
+    for username, role in (
+        ("aud1", "auditor"),
+        ("sec2", "secadmin"),
+        ("sys1", "sysadmin"),
+    ):
+        target = _seed_user(container, username, role)
+        patch = client.patch(
+            f"/api/v1/users/{target.id}",
+            json={"dept": "x"},
+            headers=_auth(token),
+        )
+        assert patch.status_code == 403, username
+        reset = client.post(
+            f"/api/v1/users/{target.id}/reset-password", headers=_auth(token)
+        )
+        assert reset.status_code == 403, username
+        assert container.store.get_user_by_id(target.id).role == role
+
+
+def test_secadmin_cannot_unlock_privileged_account(api) -> None:
+    client, container = api
+    token = _token(client, "sec1")
+    sys1 = container.store.get_user_by_username("sys1")
+    future = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    container.store.update_user_security(
+        sys1.id, failed_attempts=5, locked_until=future
+    )
+    response = client.post(
+        f"/api/v1/users/{sys1.id}/unlock", headers=_auth(token)
+    )
+    assert response.status_code == 403
+    security = container.store.get_user_security(sys1.id)
+    assert security["locked_until"] is not None
+
+
+def test_last_enabled_sysadmin_protected(api) -> None:
+    """CLI 可信通道也不得禁用/降级最后一个启用 sysadmin。"""
+    _, container = api
+    # dev 引导的 admin 也是 sysadmin；先降级，确保 sys1 是唯一启用 sysadmin。
+    admin = container.store.get_user_by_username("admin")
+    admin.role = "guest"
+    container.store.save_user(admin)
+    sys1 = container.store.get_user_by_username("sys1")
+    cli_actor = User(id="cli", username="cli", role="secadmin")
+    with pytest.raises(PermissionDeniedError, match="最后一个"):
+        container.users.update_user(
+            sys1.id, actor=cli_actor, disabled=True, allow_sysadmin=True
+        )
+    with pytest.raises(PermissionDeniedError, match="最后一个"):
+        container.users.update_user(
+            sys1.id, actor=cli_actor, role="secadmin", allow_sysadmin=True
+        )
+
+
 def test_reset_password_revokes_and_clears_lock(api) -> None:
     client, container = api
-    victim = _seed_user(container, "victim", "auditor")
-    victim_token = _token(client, "victim")
+    victim = _seed_user(container, "victim", "analyst")
+    victim_token = _token(client, "victim", client_type="qa")
     future = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
     container.store.update_user_security(
         victim.id, failed_attempts=5, locked_until=future
@@ -198,7 +287,7 @@ def test_reset_password_revokes_and_clears_lock(api) -> None:
 
     assert client.get("/api/v1/auth/me", headers=_auth(victim_token)).status_code == 401
     assert _login(client, "victim").status_code == 401
-    relogin = _login(client, "victim", temporary)
+    relogin = _login(client, "victim", temporary, client_type="qa")
     assert relogin.status_code == 200 and relogin.json()["must_change_password"] is True
     assert _events(container, AuditAction.PASSWORD_RESET)
 
@@ -239,7 +328,7 @@ def test_secadmin_cannot_escalate_to_sysadmin(api) -> None:
 
 def test_unlock_user(api) -> None:
     client, container = api
-    victim = _seed_user(container, "victim", "sysadmin")
+    victim = _seed_user(container, "victim", "analyst")
     future = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
     container.store.update_user_security(
         victim.id, failed_attempts=5, locked_until=future
@@ -253,7 +342,7 @@ def test_unlock_user(api) -> None:
     assert response.json()["locked"] is False
     security = container.store.get_user_security(victim.id)
     assert security["failed_attempts"] == 0 and security["locked_until"] is None
-    assert _login(client, "victim").status_code == 200
+    assert _login(client, "victim", client_type="qa").status_code == 200
     assert _events(container, AuditAction.ACCOUNT_UNLOCK)[0].detail["username"] == "victim"
 
 
@@ -261,7 +350,7 @@ def test_last_enabled_secadmin_protection(tmp_path) -> None:
     settings = Settings(
         db_path=str(tmp_path / "solo.db"),
         data_dir=str(tmp_path / "data"),
-        env="test",
+        env="dev",
         embedding_enable=False,
         rerank_enable=False,
         api_key="test",
@@ -272,19 +361,26 @@ def test_last_enabled_secadmin_protection(tmp_path) -> None:
         only = _seed_user(container, "only", "secadmin")
         actor = User(id="cli", username="cli", role="secadmin")
         with pytest.raises(PermissionDeniedError):
-            container.users.update_user(only.id, actor=actor, disabled=True)
+            container.users.update_user(
+                only.id, actor=actor, disabled=True, allow_sysadmin=True
+            )
         with pytest.raises(PermissionDeniedError):
-            container.users.update_user(only.id, actor=actor, role="auditor")
+            container.users.update_user(
+                only.id, actor=actor, role="auditor", allow_sysadmin=True
+            )
 
         _seed_user(container, "other", "secadmin")
         profile = container.users.update_user(
-            only.id, actor=actor, role="auditor"
+            only.id, actor=actor, role="auditor", allow_sysadmin=True
         )
         assert profile.user.role == "auditor"
         # 现在 other 是唯一启用的安全管理员，禁用同样被拒绝。
         with pytest.raises(PermissionDeniedError):
             container.users.update_user(
-                _user_id(container, "other"), actor=actor, disabled=True
+                _user_id(container, "other"),
+                actor=actor,
+                disabled=True,
+                allow_sysadmin=True,
             )
     finally:
         container.store.close()

@@ -35,6 +35,29 @@ else
     echo "xinference-entry: uptime ${UP_SECONDS}s >= 900s; no stagger delay"
 fi
 
+# Fresh-volume bootstrap: xinference v4 does not relaunch models from plain
+# launch history, and the autostart registry lives in XINFERENCE_HOME. On a
+# brand-new volume nobody has registered the reranker, so /v1/rerank would
+# 404 forever. Register it once the server answers; duplicate registrations
+# are harmless (logged, not fatal). Runs in the background so a slow model
+# download never blocks the supervisor's startup probe.
+(
+    i=0
+    while [ "$i" -lt 150 ]; do
+        if curl -sf http://127.0.0.1:9997/v1/models >/dev/null 2>&1; then
+            curl -sf -X POST http://127.0.0.1:9997/v1/autostart/models \
+                -H 'Content-Type: application/json' \
+                -d '{"model_name":"bge-reranker-v2-m3","model_uid":"bge-reranker-v2-m3","model_type":"rerank","enabled":true,"priority":100,"max_retries":20,"retry_interval_seconds":30}' \
+                && echo "xinference-entry: autostart registered bge-reranker-v2-m3" \
+                || echo "xinference-entry: autostart registration returned non-2xx (already registered?)"
+            exit 0
+        fi
+        i=$((i + 1))
+        sleep 2
+    done
+    echo "xinference-entry: server did not answer within 300s; autostart not registered" >&2
+) &
+
 if command -v ionice >/dev/null 2>&1; then
     exec ionice -c2 -n7 xinference-local -H 0.0.0.0 -p 9997
 fi
