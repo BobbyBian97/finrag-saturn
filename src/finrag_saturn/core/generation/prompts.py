@@ -36,7 +36,8 @@ def _neutralize_material_text(text: str) -> str:
 
     仅作用于 material 中的 ``chunk.text``：引用编号改为全角方括号，伪造
     定界符与 ``【来源...】`` 改为不会与提示词结构混淆的形式；不改写财务
-    数字本身，也不处理问题、历史消息与 ``prompt_suffix`` 来源行。
+    数字本身，也不处理问题与历史消息。``prompt_suffix`` 来源行由
+    ``core/ingest/context._sanitize`` 按同一口径中和。
     """
     text = _INVISIBLE_RE.sub("", text)
     text = _MATERIAL_TAG_RE.sub(r"［资料\1］", text)

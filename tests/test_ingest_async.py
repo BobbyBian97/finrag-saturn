@@ -767,6 +767,69 @@ def test_resubmit_commit_failure_restores_old_version(tmp_path, monkeypatch) -> 
         assert _bm25_hits(container, "营业收入") == []
 
 
+def test_commit_failure_restores_chunks_with_base_version(tmp_path) -> None:
+    """恢复旧快照时不得沿用失败 attempt 的新版本号。
+
+    分布式索引按 PG chunk.doc_version 与 documents.version 过滤；若恢复的
+    旧切片被盖上 base+1，文档会显示 indexed 但全部切片不可检索。
+    """
+    loader = FastLoader()
+    with _api(tmp_path, loader) as (client, container, runner, headers):
+        path = tmp_path / "三季报.txt"
+        path.write_text(_TEXT, encoding="utf-8")
+        first = _post_async(client, headers, path).json()
+        assert _wait_terminal(client, headers, runner, first["id"])[
+            "version"
+        ] == 1
+        base_doc = container.store.get_document(first["id"])
+        base_version = base_doc.version
+        base_artifacts = {
+            key: base_doc.meta.get(key)
+            for key in ("text", "blocks", "chunk_count", "chunk_audit", "page_count")
+        }
+
+        path.write_text("风险提示：公司新增银行授信额度五亿元。", encoding="utf-8")
+        inner = container.ingest.indexer
+        stamped: dict[str, int] = {}
+        inner_upsert = inner.upsert
+
+        class _VersionTrackingIndex:
+            def upsert(self, chunks):
+                raise AssertionError("由 _fail_once/_restore 覆盖")
+
+            def __getattr__(self, name):
+                return getattr(inner, name)
+
+        tracking = _VersionTrackingIndex()
+        calls = {"n": 0}
+
+        def _restore(chunks):
+            doc = container.store.get_document(chunks[0].doc_id)
+            stats = inner_upsert(chunks)
+            for chunk in chunks:
+                stamped[chunk.id] = doc.version if doc is not None else -1
+            return stats
+
+        def _fail_once(chunks):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ProviderError("模拟提交写入失败")
+            return _restore(chunks)
+
+        tracking.upsert = _fail_once  # type: ignore[method-assign]
+        container.ingest.indexer = tracking
+
+        _post_async(client, headers, path)
+        failed = _wait_terminal(client, headers, runner, first["id"])
+        assert failed["parse_status"] == "indexed"
+        assert failed["version"] == base_version
+        assert stamped, "应发生一次旧快照恢复写入"
+        assert set(stamped.values()) == {base_version}
+        restored_doc = container.store.get_document(first["id"])
+        for key, value in base_artifacts.items():
+            assert restored_doc.meta.get(key) == value, f"解析产物未回滚：{key}"
+
+
 def test_resubmit_commit_and_restore_failure_marks_failed(
     tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:

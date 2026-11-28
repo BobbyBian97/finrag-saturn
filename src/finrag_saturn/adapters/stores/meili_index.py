@@ -18,7 +18,11 @@ import json
 import time
 from collections.abc import Sequence
 
-from finrag_saturn.adapters.stores.index_common import IndexPoint, access_filter_spec
+from finrag_saturn.adapters.stores.index_common import (
+    AccessSpec,
+    IndexPoint,
+    access_filter_spec,
+)
 from finrag_saturn.core.exceptions import ProviderError
 from finrag_saturn.types import AccessFilter
 
@@ -31,7 +35,7 @@ _WAIT_POLL_S = 0.5
 
 
 def meili_filter_strings(corpuses: Sequence[str], levels: Sequence[str]) -> list[str]:
-    """权限规约 → Meili filter 表达式（数组 = AND；依赖免费，供单测断言）。
+    """旧口径权限规约 → Meili filter 表达式（数组 = AND，供单测/兼容）。
 
     语料通配（corpuses 为空）时省略语料子句；级别子句恒在。
     """
@@ -39,6 +43,21 @@ def meili_filter_strings(corpuses: Sequence[str], levels: Sequence[str]) -> list
     if corpuses:
         out.append("corpus_id IN " + json.dumps(list(corpuses)))
     out.append("data_level IN " + json.dumps(list(levels)))
+    return out
+
+
+def meili_filter_for_spec(spec: AccessSpec) -> list[list[str]]:
+    """成对权限规约 → Meili filter（外层数组 = OR，内层 = AND）。
+
+    每个 ``(corpus, level)`` 单独成组，避免把多条 grant 展开成
+    语料×分级笛卡尔积；corpus=None 表示通配语料。
+    """
+    out: list[list[str]] = []
+    for corpus, level in spec.pairs:
+        clause = ["data_level IN " + json.dumps([level])]
+        if corpus is not None:
+            clause.insert(0, "corpus_id IN " + json.dumps([corpus]))
+        out.append(clause)
     return out
 
 
@@ -263,13 +282,12 @@ class MeiliIndex:
         spec = access_filter_spec(access)
         if spec is None:
             return []
-        corpuses, levels = spec
         try:
             result = self._index().search(
                 query,
                 {
                     "limit": max(top_k, 1),
-                    "filter": meili_filter_strings(corpuses, levels),
+                    "filter": meili_filter_for_spec(spec),
                     "showRankingScore": True,
                 },
             )

@@ -31,6 +31,7 @@ import threading
 import uuid
 import zlib
 from collections.abc import Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -66,6 +67,8 @@ logger = logging.getLogger(__name__)
 _AUDIT_CHAIN_LOCK_KEY = int.from_bytes(b"FRAG", "big")
 # 语料级切片替换锁键基址：与 audit 键同命名空间但数值独立。
 _CHUNK_CORPUS_LOCK_BASE = int.from_bytes(b"CHNK", "big")
+# 全量重建锁：rebuild 持会话级排他锁，所有切片写事务取同一 key 的事务级锁。
+_INDEX_REBUILD_LOCK_KEY = int.from_bytes(b"IDXR", "big")
 
 _SCHEMA_TABLES = (
     "documents",
@@ -152,6 +155,30 @@ class PgStore:
 
     def close(self) -> None:
         self._pool.close()
+
+    @contextmanager
+    def index_rebuild_lock(self):
+        """跨进程全量重建排他锁（会话级 advisory lock）。
+
+        rebuild 全程持锁：切片写入事务在 ``replace_document_chunks`` /
+        ``delete_chunks`` 内取同一 key 的事务级锁并等待，确保重建快照与
+        引擎写入之间不会插入/丢失 worker 的提交。锁绑定专用连接，退出时
+        显式释放；连接异常断开时由会话关闭自动释放。
+        """
+        with self._pool.connection() as conn:
+            conn.execute(
+                "SELECT pg_advisory_lock(%s)", (_INDEX_REBUILD_LOCK_KEY,)
+            )
+            try:
+                yield
+            finally:
+                try:
+                    conn.execute(
+                        "SELECT pg_advisory_unlock(%s)",
+                        (_INDEX_REBUILD_LOCK_KEY,),
+                    )
+                except PsycopgError:  # pragma: no cover - 连接断开时自动释放
+                    logger.warning("释放重建 advisory lock 失败", exc_info=True)
 
     def _ensure_schema(self) -> None:
         with self._pool.connection() as conn:
@@ -468,6 +495,12 @@ class PgStore:
         """
         with self._pool.connection() as conn:
             try:
+                # 先等全量重建释放会话锁，再进入语料级互斥：否则 rebuild 的
+                # 快照/重建会与本次 PG 提交后的引擎写入交错，造成引擎缺写。
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (_INDEX_REBUILD_LOCK_KEY,),
+                )
                 if advisory_lock:
                     # 双 int4 形参：crc32 截断到 int4 正区间（跨进程确定一致）。
                     key = zlib.crc32(corpus_id.encode("utf-8")) & 0x7FFFFFFF
@@ -510,6 +543,28 @@ class PgStore:
             is_table=bool(row["is_table"]),
         )
 
+    def get_chunk(self, chunk_id: str) -> tuple[Chunk, str, str] | None:
+        """按 id 取单个切片（原文预览）；不存在返回 None。"""
+        rows = self._query("SELECT * FROM chunks WHERE id = %s", (chunk_id,))
+        if not rows:
+            return None
+        row = rows[0]
+        return (
+            self._row_to_chunk(row),
+            row["corpus_id"],
+            row["data_level"],
+        )
+
+    def list_chunks(
+        self, document_id: str, *, limit: int = 20, offset: int = 0
+    ) -> list[Chunk]:
+        """管理端切片审计：按文档分页读取切片（不含向量）。"""
+        rows = self._query(
+            "SELECT * FROM chunks WHERE doc_id = %s ORDER BY seq LIMIT %s OFFSET %s",
+            (document_id, max(1, min(limit, 200)), max(0, offset)),
+        )
+        return [self._row_to_chunk(row) for row in rows]
+
     def load_chunks(self) -> list[tuple[Chunk, str, str]]:
         rows = self._query("SELECT * FROM chunks ORDER BY doc_id, seq")
         return [
@@ -542,6 +597,11 @@ class PgStore:
     def delete_chunks(self, document_id: str) -> list[str]:
         with self._pool.connection() as conn:
             try:
+                # 与重建互斥：重建快照期间不得删切片，否则引擎会写回已删文档。
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (_INDEX_REBUILD_LOCK_KEY,),
+                )
                 rows = conn.execute(
                     "SELECT id FROM chunks WHERE doc_id = %s", (document_id,)
                 ).fetchall()
@@ -698,6 +758,7 @@ class PgStore:
                                     "page": c.page,
                                     "section": c.section,
                                     "snippet": c.snippet,
+                                    "chunk_id": c.chunk_id,
                                 }
                                 for c in message.citations
                             ]
@@ -723,6 +784,7 @@ class PgStore:
                     page=c.get("page"),
                     section=c.get("section"),
                     snippet=c.get("snippet", ""),
+                    chunk_id=c.get("chunk_id", ""),
                 )
                 for c in json.loads(row["citations"] or "[]")
             ]

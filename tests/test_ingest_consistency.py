@@ -511,6 +511,128 @@ def test_delete_document_clears_chunks_stats_and_memory(tmp_path) -> None:
         store.close()
 
 
+def test_hybrid_index_filters_expired_and_future_documents(tmp_path) -> None:
+    """R-06：未生效/已过期文档不得被本地索引召回。"""
+    from datetime import date, timedelta
+
+    from finrag_saturn.types import Chunk
+
+    today = date.today()
+    store = SqliteStore(str(tmp_path / "validity.db"))
+    index = HybridIndex(store=store)
+    try:
+        docs = {
+            "current": Document(
+                id="current",
+                corpus_id="research",
+                title="现行",
+                source_uri="s/current.txt",
+                format="txt",
+                data_level=DataLevel.INTERNAL,
+            ),
+            "expired": Document(
+                id="expired",
+                corpus_id="research",
+                title="过期",
+                source_uri="s/expired.txt",
+                format="txt",
+                data_level=DataLevel.INTERNAL,
+                expiry_date=(today - timedelta(days=1)).isoformat(),
+            ),
+            "future": Document(
+                id="future",
+                corpus_id="research",
+                title="未生效",
+                source_uri="s/future.txt",
+                format="txt",
+                data_level=DataLevel.INTERNAL,
+                effective_date=(today + timedelta(days=1)).isoformat(),
+            ),
+        }
+        for doc in docs.values():
+            store.save_document(doc)
+        index.upsert(
+            [
+                Chunk(id=f"c-{doc_id}", doc_id=doc_id, seq=0, text="营业收入12.5亿元")
+                for doc_id in docs
+            ]
+        )
+        hits = index.search_bm25("营业收入", top_k=10, access=ACCESS)
+        assert [hit.chunk.doc_id for hit in hits] == ["current"]
+    finally:
+        store.close()
+
+
+def test_hybrid_index_respects_pairwise_grants(tmp_path) -> None:
+    """本地索引必须按 (corpus, level) 成对过滤，不能语料×分级笛卡尔积。"""
+    from finrag_saturn.types import Chunk
+
+    store = SqliteStore(str(tmp_path / "pairs.db"))
+    index = HybridIndex(store=store)
+    try:
+        research = Document(
+            id="d-research",
+            corpus_id="research",
+            title="研报",
+            source_uri="s/research.txt",
+            format="txt",
+            data_level=DataLevel.INTERNAL,
+        )
+        deal = Document(
+            id="d-deal",
+            corpus_id="deal",
+            title="交易",
+            source_uri="s/deal.txt",
+            format="txt",
+            data_level=DataLevel.SENSITIVE,
+        )
+        for doc in (research, deal):
+            store.save_document(doc)
+        index.upsert(
+            [
+                Chunk(id="c-research", doc_id="d-research", seq=0, text="营业收入12.5亿元"),
+                Chunk(id="c-deal", doc_id="d-deal", seq=0, text="营业收入12.5亿元"),
+            ]
+        )
+        pair_access = AccessFilter(
+            allowed_pairs=frozenset({("research", DataLevel.INTERNAL)})
+        )
+        hits = index.search_bm25("营业收入", top_k=5, access=pair_access)
+        assert [hit.chunk.doc_id for hit in hits] == ["d-research"]
+    finally:
+        store.close()
+
+
+def test_hybrid_index_skips_chunks_without_document_after_crash(tmp_path) -> None:
+    """删除在「删文档行→清索引」之间崩溃：重启后不得继续召回孤儿切片。"""
+    from finrag_saturn.types import Chunk
+
+    store = SqliteStore(str(tmp_path / "orphan.db"))
+    index = HybridIndex(store=store)
+    try:
+        doc = Document(
+            id="d1",
+            corpus_id="research",
+            title="三季报",
+            source_uri="s/三季报.txt",
+            format="txt",
+            data_level=DataLevel.INTERNAL,
+        )
+        store.save_document(doc)
+        index.upsert(
+            [Chunk(id="c1", doc_id="d1", seq=0, text="营业收入12.5亿元")]
+        )
+        assert index.search_bm25("营业收入", top_k=5, access=ACCESS)
+
+        # 模拟 CorpusService 删除顺序：先删文档行，未及清理索引即崩溃。
+        store._execute("DELETE FROM documents WHERE id = ?", ("d1",))
+
+        reloaded = HybridIndex(store=store)
+        assert reloaded.search_bm25("营业收入", top_k=5, access=ACCESS) == []
+    finally:
+        store.close()
+
+
 class FailAfterWriteIndex(HybridIndex):
     """upsert 成功写完切片后抛 ProviderError（模拟提交半失败）。"""
 

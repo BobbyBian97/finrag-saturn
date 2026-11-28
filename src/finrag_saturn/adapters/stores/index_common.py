@@ -34,19 +34,39 @@ class IndexPoint:
     vector: list[float] = field(default_factory=list)
 
 
-def access_filter_spec(
-    access: AccessFilter,
-) -> tuple[list[str], list[str]] | None:
+@dataclass(frozen=True)
+class AccessSpec:
+    """引擎过滤规约：``(corpus_id, data_level)`` 的 OR 列表。
+
+    corpus_id 为 None 表示该级别不限制语料（旧口径的通配语料）。
+    成对语义避免把多条 grant 展开成语料×分级笛卡尔积。
+    """
+
+    pairs: tuple[tuple[str | None, str], ...]
+
+
+def access_filter_spec(access: AccessFilter) -> AccessSpec | None:
     """权限前置过滤规约（语义对齐 HybridIndex.allowed_chunk_ids）。
 
-    返回 None = 默认拒绝（allowed_corpuses / allowed_levels 任一为空）；
-    否则返回 ``(语料集合, 级别值集合)``，语料集合为空列表表示通配
-    （allowed_corpuses 含 "*"，不过滤语料）。引擎按此构造各自的过滤器。
+    返回 None = 默认拒绝。成对授权（``allowed_pairs``）优先；旧口径
+    （仅 sets）按语料×分级展开，保持既有调用方兼容。
     """
-    if not access.allowed_corpuses or not access.allowed_levels:
+    pairs: list[tuple[str | None, str]] = []
+    if access.allowed_pairs:
+        for corpus, level in access.allowed_pairs:
+            pairs.append((None if corpus == "*" else corpus, level.value))
+    elif access.allowed_corpuses and access.allowed_levels:
+        corpuses: list[str | None] = (
+            [None]
+            if "*" in access.allowed_corpuses
+            else sorted(access.allowed_corpuses)
+        )
+        pairs = [
+            (corpus, level.value)
+            for corpus in corpuses
+            for level in sorted(access.allowed_levels, key=lambda item: item.value)
+        ]
+    if not pairs:
         return None
-    corpuses = (
-        [] if "*" in access.allowed_corpuses else sorted(access.allowed_corpuses)
-    )
-    levels = sorted(level.value for level in access.allowed_levels)
-    return corpuses, levels
+    unique = sorted(set(pairs), key=lambda item: (item[0] or "", item[1]))
+    return AccessSpec(tuple(unique))

@@ -69,8 +69,14 @@ class RefusalPolicy:
         小模型可能在给出正确答案后误附带标记；此时应保留答案、剥除标记，
         而不是把正确回答丢弃为拒答。
         """
-        if NO_EVIDENCE_MARKER not in content:
+        index = content.find(NO_EVIDENCE_MARKER)
+        if index < 0:
             return False
+        before = "".join(ch for ch in content[:index] if ch.isalnum())
+        if not before:
+            # 标记先于任何实质内容：与流式语义一致，整段按拒答处理
+            # （标记后即使还有文本，也不作为可信答案）。
+            return True
         remainder = content.replace(NO_EVIDENCE_MARKER, "")
         remainder = "".join(ch for ch in remainder if ch.isalnum())
         return not remainder

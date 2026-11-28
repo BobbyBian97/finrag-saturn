@@ -252,6 +252,9 @@ def _runner(store: FakeStore, ingest: FakeIngest) -> tuple[ArqIngestRunner, Fake
     runner = ArqIngestRunner(ingest, settings=_arq_settings(), store=store)  # type: ignore[arg-type]
     pool = FakePool()
     runner._pool = pool  # 预置 fake pool：绕过懒创建，不触达真实 Valkey
+    # 默认视作无活跃作业（FakePool 不实现 arq Job.status）；需要验证在飞
+    # 跳过的用例单独覆盖。
+    runner._job_is_active = lambda _document_id: False  # type: ignore[method-assign]
     return runner, pool
 
 
@@ -636,6 +639,52 @@ def test_recover_requeues_pending_and_resolves_interrupted(
         assert "已恢复上一成功版本" in caplog.text
         assert "中断文档已置 failed" in caplog.text
         assert "重新入队 1 个 pending 文档" in caplog.text
+    finally:
+        runner.shutdown()
+
+
+def test_recover_skips_document_with_live_job() -> None:
+    """API 重启时 worker 仍在执行：不得把在飞作业判为中断并删其切片。"""
+    store = FakeStore()
+    ingest = FakeIngest(store)
+    runner, _ = _runner(store, ingest)
+    try:
+        store.docs["live-doc"] = Document(
+            id="live-doc",
+            corpus_id="research",
+            title="解析中",
+            source_uri="s/live.txt",
+            format="txt",
+            parse_status=ParseStatus.PARSING,
+        )
+        runner._job_is_active = lambda document_id: document_id == "live-doc"  # type: ignore[method-assign]
+        assert runner.recover() == []
+        assert ingest.resolved == []
+    finally:
+        runner.shutdown()
+
+
+def test_recover_survives_valkey_failure_for_pending(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Valkey 不可达时 recover 只记录并跳过，绝不阻断 API 启动。"""
+    store = FakeStore()
+    ingest = FakeIngest(store)
+    runner, _ = _runner(store, ingest)
+    try:
+        pending_id = ingest.prepare("C:/data/待恢复.txt", corpus_id="research")
+
+        def _boom(document_id: str):
+            raise ProviderError(f"Valkey 不可达：{document_id}")
+
+        runner._submit = _boom  # type: ignore[method-assign]
+        with caplog.at_level(
+            logging.WARNING, logger="finrag_saturn.services.arq_ingest_runner"
+        ):
+            assert runner.recover() == []
+        assert pending_id == "doc-1"
+        assert store.docs[pending_id].parse_status is ParseStatus.PENDING
+        assert "Valkey 不可达" in caplog.text
     finally:
         runner.shutdown()
 

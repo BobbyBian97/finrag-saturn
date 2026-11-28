@@ -17,10 +17,25 @@ _CLAUSE_MAX_CHARS = 20
 _TABLE_DESC_MAX_CHARS = 60
 _BRACKET_NO_RE = re.compile(r"\[(\d+)\]")
 _UNIT_LABEL_RE = re.compile(r"^(?:金额单位|金額單位|单位|單位)\s*[:：]?\s*")
+# 前缀来自第三方文档锚点（标题/章节/条款/表头），与正文同样不得携带可
+# 闭合资料区的定界符或伪造来源标记（提示词注入面）。
+_MATERIAL_TAG_RE = re.compile(r"<<<\s*资料\s*(开始|结束)\s*>>>")
+_ANGLE_RUN_RE = re.compile(r"<{3,}|>{3,}")
+_SOURCE_TAG_RE = re.compile(r"【\s*来源([^】\n]*)】")
+_LOOSE_SOURCE_RE = re.compile(r"【\s*来源")
+_INVISIBLE_RE = re.compile("[​-‏‪-‮⁠-⁤﻿]")
 
 
 def _sanitize(text: str) -> str:
-    """防止来源文本中的 [n] 被模型误认为引用编号（P2-11）。"""
+    """中和来源文本中的引用编号、定界符与伪造来源标记（P2-11 / 注入面）。"""
+    text = _INVISIBLE_RE.sub("", text)
+    text = _MATERIAL_TAG_RE.sub(r"［资料\1］", text)
+    text = _ANGLE_RUN_RE.sub(
+        lambda m: ("＜" if m.group().startswith("<") else "＞") * len(m.group()),
+        text,
+    )
+    text = _SOURCE_TAG_RE.sub(r"［来源\1］", text)
+    text = _LOOSE_SOURCE_RE.sub("［来源", text)
     return _BRACKET_NO_RE.sub(r"（\1）", text)
 
 

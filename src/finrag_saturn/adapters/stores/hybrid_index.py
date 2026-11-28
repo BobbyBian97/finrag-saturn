@@ -5,6 +5,7 @@ Indexer Protocol 的默认实现；BM25Retriever / VectorRetriever 作为双路�
 """
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Sequence
 
@@ -12,6 +13,7 @@ from finrag_saturn.adapters.stores.sqlite_store import SqliteStore
 from finrag_saturn.adapters.stores.vector_numpy import NumpyVectorIndex
 from finrag_saturn.core.exceptions import ProviderError
 from finrag_saturn.core.ingest.context import index_text
+from finrag_saturn.core.ingest.validity import document_is_current
 from finrag_saturn.core.protocols import EmbeddingProvider, Indexer, Retriever
 from finrag_saturn.core.retrieval.bm25 import Bm25Index
 from finrag_saturn.types import (
@@ -22,6 +24,8 @@ from finrag_saturn.types import (
     IndexStats,
     RetrievalHit,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class HybridIndex(Indexer):
@@ -63,8 +67,21 @@ class HybridIndex(Indexer):
         """用 store 快照重建内存结构；预读数据由 rebuild 在写锁内提供。"""
         rows = list(self.store.load_chunks()) if rows is None else rows
         vectors = self.store.load_vectors() if vectors is None else vectors
+        # 删除流程在「删文档行 → 清索引」之间崩溃会留下孤儿切片；事实源已无
+        # 文档时不得继续召回（SQLite 本地模式没有分布式回源的文档校验）。
+        doc_exists: dict[str, bool] = {}
+        orphaned = 0
         for chunk, corpus_id, data_level in rows:
+            known = doc_exists.get(chunk.doc_id)
+            if known is None:
+                known = self.store.get_document(chunk.doc_id) is not None
+                doc_exists[chunk.doc_id] = known
+            if not known:
+                orphaned += 1
+                continue
             self._add_memory(chunk, corpus_id, DataLevel(data_level))
+        if orphaned:
+            logger.warning("索引加载：忽略 %d 个已删除文档的孤儿切片", orphaned)
         for chunk_id, vector in vectors.items():
             if chunk_id in self._chunks:
                 self._vectors.add(chunk_id, vector)
@@ -202,13 +219,23 @@ class HybridIndex(Indexer):
     def allowed_chunk_ids(self, access: AccessFilter) -> set[str]:
         """权限前置过滤：先算可见 chunk 集合，再进入打分（F-10）。"""
         with self._lock:
-            if not access.allowed_corpuses or not access.allowed_levels:
+            if access.is_empty:
                 return set()
-            wildcard = "*" in access.allowed_corpuses
+            # R-06：按文档有效期过滤；缓存每个文档一次，避免逐切片查库。
+            docs: dict[str, bool] = {}
             allowed: set[str] = set()
             for chunk_id, (corpus_id, level) in self._meta.items():
-                corpus_ok = wildcard or corpus_id in access.allowed_corpuses
-                if corpus_ok and level in access.allowed_levels:
+                if not access.allows(corpus_id, level):
+                    continue
+                chunk = self._chunks.get(chunk_id)
+                if chunk is None:
+                    continue
+                valid = docs.get(chunk.doc_id)
+                if valid is None:
+                    doc = self.store.get_document(chunk.doc_id)
+                    valid = doc is not None and document_is_current(doc)
+                    docs[chunk.doc_id] = valid
+                if valid:
                     allowed.add(chunk_id)
             return allowed
 

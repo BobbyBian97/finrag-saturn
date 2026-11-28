@@ -306,31 +306,35 @@ class QdrantIndex:
     ) -> list[tuple[str, float]]:
         """余弦检索 + 权限前置过滤；返回 (原始 chunk_id, 余弦分) 按分数降序。
 
-        默认拒绝（任一权限集合为空）直接返回 []，不发起引擎请求；``"*"``
-        通配语料时省略语料子句。集合尚未建立（无任何切片）视为空索引，
-        返回 [] 而非报错。
+        默认拒绝（无有效授权）直接返回 []，不发起引擎请求；成对授权按
+        ``(corpus, level)`` 构造 OR-of-AND 过滤，``"*"`` 仅省略语料子句。
+        集合尚未建立（无任何切片）视为空索引，返回 [] 而非报错。
         """
         spec = access_filter_spec(access)
         if spec is None:
             return []
         from qdrant_client import models
 
-        corpuses, levels = spec
-        must: list[models.FieldCondition] = []
-        if corpuses:
-            must.append(
+        should: list[models.Filter] = []
+        for corpus, level in spec.pairs:
+            conditions: list[models.FieldCondition] = []
+            if corpus is not None:
+                conditions.append(
+                    models.FieldCondition(
+                        key="corpus_id", match=models.MatchValue(value=corpus)
+                    )
+                )
+            conditions.append(
                 models.FieldCondition(
-                    key="corpus_id", match=models.MatchAny(any=corpuses)
+                    key="data_level", match=models.MatchValue(value=level)
                 )
             )
-        must.append(
-            models.FieldCondition(key="data_level", match=models.MatchAny(any=levels))
-        )
+            should.append(models.Filter(must=conditions))
         try:
             response = self._client.query_points(
                 collection_name=self.collection,
                 query=[float(x) for x in query_vector],
-                query_filter=models.Filter(must=must),
+                query_filter=models.Filter(should=should),
                 limit=max(top_k, 1),
                 with_payload=True,
                 timeout=self._timeout,

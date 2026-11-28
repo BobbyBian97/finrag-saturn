@@ -363,6 +363,12 @@ class IngestService:
             logger.warning("待接入文档不存在：%s", document_id)
             return
 
+        # 提交失败回滚用的旧解析产物快照（仅内存引用，不额外落库）。
+        base_artifacts = {
+            key: pending.meta[key]
+            for key in _PARSE_ARTIFACT_KEYS
+            if key in pending.meta
+        }
         internal, attempt = self._split_state(pending)
         if attempt is not None:
             attempt = dict(attempt)
@@ -546,6 +552,7 @@ class IngestService:
                 corpus_id=loaded.corpus_id,
                 restore_chunks=restore_chunks,
                 index_cleared=index_cleared,
+                base_artifacts=base_artifacts,
             )
             raise IngestError(self._error_text(exc)) from exc
         monitor.metrics.inc_counter(
@@ -747,6 +754,7 @@ class IngestService:
         corpus_id: str | None = None,
         restore_chunks: list[Chunk] | None = None,
         index_cleared: bool = False,
+        base_artifacts: dict[str, Any] | None = None,
     ) -> None:
         """提交阶段失败：优先恢复旧版本；无法恢复时置 failed 并清理切片。
 
@@ -779,6 +787,25 @@ class IngestService:
             # 提交在删旧切片前失败：旧索引完好，只需回滚文档行。
             restored = True
         elif base_indexed and restore_chunks:
+            if doc is not None and attempt is not None:
+                # 必须先回退文档行再写回旧快照：索引器在
+                # replace_document_chunks 内读取当前行版本作为 chunk.doc_version，
+                # 顺序反了会把旧切片标成失败的新版本，分布式查询侧按版本过滤
+                # 时会全部丢弃，文档显示 indexed 却不可检索。
+                doc.parse_status = ParseStatus.INDEXED
+                doc.version = int(attempt.get("base_version", doc.version))
+                doc.meta[_INTERNAL_META] = internal
+                if base_artifacts is not None:
+                    for key in _PARSE_ARTIFACT_KEYS:
+                        if key in base_artifacts:
+                            doc.meta[key] = base_artifacts[key]
+                        else:
+                            doc.meta.pop(key, None)
+                if not self.store.update_document_if_exists(doc):
+                    self._cleanup_failed_index(
+                        document_id, corpus_id or doc.corpus_id
+                    )
+                    return
             try:
                 # 删除半写入的新切片（含内存与统计），再重建快照旧版本。
                 self.indexer.delete_document(document_id)

@@ -176,24 +176,72 @@ class ArqIngestRunner:
         self.ingest.raise_if_failed(document_id)
         return document_id
 
+    def _job_is_active(self, document_id: str) -> bool:
+        """作业是否仍在队列/执行中（arq job 状态）。
+
+        无法判定（Valkey 不可达、arq 不可用等）时按活跃处理：宁可暂缓恢复，
+        也不能误杀仍在写切片的 worker。崩溃 worker 的 in-progress 锁会按
+        job timeout 过期，之后状态变为 not_found，可安全裁决为中断。
+        """
+        try:
+            from arq.jobs import Job, JobStatus
+
+            async def _status():
+                pool = await self._get_pool()
+                job = Job(
+                    job_id_for(document_id),
+                    pool,
+                    _queue_name=self.settings.ingest_queue,
+                )
+                return await job.status()
+
+            status = self._call_loop(_status(), timeout=5.0)
+        except Exception:  # noqa: BLE001 - 状态不可判定时保守跳过恢复
+            logger.warning(
+                "无法确认 arq 作业状态，保守跳过恢复：%s",
+                document_id,
+                exc_info=True,
+            )
+            return True
+        return status in {
+            JobStatus.queued,
+            JobStatus.deferred,
+            JobStatus.in_progress,
+        }
+
     def recover(self) -> list[str]:
         """启动恢复：PENDING 重新投递（幂等），PARSING/INDEXING 裁决中断。
 
         统计与日志口径对齐 IngestRunner.recover：
         - pending → enqueue_job；已在队列（返回 None）不计入 resumed；
-        - parsing 且 attempt 非 committing → resolve_interrupted（restored）；
-        - indexing / committing → resolve_interrupted（interrupted）；
+          Valkey 不可达时保留 PENDING 并继续启动（不阻断 API/问答）；
+        - parsing/indexing → 先查 arq 作业状态；仍在队列/执行中则跳过，
+          只有作业已不存在时才 resolve_interrupted；
         - 行在扫描后被删除 → missing，仅 info 日志。
         """
         resumed: list[str] = []
         restored = 0
         interrupted = 0
         missing = 0
+        deferred = 0
         for doc in self.store.list_documents():
             if doc.parse_status is ParseStatus.PENDING:
-                if self._submit(doc.id) is not None:
-                    resumed.append(doc.id)
+                try:
+                    if self._submit(doc.id) is not None:
+                        resumed.append(doc.id)
+                except Exception as exc:  # noqa: BLE001 - 单个文档失败不得阻断启动
+                    deferred += 1
+                    logger.warning(
+                        "启动恢复：pending 文档投递失败，保留待下次重试：%s（%s）",
+                        doc.id,
+                        exc,
+                    )
             elif doc.parse_status in (ParseStatus.PARSING, ParseStatus.INDEXING):
+                if self._job_is_active(doc.id):
+                    logger.info(
+                        "启动恢复：跳过仍在队列/执行的文档：%s", doc.id
+                    )
+                    continue
                 outcome = self.ingest.resolve_interrupted(doc.id)
                 if outcome == "restored":
                     restored += 1
@@ -203,6 +251,10 @@ class ArqIngestRunner:
                     interrupted += 1
         if resumed:
             logger.info("启动恢复：重新入队 %d 个 pending 文档", len(resumed))
+        if deferred:
+            logger.warning(
+                "启动恢复：%d 个 pending 文档因队列不可用暂缓投递", deferred
+            )
         if restored:
             logger.warning(
                 "启动恢复：%d 个 parsing 文档已恢复上一成功版本", restored

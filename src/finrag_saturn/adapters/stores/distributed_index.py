@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Protocol
 
 from finrag_saturn.adapters.stores.index_common import IndexPoint, access_filter_spec
 from finrag_saturn.core.exceptions import ProviderError
 from finrag_saturn.core.ingest.context import index_text
+from finrag_saturn.core.ingest.validity import document_is_current
 from finrag_saturn.core.protocols import EmbeddingProvider
 from finrag_saturn.types import (
     AccessFilter,
@@ -146,6 +148,12 @@ class DistributedIndex:
         # delete_document/rebuild 互斥，防止引擎半写或统计漂移。
         self._write_lock = threading.Lock()
 
+    def _rebuild_guard(self):
+        """跨进程重建锁：PgStore 提供会话级 advisory lock，其余 store 退化为
+        进程内 ``_write_lock``（测试 fake / 本地模式）。"""
+        lock = getattr(self.store, "index_rebuild_lock", None)
+        return lock() if lock is not None else nullcontext()
+
     # ---- Indexer Protocol ----
 
     def upsert(self, chunks: Sequence[Chunk]) -> IndexStats:
@@ -240,7 +248,7 @@ class DistributedIndex:
         ``corpus_id`` 语义对齐 HybridIndex.rebuild：重建范围恒为全库 chunks
         （引擎为全局结构），corpus_id 仅决定统计刷新的目标语料。
         """
-        with self._write_lock:
+        with self._write_lock, self._rebuild_guard():
             rows = list(self.store.load_chunks())
             points: list[IndexPoint] = []
             if rows:
@@ -332,6 +340,7 @@ class DistributedIndex:
         rows = self.store.get_chunks_by_ids([chunk_id for chunk_id, _ in engine_hits])
         by_id = {row[0].id: row for row in rows}
         current_versions: dict[str, int | None] = {}
+        valid_docs: dict[str, bool] = {}
         hits: list[RetrievalHit] = []
         for chunk_id, score in engine_hits:
             row = by_id.get(chunk_id)
@@ -342,9 +351,14 @@ class DistributedIndex:
             if current is _UNSET:
                 doc = self.store.get_document(chunk.doc_id)
                 current = doc.version if doc is not None else None
+                valid_docs[chunk.doc_id] = (
+                    doc is not None and document_is_current(doc)
+                )
                 current_versions[chunk.doc_id] = current
             if current is None or int(current) != int(doc_version):
                 continue  # 补偿窗口：文档版本已 bump，旧切片不得进入答案。
+            if not valid_docs.get(chunk.doc_id, False):
+                continue  # R-06：未生效/已过期法规不参与召回。
             hit = RetrievalHit(
                 chunk=chunk,
                 score=score,
