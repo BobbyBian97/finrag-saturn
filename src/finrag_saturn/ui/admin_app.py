@@ -43,6 +43,8 @@ from finrag_saturn.ui.session_vault import default_vault, ttl_seconds_from_setti
 _SUPPORTED = sorted(UPLOAD_FORMATS)
 _DATA_LEVELS = ("internal", "public", "sensitive")
 _MANAGED_ROLES = ("sysadmin", "secadmin", "auditor")
+# secadmin 管理端只可创建/管理业务账号；特权角色由运维 CLI 管理。
+_SECADMIN_MANAGEABLE_ROLES = ("analyst", "guest")
 # T0-4：管理 token 不再写入 JS 可读 Cookie，仅存服务端内存；
 # 保留 Cookie 名仅用于清理历史遗留值（login/logout 时下发清除脚本）。
 _ADMIN_COOKIE = "finrag_admin_token"
@@ -2607,11 +2609,12 @@ def _render_create_user_form(settings: Settings, user: str) -> None:
                 )
             role = st.selectbox(
                 "角色",
-                _MANAGED_ROLES,
-                index=len(_MANAGED_ROLES) - 1,
+                _SECADMIN_MANAGEABLE_ROLES,
+                index=0,
                 format_func=lambda value: admin_ui.role_label(value)[0],
                 key=f"fs-user-role-new-{nonce}",
-                help="系统管理员：语料与索引；安全管理员：用户管理；安全审计员：审计检索。",
+                help="管理端仅可创建业务账号（analyst/guest）；"
+                "特权角色请由运维通过 CLI 创建。",
             )
             st.markdown(
                 '<p class="fs-form-hint">创建成功后生成一次性临时密码；账号首次登录必须'
@@ -2691,6 +2694,8 @@ def _render_user_actions(
     target_name = str(target.get("username") or "—")
     role_text, _ = admin_ui.role_label(target.get("role"))
     status_text, _ = admin_ui.user_status(target)
+    current_role = str(target.get("role") or "")
+    manageable = current_role in _SECADMIN_MANAGEABLE_ROLES
 
     with st.container(key="fs-panel-user-actions"):
         st.markdown(
@@ -2705,19 +2710,23 @@ def _render_user_actions(
         )
         if is_self:
             st.caption("当前登录账号不可在此修改角色、禁用或重置口令。")
+        elif not manageable:
+            st.caption(
+                "特权账号（sysadmin/secadmin/auditor）由运维 CLI 管理；"
+                "管理端不可改角色、禁用、重置或解锁。"
+            )
 
         col_role, col_state = st.columns(2)
         with col_role:
-            current_role = str(target.get("role") or "sysadmin")
-            options = list(_MANAGED_ROLES)
-            index = options.index(current_role) if current_role in options else 0
+            options = list(_SECADMIN_MANAGEABLE_ROLES)
+            index = options.index(current_role) if manageable else 0
             new_role = st.selectbox(
                 "角色",
                 options,
                 index=index,
                 format_func=lambda value: admin_ui.role_label(value)[0],
                 key=f"fs-user-role-{selected_id}",
-                disabled=is_self,
+                disabled=is_self or not manageable,
             )
             if st.button(
                 "更新角色",
@@ -2725,7 +2734,7 @@ def _render_user_actions(
                 type="secondary",
                 width="stretch",
                 key=f"fs-user-role-btn-{selected_id}",
-                disabled=is_self or new_role == current_role,
+                disabled=is_self or not manageable or new_role == current_role,
             ):
                 status_code, result = _api(
                     settings,
@@ -2752,7 +2761,7 @@ def _render_user_actions(
                     type="secondary",
                     width="stretch",
                     key=f"fs-user-enable-{selected_id}",
-                    disabled=is_self,
+                    disabled=is_self or not manageable,
                 ):
                     status_code, result = _api(
                         settings,
@@ -2776,7 +2785,7 @@ def _render_user_actions(
                     icon=":material/block:",
                     width="stretch",
                     key=f"fs-user-disable-popover-{selected_id}",
-                    disabled=is_self,
+                    disabled=is_self or not manageable,
                 ):
                     st.markdown(
                         '<div class="fs-danger-note"><b>禁用影响</b> · '
@@ -2818,7 +2827,7 @@ def _render_user_actions(
                 icon=":material/key:",
                 width="stretch",
                 key=f"fs-user-reset-popover-{selected_id}",
-                disabled=is_self,
+                disabled=is_self or not manageable,
             ):
                 st.markdown(
                     '<div class="fs-confirm-note"><b>重置影响</b> · '
@@ -2872,7 +2881,7 @@ def _render_user_actions(
                 type="secondary",
                 width="stretch",
                 key=f"fs-user-unlock-{selected_id}",
-                disabled=is_self or status_text != "锁定",
+                disabled=is_self or not manageable or status_text != "锁定",
             ):
                 status_code, result = _api(
                     settings,

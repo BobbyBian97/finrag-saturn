@@ -65,6 +65,7 @@ _FLOAT_FIELDS = frozenset(
         "qdrant_timeout",
         "qdrant_admin_timeout",
         "meili_timeout",
+        "meili_search_timeout",
         "ingest_job_timeout",
         "monitoring_sample_rate",
     }
@@ -201,7 +202,9 @@ class Settings:
     rate_limit_anonymous_qpm: int = 10
     rate_limit_auth_cpm: int = 60
     # 登录端点独立按 IP 限速：抵御口令爆破 / PBKDF2 资源耗尽 / 锁定 DoS。
-    rate_limit_login_per_min: int = 10
+    # 注意 Streamlit 的服务端登录共用容器 IP；30/min 避免少量并发登录误伤，
+    # 单账号暴力破解仍由 5 次锁定兜底。
+    rate_limit_login_per_min: int = 30
 
     auth_mode: str = "local"  # local | sso（TQ-6）
     audit_retention_days: int = 180
@@ -281,6 +284,8 @@ class Settings:
     meili_master_key: str = field(default="", repr=False)  # 绝不回显
     meili_index: str = "finrag_chunks"
     meili_timeout: float = 30.0
+    # 检索热路径独立短超时：写/任务等待仍用 meili_timeout（大批量可达分钟级）。
+    meili_search_timeout: float = 10.0
 
     # T2c 队列后端（默认 local 不变；arq = Valkey 持久队列 + 独立 worker 进程）。
     # arq 仅支持 postgres 事实源（多 API 进程并发接入靠 PG 唯一约束去重）；
@@ -438,11 +443,15 @@ class Settings:
                     # 端点内联凭据会进入错误回显；Meili key 走专用字段。
                     raise ValueError(f"{name} 不得包含用户名或密码")
             if min(
-                self.qdrant_timeout, self.qdrant_admin_timeout, self.meili_timeout
+                self.qdrant_timeout,
+                self.qdrant_admin_timeout,
+                self.meili_timeout,
+                self.meili_search_timeout,
             ) <= 0:
                 raise ValueError(
                     "FINRAG_QDRANT_TIMEOUT / FINRAG_QDRANT_ADMIN_TIMEOUT / "
-                    "FINRAG_MEILI_TIMEOUT 必须为正数（秒）"
+                    "FINRAG_MEILI_TIMEOUT / FINRAG_MEILI_SEARCH_TIMEOUT "
+                    "必须为正数（秒）"
                 )
         if self.queue_backend not in _QUEUE_BACKENDS:
             raise ValueError(

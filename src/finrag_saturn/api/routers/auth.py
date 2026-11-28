@@ -220,6 +220,7 @@ def totp_verify(
         payload.code,
         ip=security.ip,
         user_agent=security.user_agent,
+        session_token=context.token,
     )
     return OkResponse()
 

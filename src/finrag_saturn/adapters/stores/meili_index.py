@@ -47,18 +47,20 @@ def meili_filter_strings(corpuses: Sequence[str], levels: Sequence[str]) -> list
 
 
 def meili_filter_for_spec(spec: AccessSpec) -> list[list[str]]:
-    """成对权限规约 → Meili filter（外层数组 = OR，内层 = AND）。
+    """成对权限规约 → Meili filter（顶层数组 = AND，内层数组 = OR）。
 
-    每个 ``(corpus, level)`` 单独成组，避免把多条 grant 展开成
-    语料×分级笛卡尔积；corpus=None 表示通配语料。
+    Meili 语义：``["a","b"]`` 是 AND，``[["a","b"]]`` 是 OR。因此所有
+    grant 必须放进**同一个**内层数组，每个 grant 用 ``AND`` 连接语料与
+    分级；否则会退化成「(语料=a OR 级别=x) AND (语料=b OR 级别=y)」，
+    既可能越权召回，也会让通配 sysadmin 的多个级别互斥为空。
     """
-    out: list[list[str]] = []
+    clauses: list[str] = []
     for corpus, level in spec.pairs:
-        clause = ["data_level IN " + json.dumps([level])]
+        parts = ["data_level IN " + json.dumps([level])]
         if corpus is not None:
-            clause.insert(0, "corpus_id IN " + json.dumps([corpus]))
-        out.append(clause)
-    return out
+            parts.insert(0, "corpus_id IN " + json.dumps([corpus]))
+        clauses.append(" AND ".join(parts))
+    return [clauses]
 
 
 class MeiliIndex:
@@ -71,6 +73,7 @@ class MeiliIndex:
         api_key: str = "",
         index_uid: str = "finrag_chunks",
         timeout: float = 30.0,
+        search_timeout: float = 10.0,
     ) -> None:
         if not index_uid:
             raise ProviderError("Meilisearch index uid 不得为空（FINRAG_MEILI_INDEX）")
@@ -83,9 +86,15 @@ class MeiliIndex:
             ) from exc
         self._uid = index_uid
         self._timeout = max(int(timeout), 1)
+        self._search_timeout = max(int(search_timeout), 1)
         try:
             # api_key 空串传 None：无鉴权头（Meili 未设 master key 的场景）。
+            # 写/任务等待用长超时（大批量索引可达 230–370s）；检索用独立的
+            # 短超时，避免 Meili 繁忙时把 API 线程池按分钟级阻塞。
             self._client = meilisearch.Client(url, api_key or None, timeout=self._timeout)
+            self._search_client = meilisearch.Client(
+                url, api_key or None, timeout=self._search_timeout
+            )
         except Exception as exc:  # noqa: BLE001 - fail-closed：构造失败统一报错
             raise ProviderError(f"Meilisearch 客户端初始化失败：{exc}") from exc
         try:
@@ -101,6 +110,9 @@ class MeiliIndex:
 
     def _index(self):
         return self._client.get_index(self._uid)
+
+    def _search_index(self):
+        return self._search_client.get_index(self._uid)
 
     def _wait(self, task, what: str) -> None:
         """等待 Meili 异步任务完成并校验状态（failed 即报错）。
@@ -283,7 +295,7 @@ class MeiliIndex:
         if spec is None:
             return []
         try:
-            result = self._index().search(
+            result = self._search_index().search(
                 query,
                 {
                     "limit": max(top_k, 1),

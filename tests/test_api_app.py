@@ -133,6 +133,8 @@ def test_eval_validation_and_rbac(api) -> None:
 def test_document_patch_updates_validity_and_audits(api) -> None:
     client, container, tmp_path, tokens = api
     document_id = _ingest(client, tmp_path, tokens)
+    before = container.store.get_document(document_id)
+    assert before is not None
     patched = client.patch(
         f"/api/v1/documents/{document_id}",
         json={"effective_date": "2020-01-01", "expiry_date": "2030-01-01"},
@@ -143,6 +145,12 @@ def test_document_patch_updates_validity_and_audits(api) -> None:
     assert patched.json()["expiry_date"] == "2030-01-01"
     doc = container.store.get_document(document_id)
     assert doc is not None and doc.expiry_date == "2030-01-01"
+    # 日期更新不得触碰 version/status（并发重接入/删除竞态保护）。
+    assert doc.version == before.version
+    assert doc.parse_status == before.parse_status
+    assert container.store.update_document_dates(
+        "missing-doc", effective_date=None, expiry_date=None
+    ) is False
 
     bad_date = client.patch(
         f"/api/v1/documents/{document_id}",

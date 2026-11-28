@@ -60,7 +60,9 @@ def _render_citation(
                 st.caption("该来源未提供原文片段。")
             # 原文预览：引用自带 chunk_id 时按需拉取完整切片（不预加载）。
             if citation.chunk_id and settings is not None:
-                preview_key = f"{key_prefix}-{index}-preview"
+                # key 必须含 chunk_id：同一消息序号/引用序号在不同会话中会
+                # 指向不同切片，否则切换会话后会展示上一会话缓存的原文。
+                preview_key = f"{key_prefix}-{citation.chunk_id}-preview"
                 if st.button("加载完整原文", key=f"{preview_key}-btn"):
                     status, payload = api_request(
                         settings,
@@ -74,7 +76,12 @@ def _render_citation(
                     else:
                         st.error(api_error_message(payload))
                 preview = st.session_state.get(preview_key)
-                if isinstance(preview, dict) and preview.get("text"):
+                if (
+                    isinstance(preview, dict)
+                    and preview.get("chunk_id") == citation.chunk_id
+                    and preview.get("doc_id") == citation.doc_id
+                    and preview.get("text")
+                ):
                     st.caption(
                         f"完整切片 · seq={preview.get('seq')} · "
                         f"page={preview.get('page')}"

@@ -229,6 +229,7 @@ def _build_index(
         api_key=settings.meili_master_key,
         index_uid=settings.meili_index,
         timeout=settings.meili_timeout,
+        search_timeout=settings.meili_search_timeout,
     )
     return DistributedIndex(
         store=store,

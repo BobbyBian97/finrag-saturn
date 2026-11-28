@@ -363,6 +363,59 @@ def login_limited_api(tmp_path):
     container.store.close()
 
 
+def test_cookie_duplicate_and_quoted_uses_starlette_semantics(limited_api) -> None:
+    """同名/带引号 Cookie 必须按 Starlette 解析结果计入用户桶，不能绕过。"""
+    client, _ = limited_api
+    token = _login_token(client)
+    client.cookies.jar.clear()
+    cookie = {"Cookie": f'finrag_session=bogus; finrag_session="{token}"'}
+    for _ in range(3):
+        assert client.get("/api/v1/auth/me", headers=cookie).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=cookie).status_code == 429
+
+
+def test_invalid_cookie_counts_anonymous_quota(limited_api) -> None:
+    """无效 Cookie 不能成为绕过匿名问答配额的通道。"""
+    client, _ = limited_api
+    cookie = {"Cookie": "finrag_session=not-a-valid-token"}
+    for _ in range(2):
+        response = client.post(
+            "/api/v1/qa/ask", json={"question": ""}, headers=cookie
+        )
+        assert response.status_code in {200, 401}
+    assert (
+        client.post("/api/v1/qa/ask", json={"question": ""}, headers=cookie)
+        .status_code
+        == 429
+    )
+
+
+def test_prod_identity_header_is_rate_limited(tmp_path) -> None:
+    """prod 伪造身份头必 403，但不能免限流形成审计洪泛。"""
+    settings = _settings(
+        tmp_path, env="prod", rate_limit_anonymous_qpm=2
+    )
+    app, container = _make_app(settings)
+    try:
+        with TestClient(app) as client:
+            headers = {"X-FinRAG-User": "admin"}
+            for _ in range(2):
+                assert (
+                    client.post(
+                        "/api/v1/qa/ask", json={"question": ""}, headers=headers
+                    ).status_code
+                    == 403
+                )
+            assert (
+                client.post(
+                    "/api/v1/qa/ask", json={"question": ""}, headers=headers
+                ).status_code
+                == 429
+            )
+    finally:
+        container.store.close()
+
+
 def test_login_endpoint_rate_limited_per_ip(login_limited_api) -> None:
     client, _ = login_limited_api
     bad = {"username": "admin", "password": "wrong-password"}

@@ -149,7 +149,8 @@ class CorpusService:
         if unknown:
             raise ValidationError(
                 "仅支持更新 effective_date / expiry_date；"
-                "数据分级/标题变更请重新接入（版本 +1）"
+                "数据分级/标题变更当前需以新文档重新接入"
+                "（同源重提会保留原分级，不能用于改级）"
             )
         applied: dict[str, Any] = {}
         for key in allowed:
@@ -169,15 +170,28 @@ class CorpusService:
         end = parse_iso_date(doc.expiry_date)
         if start is not None and end is not None and start > end:
             raise ValidationError("effective_date 不得晚于 expiry_date")
-        self.store.save_document(doc)
+        # 只更新日期列：save_document 是 UPSERT，会整行覆盖 version/status，
+        # 与并发删除/重接入竞态时可能复活已删文档或回滚版本。
+        updater = getattr(self.store, "update_document_dates", None)
+        if updater is None:  # pragma: no cover - 两个正式 store 均实现
+            raise ValidationError("当前存储后端不支持日期更新")
+        if not updater(
+            document_id,
+            effective_date=doc.effective_date,
+            expiry_date=doc.expiry_date,
+        ):
+            raise NotFoundError(f"文档不存在：{document_id}")
+        fresh = self.store.get_document(document_id)
+        if fresh is None:
+            raise NotFoundError(f"文档不存在：{document_id}")
         if self._audit is not None:
             self._audit.record(
                 user_id=user_id,
                 action=AuditAction.DOC_UPDATE,
                 resource=document_id,
-                detail={"changes": applied, "corpus_id": doc.corpus_id},
+                detail={"changes": applied, "corpus_id": fresh.corpus_id},
             )
-        return self._view(doc)
+        return self._view(fresh)
 
     def delete_document(self, document_id: str, *, user_id: str = "system") -> None:
         """删除文档行、切片与统计，随后释放孤立文件并写审计（删除是最终态）。

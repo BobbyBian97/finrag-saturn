@@ -352,6 +352,23 @@ def _unicode_variants(real: str) -> list[str]:
     ]
 
 
+def test_totp_verify_keeps_operating_session_not_newest(api) -> None:
+    """绑定 MFA 应保留当前操作会话，而不是按 rowid 保留最新登录。"""
+    client, _ = api
+    operating = _token(client, "admin")  # 先登录（旧）
+    newer = _token(client, "admin")  # 后登录（新）
+    secret = client.post(
+        "/api/v1/auth/totp/enroll", headers=_auth(operating)
+    ).json()["secret"]
+    assert client.post(
+        "/api/v1/auth/totp/verify",
+        json={"code": _live_code(secret)},
+        headers=_auth(operating),
+    ).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=_auth(operating)).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=_auth(newer)).status_code == 401
+
+
 def test_cli_reset_totp_clears_binding_and_sessions(api) -> None:
     """验证器丢失时的运维通道：CLI 清除绑定并吊销全部会话。"""
     client, container = api

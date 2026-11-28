@@ -658,6 +658,86 @@ def test_assemble_drops_expired_document_hits() -> None:
     assert idx.search_bm25("q", top_k=5, access=access)
 
 
+def test_meili_filter_for_spec_nests_or_correctly() -> None:
+    """Meili 顶层数组是 AND、内层数组是 OR：多 grant 必须放进同一内层。"""
+    from finrag_saturn.adapters.stores.index_common import AccessSpec
+    from finrag_saturn.adapters.stores.meili_index import meili_filter_for_spec
+
+    spec = AccessSpec((("a", "internal"), ("b", "sensitive")))
+    assert meili_filter_for_spec(spec) == [
+        [
+            'corpus_id IN ["a"] AND data_level IN ["internal"]',
+            'corpus_id IN ["b"] AND data_level IN ["sensitive"]',
+        ]
+    ]
+    wildcard = AccessSpec(((None, "public"), (None, "internal")))
+    assert meili_filter_for_spec(wildcard) == [
+        ['data_level IN ["public"]', 'data_level IN ["internal"]']
+    ]
+
+
+def test_meili_search_uses_short_timeout(monkeypatch) -> None:
+    """检索客户端与任务等待客户端使用独立超时，避免热路径被 1200s 拖死。"""
+    pytest.importorskip("meilisearch")
+    captured: list[int] = []
+
+    class MockClient:
+        def __init__(self, url, api_key=None, timeout=None) -> None:
+            self.timeout = timeout
+            captured.append(timeout)
+
+        def version(self):
+            return "mocked"
+
+    monkeypatch.setattr("meilisearch.Client", MockClient)
+    from finrag_saturn.adapters.stores.meili_index import MeiliIndex
+
+    idx = MeiliIndex(
+        url="http://mocked",
+        api_key="",
+        index_uid="finrag_x",
+        timeout=1200,
+        search_timeout=7,
+    )
+    assert captured == [1200, 7]
+    assert idx._search_timeout == 7
+
+
+def test_assemble_refills_when_expired_hits_dominate() -> None:
+    """有效期后置过滤耗尽前 3 倍取样时，应扩大取样而不是直接拒答。"""
+    store = FakeStore()
+    meili = FakeKeywordEngine()
+    scripted: list[tuple[str, float]] = []
+    for index in range(6):
+        doc_id = f"expired-{index}"
+        doc = _doc(doc_id)
+        doc.expiry_date = "2000-01-01"
+        store.documents[doc_id] = doc
+        chunk_id = f"c{index}"
+        store.rows[chunk_id] = (
+            _chunk(chunk_id, doc_id),
+            "research",
+            "internal",
+            1,
+        )
+        scripted.append((chunk_id, 1.0 - index * 0.01))
+    valid = _doc("valid")
+    store.documents["valid"] = valid
+    store.rows["c-valid"] = (
+        _chunk("c-valid", "valid"),
+        "research",
+        "internal",
+        1,
+    )
+    scripted.append(("c-valid", 0.5))
+    meili.scripted = scripted
+    idx = _build(store=store, meili=meili)
+    hits = idx.search_bm25(
+        "q", top_k=2, access=_access({"research"}, {DataLevel.INTERNAL})
+    )
+    assert [hit.chunk.id for hit in hits] == ["c-valid"]
+
+
 def test_access_filter_spec_semantics() -> None:
     assert access_filter_spec(_access(set(), {DataLevel.PUBLIC})) is None
     assert access_filter_spec(_access({"a"}, set())) is None

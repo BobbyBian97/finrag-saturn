@@ -65,29 +65,47 @@ chmod 700 "$FINRAG_DIR/tunnel"
 # .env 若直接把 \r、注释或引号带进 DSN/app.env，会造成数据库名带 \r、
 # podman --env-file 解析失败等只在部署时暴露的问题。
 normalize_env() {
-    sed -e 's/\r$//' "$1" \
-        | sed -E 's/(^|[[:space:]])#.*$/\1/' \
-        | awk '
-            BEGIN { sq = sprintf("%c", 39) }
-            /^[[:space:]]*$/ { next }
-            {
-                line=$0
-                sub(/^[[:space:]]*export[[:space:]]+/, "", line)
-                if (line !~ /^[A-Za-z_][A-Za-z0-9_]*=/) next
-                eq=index(line,"=")
-                key=substr(line,1,eq-1)
-                val=substr(line,eq+1)
-                sub(/^[[:space:]]+/,"",val); sub(/[[:space:]]+$/,"",val)
-                if ((val ~ /^".*"$/) || (val ~ ("^" sq ".*" sq "$"))) \
-                    val=substr(val,2,length(val)-2)
-                print key "=" val
-            }'
+    # 单遍字符扫描：只在引号外把 " #" 当注释，避免 "S3cret #1" 被截断；
+    # 同时处理 CRLF、export 前缀、值两端引号与未闭合引号（直接失败）。
+    awk '
+        BEGIN { sq = sprintf("%c", 39) }
+        {
+            line=$0
+            sub(/\r$/, "", line)
+            sub(/^[[:space:]]*export[[:space:]]+/, "", line)
+            if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*#/) next
+            if (line !~ /^[A-Za-z_][A-Za-z0-9_]*=/) next
+            eq=index(line,"=")
+            key=substr(line,1,eq-1)
+            val=substr(line,eq+1)
+            out=""; quote=""
+            for (i=1; i<=length(val); i++) {
+                c=substr(val,i,1)
+                if (quote != "") {
+                    out=out c
+                    if (c==quote) quote=""
+                    continue
+                }
+                if (c=="\"" || c==sq) { quote=c; out=out c; continue }
+                if (c=="#" && (i==1 || substr(val,i-1,1) ~ /[[:space:]]/)) break
+                out=out c
+            }
+            if (quote != "") {
+                print "unbalanced quote in " key > "/dev/stderr"
+                exit 1
+            }
+            sub(/^[[:space:]]+/,"",out); sub(/[[:space:]]+$/,"",out)
+            if ((out ~ /^".*"$/) || (out ~ ("^" sq ".*" sq "$"))) \
+                out=substr(out,2,length(out)-2)
+            print key "=" out
+        }' "$1"
 }
 
 app_env_tmp="$(mktemp)"
 normalized_env="$(mktemp)"
 trap 'rm -f "$app_env_tmp" "$normalized_env"' EXIT
-normalize_env "$CONFIG_ENV" > "$normalized_env"
+normalize_env "$CONFIG_ENV" > "$normalized_env" \
+    || die "cannot normalize $CONFIG_ENV (unbalanced quotes?)"
 
 pg_dsn="$(sed -n 's/^FINRAG_PG_DSN=//p' "$normalized_env" | head -n1)"
 [ -n "$pg_dsn" ] || die "FINRAG_PG_DSN missing in $CONFIG_ENV"

@@ -207,6 +207,7 @@ class ArqIngestRunner:
             JobStatus.queued,
             JobStatus.deferred,
             JobStatus.in_progress,
+            JobStatus.complete,
         }
 
     def recover(self) -> list[str]:
@@ -241,6 +242,14 @@ class ArqIngestRunner:
                     logger.info(
                         "启动恢复：跳过仍在队列/执行的文档：%s", doc.id
                     )
+                    continue
+                # 列表快照可能已过期：worker 可能恰在快照后完成并删除 job key
+                # （keep_result=0），必须先重读行，终态行绝不能判为中断。
+                current = self.store.get_document(doc.id)
+                if current is None:
+                    missing += 1
+                    continue
+                if current.parse_status in _TERMINAL_STATES:
                     continue
                 outcome = self.ingest.resolve_interrupted(doc.id)
                 if outcome == "restored":

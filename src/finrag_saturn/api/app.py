@@ -213,6 +213,7 @@ def create_app(
         anon_qpm=settings.rate_limit_anonymous_qpm,
         login_per_min=settings.rate_limit_login_per_min,
         anon_paths=("/api/v1/qa/ask", "/api/v1/qa/stream"),
+        identity_header_enabled=settings.env != "prod",
         # /metrics 供 Prometheus 回环采集：与 /healthz 同样免限流（无鉴权只读）。
         exempt_paths=("/healthz", "/metrics"),
         trust_proxy=settings.trust_proxy,

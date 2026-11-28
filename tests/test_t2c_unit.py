@@ -664,6 +664,44 @@ def test_recover_skips_document_with_live_job() -> None:
         runner.shutdown()
 
 
+def test_recover_skips_rows_that_became_terminal() -> None:
+    """worker 在列表快照后完成：重读终态行不得再判为中断。"""
+    store = FakeStore()
+    stale = Document(
+        id="finished-doc",
+        corpus_id="research",
+        title="已完成",
+        source_uri="s/finished.txt",
+        format="txt",
+        parse_status=ParseStatus.PARSING,
+    )
+    finished = Document(
+        id="finished-doc",
+        corpus_id="research",
+        title="已完成",
+        source_uri="s/finished.txt",
+        format="txt",
+        parse_status=ParseStatus.INDEXED,
+        version=2,
+    )
+    store.docs[finished.id] = finished
+
+    class _StaleListingStore(FakeStore):
+        def list_documents(self, *, corpus_id: str | None = None):
+            return [stale]
+
+    store = _StaleListingStore()
+    store.docs[finished.id] = finished
+    ingest = FakeIngest(store)
+    runner, _ = _runner(store, ingest)
+    try:
+        assert runner.recover() == []
+        assert ingest.resolved == []
+        assert store.docs[finished.id].parse_status is ParseStatus.INDEXED
+    finally:
+        runner.shutdown()
+
+
 def test_recover_survives_valkey_failure_for_pending(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

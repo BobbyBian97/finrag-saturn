@@ -255,6 +255,22 @@ class PgStore:
             ),
         )
 
+    def update_document_dates(
+        self,
+        document_id: str,
+        *,
+        effective_date: str | None,
+        expiry_date: str | None,
+    ) -> bool:
+        """只更新日期列（不触碰 version/status/meta），不存在返回 False。"""
+        return bool(
+            self._execute(
+                "UPDATE documents SET effective_date=%s, expiry_date=%s "
+                "WHERE id=%s",
+                (effective_date, expiry_date, document_id),
+            )
+        )
+
     def update_document_if_exists(self, doc: Document) -> bool:
         """仅更新已存在文档行；不存在返回 False，绝不插入（防已删文档复活）。"""
         return (
@@ -1098,6 +1114,15 @@ class PgStore:
             "(SELECT token_hash FROM auth_sessions WHERE user_id = %s "
             "ORDER BY seq DESC LIMIT %s)",
             (user_id, user_id, max(keep, 0)),
+        )
+
+    def prune_user_auth_sessions_except(
+        self, user_id: str, token_hash: str
+    ) -> int:
+        """吊销该用户除指定会话外的全部会话（MFA 绑定保留当前会话）。"""
+        return self._execute(
+            "DELETE FROM auth_sessions WHERE user_id = %s AND token_hash != %s",
+            (user_id, token_hash),
         )
 
     def prune_auth_sessions(

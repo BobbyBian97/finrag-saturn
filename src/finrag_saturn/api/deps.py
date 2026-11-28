@@ -30,6 +30,7 @@ import threading
 from dataclasses import dataclass
 
 from fastapi import Depends, Header, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 from finrag_saturn.bootstrap import Container, build_container
 from finrag_saturn.config import Settings
@@ -259,7 +260,8 @@ async def get_current_user(
         if user.role not in QA_LOGIN_ROLES:
             # 账号跨端隔离：三员令牌即使有效也不得用于问答端（反向见
             # get_management_user）；dev 身份头回退不受影响（无令牌）。
-            record_auth_deny(
+            await run_in_threadpool(
+                record_auth_deny,
                 container,
                 user_id=user.id,
                 role=user.role,
@@ -272,7 +274,8 @@ async def get_current_user(
     if container.settings.env == "prod":
         if x_finrag_user is not None:
             # 身份头仅开发环境可用；prod 携带即拒绝（fail-closed）。
-            record_auth_deny(
+            await run_in_threadpool(
+                record_auth_deny,
                 container,
                 user_id=ANONYMOUS_ROLE,
                 role=ANONYMOUS_ROLE,

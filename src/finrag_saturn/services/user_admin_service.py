@@ -506,6 +506,17 @@ class UserAdminService:
         user_agent: str = "",
     ) -> UserProfile:
         target = self._get_user(user_id)
+        # 解锁同样是账号生命周期操作：secadmin 不得解锁特权账号，
+        # 否则可反复清除策略施加的登录锁定。
+        self._ensure_role_manageable(
+            actor,
+            target.role,
+            AuditAction.ACCOUNT_UNLOCK,
+            target.username,
+            trusted=False,
+            ip=ip,
+            user_agent=user_agent,
+        )
         self.store.update_user_security(
             target.id, failed_attempts=0, locked_until=None
         )

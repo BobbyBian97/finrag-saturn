@@ -21,6 +21,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
+from http.cookies import CookieError, SimpleCookie
 from math import ceil
 from typing import Any
 
@@ -133,6 +134,7 @@ class RateLimitMiddleware:
         anon_qpm: int,
         login_per_min: int,
         anon_paths: Iterable[str],
+        identity_header_enabled: bool = True,
         login_path: str = "/api/v1/auth/login",
         api_prefix: str = "/api/v1/",
         exempt_paths: Iterable[str] = ("/healthz",),
@@ -145,6 +147,7 @@ class RateLimitMiddleware:
         self.api_prefix = api_prefix
         self.exempt_paths = frozenset(exempt_paths)
         self.anon_paths = frozenset(anon_paths)
+        self.identity_header_enabled = identity_header_enabled
         self.login_path = login_path
         self.trust_proxy = trust_proxy
         self.container_provider = container_provider
@@ -179,11 +182,16 @@ class RateLimitMiddleware:
         raw = headers.get("cookie")
         if not raw:
             return None
-        for part in raw.split(";"):
-            name, sep, value = part.strip().partition("=")
-            if sep and name == SESSION_COOKIE_NAME and value:
-                return value
-        return None
+        # 必须用 Starlette 同款 SimpleCookie 解析：它能正确处理引号与
+        # 同名 Cookie（后者覆盖前者）；手写 split 会把带引号的值/首个
+        # 重复值拿去鉴权，与依赖层解析结果不一致，从而绕过用户配额。
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+        except CookieError:
+            return None
+        morsel = jar.get(SESSION_COOKIE_NAME)
+        return morsel.value if morsel is not None and morsel.value else None
 
     def _identity_token(self, headers: dict[str, str]) -> str | None:
         """返回请求携带的身份令牌。
@@ -270,7 +278,14 @@ class RateLimitMiddleware:
                 return
             user_id = self._bearer_user_id(scope, token)
             if user_id is None:
-                # 无效 Bearer：依赖层会 401，不占任何预算。
+                # 无效令牌不能成为绕过限流的通道：匿名入口仍按 IP 计配额
+                # （管理端点由依赖层 401，不触达昂贵检索/生成）。
+                if path in self.anon_paths:
+                    ip = self._client_ip(scope, headers)
+                    allowed, retry_after = self._anonymous.allow(f"ip:{ip}", now)
+                    if not allowed:
+                        await self._reject(scope, receive, send, retry_after)
+                        return
                 await self.app(scope, receive, send)
                 return
             allowed, retry_after = self._users.allow(f"user:{user_id}", now)
@@ -281,7 +296,17 @@ class RateLimitMiddleware:
             return
 
         if headers.get("x-finrag-user"):
-            # dev 旧身份头协议：prod 会被依赖层 403；为保持 dev e2e 兼容不计数。
+            if self.identity_header_enabled:
+                # dev 旧身份头协议：为保持 dev e2e 兼容不计数。
+                await self.app(scope, receive, send)
+                return
+            # prod：该头必被依赖层 403。若完全免限流，攻击者可用它低成本
+            # 洪泛 403 并触发审计写入；因此按匿名 IP 配额计数。
+            ip = self._client_ip(scope, headers)
+            allowed, retry_after = self._anonymous.allow(f"ip:{ip}", now)
+            if not allowed:
+                await self._reject(scope, receive, send, retry_after)
+                return
             await self.app(scope, receive, send)
             return
 

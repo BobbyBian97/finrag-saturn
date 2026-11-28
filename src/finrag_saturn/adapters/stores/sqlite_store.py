@@ -389,6 +389,20 @@ class SqliteStore:
             ),
         )
 
+    def update_document_dates(
+        self,
+        document_id: str,
+        *,
+        effective_date: str | None,
+        expiry_date: str | None,
+    ) -> bool:
+        """只更新日期列（不触碰 version/status/meta），不存在返回 False。"""
+        cur = self._execute(
+            "UPDATE documents SET effective_date=?, expiry_date=? WHERE id=?",
+            (effective_date, expiry_date, document_id),
+        )
+        return bool(cur.rowcount and cur.rowcount > 0)
+
     def update_document_if_exists(self, doc: Document) -> bool:
         """仅更新已存在文档行；不存在返回 False，绝不插入（防止已删文档复活）。
 
@@ -1155,6 +1169,16 @@ class SqliteStore:
             "(SELECT token_hash FROM auth_sessions WHERE user_id = ? "
             "ORDER BY rowid DESC LIMIT ?)",
             (user_id, user_id, max(keep, 0)),
+        )
+        return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+    def prune_user_auth_sessions_except(
+        self, user_id: str, token_hash: str
+    ) -> int:
+        """吊销该用户除指定会话外的全部会话（MFA 绑定保留当前会话）。"""
+        cur = self._execute(
+            "DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?",
+            (user_id, token_hash),
         )
         return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 

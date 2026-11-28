@@ -301,11 +301,19 @@ class DistributedIndex:
     ) -> list[RetrievalHit]:
         if access_filter_spec(access) is None:
             return []
-        engine_hits = self.meili.search(
-            query, top_k=max(top_k, 1) * _OVERSAMPLE, access=access
-        )
-        # BM25 原始分无界，不参与拒答阈值：raw_score=None、raw_route=""（T0-2）。
-        hits = self._assemble(engine_hits, route="bm25")
+        # 有效期是 PG 侧后置过滤：若前若干名全是过期/未生效文档，需要向
+        # 引擎扩大取样重试，否则合法文档排在第 16 名时会被误判为无依据。
+        requested = max(top_k, 1) * _OVERSAMPLE
+        hits: list[RetrievalHit] = []
+        for _ in range(4):
+            engine_hits = self.meili.search(
+                query, top_k=requested, access=access
+            )
+            # BM25 原始分无界，不参与拒答阈值：raw_score=None（T0-2）。
+            hits = self._assemble(engine_hits, route="bm25")
+            if len(hits) >= top_k or len(engine_hits) < requested:
+                break
+            requested *= 3
         return hits[:top_k]
 
     def search_vector(
@@ -313,12 +321,20 @@ class DistributedIndex:
     ) -> list[RetrievalHit]:
         if access_filter_spec(access) is None:
             return []
-        engine_hits = self.qdrant.search(
-            query_vector, top_k=max(top_k, 1) * _OVERSAMPLE, access=access
-        )
-        # score 即余弦相似度（有界 [-1, 1]）：原始分写入 raw_score/raw_route，
-        # 供拒答阈值判定（T0-2）。
-        hits = self._assemble(engine_hits, route="vector", raw_route="vector")
+        requested = max(top_k, 1) * _OVERSAMPLE
+        hits: list[RetrievalHit] = []
+        for _ in range(4):
+            engine_hits = self.qdrant.search(
+                query_vector, top_k=requested, access=access
+            )
+            # score 即余弦相似度（有界 [-1, 1]）：原始分写入 raw_score/raw_route，
+            # 供拒答阈值判定（T0-2）。
+            hits = self._assemble(
+                engine_hits, route="vector", raw_route="vector"
+            )
+            if len(hits) >= top_k or len(engine_hits) < requested:
+                break
+            requested *= 3
         return hits[:top_k]
 
     def _assemble(

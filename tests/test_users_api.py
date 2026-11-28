@@ -229,6 +229,22 @@ def test_secadmin_cannot_modify_or_reset_privileged_accounts(api) -> None:
         assert container.store.get_user_by_id(target.id).role == role
 
 
+def test_secadmin_cannot_unlock_privileged_account(api) -> None:
+    client, container = api
+    token = _token(client, "sec1")
+    sys1 = container.store.get_user_by_username("sys1")
+    future = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    container.store.update_user_security(
+        sys1.id, failed_attempts=5, locked_until=future
+    )
+    response = client.post(
+        f"/api/v1/users/{sys1.id}/unlock", headers=_auth(token)
+    )
+    assert response.status_code == 403
+    security = container.store.get_user_security(sys1.id)
+    assert security["locked_until"] is not None
+
+
 def test_last_enabled_sysadmin_protected(api) -> None:
     """CLI 可信通道也不得禁用/降级最后一个启用 sysadmin。"""
     _, container = api
@@ -312,7 +328,7 @@ def test_secadmin_cannot_escalate_to_sysadmin(api) -> None:
 
 def test_unlock_user(api) -> None:
     client, container = api
-    victim = _seed_user(container, "victim", "sysadmin")
+    victim = _seed_user(container, "victim", "analyst")
     future = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
     container.store.update_user_security(
         victim.id, failed_attempts=5, locked_until=future
@@ -326,7 +342,7 @@ def test_unlock_user(api) -> None:
     assert response.json()["locked"] is False
     security = container.store.get_user_security(victim.id)
     assert security["failed_attempts"] == 0 and security["locked_until"] is None
-    assert _login(client, "victim").status_code == 200
+    assert _login(client, "victim", client_type="qa").status_code == 200
     assert _events(container, AuditAction.ACCOUNT_UNLOCK)[0].detail["username"] == "victim"
 
 
