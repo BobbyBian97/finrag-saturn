@@ -102,7 +102,7 @@ def _assert_sensitive_cleared(st: _FakeSt) -> None:
 def ui(monkeypatch: pytest.MonkeyPatch) -> tuple[_FakeSt, _FakeApi, Settings]:
     st = _FakeSt()
     api = _FakeApi()
-    settings = Settings(env="test", storage_backend="local")
+    settings = Settings(env="dev", storage_backend="local")
     monkeypatch.setattr(admin_app, "st", st)
     monkeypatch.setattr(admin_app, "api_request", api)
     return st, api, settings

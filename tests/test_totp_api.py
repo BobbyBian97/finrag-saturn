@@ -39,7 +39,7 @@ def _make_api(tmp_path, *, totp_enable: bool = True):
     settings = Settings(
         db_path=str(tmp_path / "finrag.db"),
         data_dir=str(tmp_path / "data"),
-        env="test",
+        env="dev",
         embedding_enable=False,
         rerank_enable=False,
         api_key="test",
@@ -352,6 +352,46 @@ def _unicode_variants(real: str) -> list[str]:
     ]
 
 
+def test_cli_reset_totp_clears_binding_and_sessions(api) -> None:
+    """验证器丢失时的运维通道：CLI 清除绑定并吊销全部会话。"""
+    client, container = api
+    token = _token(client, "admin")
+    secret = client.post(
+        "/api/v1/auth/totp/enroll", headers=_auth(token)
+    ).json()["secret"]
+    assert client.post(
+        "/api/v1/auth/totp/verify",
+        json={"code": _live_code(secret)},
+        headers=_auth(token),
+    ).status_code == 200
+    assert container.store.get_user_totp("admin")["totp_enabled"] is True
+
+    container.users.reset_totp(
+        "admin", actor=User(id="cli", username="cli", role="secadmin")
+    )
+    totp = container.store.get_user_totp("admin")
+    assert totp["totp_enabled"] is False and totp["totp_secret"] is None
+    assert client.get("/api/v1/auth/me", headers=_auth(token)).status_code == 401
+
+
+def test_totp_verify_revokes_older_sessions(api) -> None:
+    """MFA 绑定完成即吊销其它旧会话：被盗会话不能继续有效。"""
+    client, _ = api
+    older = _token(client, "admin")
+    current = _token(client, "admin")
+    secret = client.post(
+        "/api/v1/auth/totp/enroll", headers=_auth(current)
+    ).json()["secret"]
+    verified = client.post(
+        "/api/v1/auth/totp/verify",
+        json={"code": _live_code(secret)},
+        headers=_auth(current),
+    )
+    assert verified.status_code == 200
+    assert client.get("/api/v1/auth/me", headers=_auth(older)).status_code == 401
+    assert client.get("/api/v1/auth/me", headers=_auth(current)).status_code == 200
+
+
 def test_totp_api_unicode_codes_always_401_never_500(api) -> None:
     """全角/Unicode-Nd 数字、上标、混排、超长输入：三个入口均 401 无 500。
 
@@ -384,10 +424,10 @@ def test_totp_api_unicode_codes_always_401_never_500(api) -> None:
     )
     assert emoji.status_code == 200, emoji.text
     assert container.store.get_user_security("sec1")["failed_attempts"] == 0
-    # 超长（1e6 字符，全角）同样不抛异常：按无效码 401。
+    # 超长（20 万全角字符 ≈600KB，低于 1MiB 请求体门）同样不抛异常：按无效码 401。
     overlong = client.post(
         "/api/v1/auth/totp/verify",
-        json={"code": "１" * 10**6},
+        json={"code": "１" * 200_000},
         headers=_auth(sec_token),
     )
     assert overlong.status_code == 401

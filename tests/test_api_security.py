@@ -34,7 +34,7 @@ class FakeChat:
         return "ok"
 
 
-def _settings(tmp_path, *, env: str = "test", **overrides) -> Settings:
+def _settings(tmp_path, *, env: str = "dev", **overrides) -> Settings:
     # 3a：prod 档必须持 TOTP 加密主密钥（Settings 校验 fail-closed）。
     if env == "prod":
         overrides.setdefault("totp_enc_key", _TEST_TOTP_ENC_KEY)
@@ -284,6 +284,93 @@ def test_bearer_user_bucket_returns_429_with_retry_after(limited_api) -> None:
         client.get("/api/v1/auth/me", headers=_bearer(other.json()["token"])).status_code
         == 200
     )
+
+
+def _chunked_body(total: int = 4096, chunk: int = 512):
+    sent = 0
+    while sent < total:
+        yield b"x" * min(chunk, total - sent)
+        sent += chunk
+
+
+def test_chunked_json_body_over_limit_rejected_before_auth(tmp_path) -> None:
+    settings = _settings(tmp_path, max_request_bytes=1024)
+    app, container = _make_app(settings)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/auth/login",
+                content=_chunked_body(),
+                headers={"Content-Type": "application/json"},
+            )
+        assert response.status_code == 413
+        assert response.json()["code"] == "RequestTooLargeError"
+    finally:
+        container.store.close()
+
+
+def test_content_length_json_body_over_limit_rejected(tmp_path) -> None:
+    settings = _settings(tmp_path, max_request_bytes=1024)
+    app, container = _make_app(settings)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/auth/login",
+                content=b"{" + b"x" * 2048 + b"}",
+                headers={"Content-Type": "application/json"},
+            )
+        assert response.status_code == 413
+        assert response.json()["code"] == "RequestTooLargeError"
+    finally:
+        container.store.close()
+
+
+def test_chunked_upload_over_limit_rejected_before_parse(tmp_path) -> None:
+    settings = _settings(tmp_path, max_upload_bytes=1024)
+    app, container = _make_app(settings)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v1/files",
+                content=_chunked_body(),
+                headers={"Content-Type": "multipart/form-data; boundary=x"},
+            )
+        assert response.status_code == 413
+        assert response.json()["code"] == "FileTooLargeError"
+    finally:
+        container.store.close()
+
+
+def test_cookie_only_requests_use_user_bucket(limited_api) -> None:
+    client, _ = limited_api
+    token = _login_token(client)
+    client.cookies.jar.clear()
+    cookie = {"Cookie": f"{SESSION_COOKIE_NAME}={token}"}
+    for _ in range(3):
+        assert client.get("/api/v1/auth/me", headers=cookie).status_code == 200
+    fourth = client.get("/api/v1/auth/me", headers=cookie)
+    assert fourth.status_code == 429
+    assert int(fourth.headers["retry-after"]) >= 1
+
+
+@pytest.fixture()
+def login_limited_api(tmp_path):
+    """登录端点小阈值：2 次/分/IP。"""
+    settings = _settings(tmp_path, rate_limit_login_per_min=2)
+    app, container = _make_app(settings)
+    with TestClient(app) as client:
+        yield client, container
+    container.store.close()
+
+
+def test_login_endpoint_rate_limited_per_ip(login_limited_api) -> None:
+    client, _ = login_limited_api
+    bad = {"username": "admin", "password": "wrong-password"}
+    for _ in range(2):
+        assert client.post("/api/v1/auth/login", json=bad).status_code == 401
+    third = client.post("/api/v1/auth/login", json=bad)
+    assert third.status_code == 429
+    assert int(third.headers["retry-after"]) >= 1
 
 
 def test_anonymous_bucket_limits_only_qa_ask(limited_api) -> None:

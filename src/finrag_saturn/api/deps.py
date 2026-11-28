@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import dataclass
 
@@ -33,6 +34,7 @@ from fastapi import Depends, Header, HTTPException, Request
 from finrag_saturn.bootstrap import Container, build_container
 from finrag_saturn.config import Settings
 from finrag_saturn.core.exceptions import AuthenticationError, PermissionDeniedError
+from finrag_saturn.core.security.audit import AuditAction, AuditService
 from finrag_saturn.services.auth_service import (
     ADMIN_LOGIN_ROLES,
     QA_LOGIN_ROLES,
@@ -51,6 +53,31 @@ ANONYMOUS_ROLE = "anonymous"
 
 # 会话归属豁免：sysadmin 可跨用户管理会话（三权分立下的运维通道）。
 SESSION_OWNER_EXEMPT_ROLE = "sysadmin"
+
+
+def record_auth_deny(
+    container: Container,
+    *,
+    user_id: str,
+    role: str,
+    reason: str,
+    path: str = "",
+) -> None:
+    """依赖层 403/401 也写入 AUTH_DENY（与 authorizer 口径一致）。
+
+    依赖层此前直接抛 HTTPException，导致角色跨端、prod 身份头伪造等
+    拒绝没有审计痕迹；审计写入失败不得掩盖原始拒绝。
+    """
+    try:
+        AuditService(container.store).record(
+            user_id=user_id or "unknown",
+            action=AuditAction.AUTH_DENY,
+            resource="auth",
+            detail={"reason": reason, "role": role, "path": path},
+            outcome="denied",
+        )
+    except Exception:  # noqa: BLE001 - 审计失败不改变拒绝语义
+        logging.getLogger(__name__).exception("写入 AUTH_DENY 审计失败")
 
 
 def ensure_session_owner(container: Container, session_id: str, user: User) -> None:
@@ -80,7 +107,12 @@ def get_container() -> Container:
         container = _container
         if container is None:
             container = build_container()
-            container.ingest_runner.recover()
+            try:
+                container.ingest_runner.recover()
+            except Exception:  # noqa: BLE001 - 恢复失败不得阻断服务启动
+                logging.getLogger(__name__).exception(
+                    "启动恢复失败；服务继续启动，未恢复任务待下次重启重试"
+                )
             _container = container
     return container
 
@@ -143,20 +175,36 @@ def get_auth_context(
 
 def get_full_auth_context(
     context: AuthContext = Depends(get_auth_context),
+    container: Container = Depends(get_container),
 ) -> AuthContext:
     """仅接受完整权限会话（password_change 会话只能改密/登出）。"""
     if context.scope != SCOPE_FULL:
+        record_auth_deny(
+            container,
+            user_id=context.user.id,
+            role=context.user.role,
+            reason="password_change_scope_denied",
+        )
         raise HTTPException(status_code=403, detail="当前会话仅允许修改密码")
     return context
 
 
-def get_management_user(context: AuthContext = Depends(get_full_auth_context)) -> User:
+def get_management_user(
+    context: AuthContext = Depends(get_full_auth_context),
+    container: Container = Depends(get_container),
+) -> User:
     """管理端端点当前用户：仅接受 Bearer 完整会话，拒绝请求头伪造身份。
 
     账号跨端隔离：仅三员（sysadmin/secadmin/auditor）可访问管理端业务端点；
     问答端账号（analyst/guest）即使持有效完整令牌也 403。
     """
     if context.user.role not in ADMIN_LOGIN_ROLES:
+        record_auth_deny(
+            container,
+            user_id=context.user.id,
+            role=context.user.role,
+            reason="management_role_denied",
+        )
         raise HTTPException(status_code=403, detail="该账号角色不允许访问管理端")
     return context.user
 
@@ -211,12 +259,26 @@ async def get_current_user(
         if user.role not in QA_LOGIN_ROLES:
             # 账号跨端隔离：三员令牌即使有效也不得用于问答端（反向见
             # get_management_user）；dev 身份头回退不受影响（无令牌）。
+            record_auth_deny(
+                container,
+                user_id=user.id,
+                role=user.role,
+                reason="qa_role_denied",
+                path=request.url.path,
+            )
             raise HTTPException(status_code=403, detail="该账号角色不允许访问问答端")
         return user
 
     if container.settings.env == "prod":
         if x_finrag_user is not None:
             # 身份头仅开发环境可用；prod 携带即拒绝（fail-closed）。
+            record_auth_deny(
+                container,
+                user_id=ANONYMOUS_ROLE,
+                role=ANONYMOUS_ROLE,
+                reason="prod_identity_header_denied",
+                path=request.url.path,
+            )
             raise HTTPException(
                 status_code=403, detail="身份请求头仅开发环境可用，请登录后访问"
             )

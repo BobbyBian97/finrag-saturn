@@ -659,6 +659,9 @@ class AuthService:
         # 成功清零失败计数（复用登录成功语义；不动 last_login_at——
         # verify 不是登录）。
         self.store.reset_login_failure(user.id)
+        # MFA 绑定完成即刻吊销其它旧会话：绑定前被盗的会话不能因启用
+        # TOTP 而继续有效；保留最近一次登录（当前操作会话）。
+        self.store.prune_user_auth_sessions(user.id, keep=1)
         self._record(
             user_id=user.id,
             action=AuditAction.TOTP_ENABLE,
@@ -786,7 +789,9 @@ class AuthService:
                 },
                 outcome="denied",
             )
-            raise AuthenticationError("原密码不正确")
+            # 会话本身有效，错误出在表单字段：用 400 而非 401，避免 UI
+            # 把「原密码输错」误判为会话失效并踢回登录页。
+            raise ValidationError("原密码不正确")
 
         errors = validate_password(new_password, user.username)
         if errors:

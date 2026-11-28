@@ -8,6 +8,7 @@ from finrag_saturn.api.deps import (
     SecurityContext,
     get_container,
     get_full_auth_context,
+    record_auth_deny,
     security_context,
 )
 from finrag_saturn.api.schemas import (
@@ -26,8 +27,15 @@ router = APIRouter(prefix="/api/v1/users", tags=["users"])
 
 def require_secadmin(
     context: AuthContext = Depends(get_full_auth_context),
+    container: Container = Depends(get_container),
 ) -> AuthContext:
     if context.user.role != RoleBasedAuthorizer.SECADMIN_ROLE:
+        record_auth_deny(
+            container,
+            user_id=context.user.id,
+            role=context.user.role,
+            reason="secadmin_required",
+        )
         raise HTTPException(status_code=403, detail="仅安全管理员可执行用户管理")
     return context
 

@@ -22,6 +22,7 @@ AUDIT_RETENTION_MIN_DAYS = 180
 _INT_FIELDS = frozenset({
     "embedding_dim",
     "embedding_batch_size",
+    "embedding_num_gpu",
     "chunk_size",
     "chunk_overlap",
     "chunk_max_tokens",
@@ -41,9 +42,11 @@ _INT_FIELDS = frozenset({
     "auth_lock_minutes",
     "password_rotation_days",
     "max_upload_bytes",
+    "max_request_bytes",
     "storage_max_retries",
     "rate_limit_anonymous_qpm",
     "rate_limit_auth_cpm",
+    "rate_limit_login_per_min",
     "pg_pool_min",
     "pg_pool_max",
     "monitoring_slow_ms",
@@ -158,9 +161,13 @@ class Settings:
     embedding_enable: bool = True
     embedding_base_url: str = ""  # 留空复用 base_url
     embedding_api_key: str = ""  # 留空复用 api_key
-    embedding_model: str = "text-embedding-3-small"
-    embedding_dim: int = 1536
+    # 默认对齐 .env.example 的自建 Ollama（bge-m3 / 1024 维）；云端
+    # OpenAI 兼容端点需显式覆盖 model/dim。
+    embedding_model: str = "bge-m3"
+    embedding_dim: int = 1024
     embedding_batch_size: int = 32
+    # Ollama 专用：>=0 时随请求发送 options.num_gpu；-1 = 不发送（其他兼容端点）。
+    embedding_num_gpu: int = 0
 
     rerank_enable: bool = False
     rerank_model: str = ""
@@ -183,14 +190,18 @@ class Settings:
     max_history_messages: int = 10
     refusal_min_score: float = 0.0
 
-    # T0-5 流式：SSE 开关与读超时（秒；静默门要求 read ≤30s）
+    # T0-5 流式：SSE 开关与读超时（秒）。服务端在检索/重排完成后才发首个
+    # delta，rerank-on 实测 104–116s，30s 会在检索阶段误断流；180s 覆盖
+    # 冷载与重排余量（R7 生产口径）。
     stream_enable: bool = True
-    stream_read_timeout: float = 30.0
+    stream_read_timeout: float = 180.0
 
     # T0-4 API 面：CORS 白名单（逗号分隔；空=不下发 CORS 头）与按身份限流
     cors_allow_origins: str = ""
     rate_limit_anonymous_qpm: int = 10
     rate_limit_auth_cpm: int = 60
+    # 登录端点独立按 IP 限速：抵御口令爆破 / PBKDF2 资源耗尽 / 锁定 DoS。
+    rate_limit_login_per_min: int = 10
 
     auth_mode: str = "local"  # local | sso（TQ-6）
     audit_retention_days: int = 180
@@ -239,6 +250,8 @@ class Settings:
     storage_timeout: float = 5.0  # MinIO 连接/读取超时（秒），避免宕机时长时间阻塞
     storage_max_retries: int = 1  # botocore 重试次数（max_attempts）
     max_upload_bytes: int = 52428800  # 50 MiB
+    # 非上传接口的请求体上限（认证前强制执行，抵御未认证内存/磁盘耗尽）。
+    max_request_bytes: int = 1048576  # 1 MiB
     upload_temp_dir: str = ""  # 留空 {data_dir}/tmp；禁止系统临时目录
 
     # T2a 存储后端（默认 sqlite 不变；postgres = PG 唯一事实源）
@@ -258,7 +271,9 @@ class Settings:
     qdrant_api_key: str = field(default="", repr=False)
     qdrant_collection: str = "finrag_chunks"
     # 检索/点级操作热路径超时（秒）。
-    qdrant_timeout: float = 10.0
+    # 冷索引首查可能触发磁盘加载/索引构建；10s 在 5400rpm HDD 上会瞬态超时，
+    # 30s 给足冷路径余量（热路径仍由连接超时约束）。
+    qdrant_timeout: float = 30.0
     # 集合生命周期/payload 索引超时（秒）：Podman/WSL 演练环境实测集合创建
     # ~9-13s、单个 payload 索引 ~9-21s（fsync 主导），缺省须容忍。
     qdrant_admin_timeout: float = 60.0
@@ -291,8 +306,22 @@ class Settings:
 
     def __post_init__(self) -> None:
         normalized_env = _normalize_env(self.env)
+        if normalized_env not in {"dev", "prod"}:
+            raise ValueError(
+                f"FINRAG_ENV 仅支持 dev/prod（当前 {self.env!r}）；"
+                "未知值不得静默按 dev 处理"
+            )
         if normalized_env != self.env:
             object.__setattr__(self, "env", normalized_env)
+        if self.embedding_num_gpu < -1:
+            raise ValueError("FINRAG_EMBEDDING_NUM_GPU 必须 >= -1")
+        if self.auth_mode not in {"local", "sso"}:
+            raise ValueError("FINRAG_AUTH_MODE 仅支持 local/sso")
+        if self.auth_mode == "sso":
+            # 未实现的配置不得静默按 local 运行（会被误认为企业 SSO 已生效）。
+            raise ValueError(
+                "FINRAG_AUTH_MODE=sso 尚未接入；请保持 local，待 SSO 实现后再启用"
+            )
         if self.chunk_size < 1:
             raise ValueError("FINRAG_CHUNK_SIZE 必须 ≥1")
         if self.chunk_overlap < 0 or (
@@ -339,7 +368,11 @@ class Settings:
             raise ValueError("FINRAG_CHUNK_CHARS_PER_TOKEN 必须在 0.5..4.0 之间")
         if self.stream_read_timeout <= 0:
             raise ValueError("FINRAG_STREAM_READ_TIMEOUT 必须为正数（秒）")
-        if self.rate_limit_anonymous_qpm <= 0 or self.rate_limit_auth_cpm <= 0:
+        if (
+            self.rate_limit_anonymous_qpm <= 0
+            or self.rate_limit_auth_cpm <= 0
+            or self.rate_limit_login_per_min <= 0
+        ):
             raise ValueError("FINRAG_RATE_LIMIT_* 必须为正整数")
         if self.max_context_chars < 1:
             raise ValueError("FINRAG_MAX_CONTEXT_CHARS 必须 ≥1")
@@ -459,7 +492,7 @@ class Settings:
             ):
                 # 与 T2b 端点校验同风格：内联凭据会进入错误回显。
                 raise ValueError("FINRAG_RERANK_BASE_URL 不得包含用户名或密码")
-        if self.max_upload_bytes <= 0:
+        if self.max_upload_bytes <= 0 or self.max_request_bytes <= 0:
             raise ValueError("FINRAG_MAX_UPLOAD_BYTES 必须为正整数")
         if ".." in self.storage_prefix:
             raise ValueError("FINRAG_STORAGE_PREFIX 不得包含 ..")
